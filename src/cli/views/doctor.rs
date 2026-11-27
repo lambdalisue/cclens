@@ -14,9 +14,92 @@ use crate::session_env::home_dir;
 use crate::store::Store;
 
 use super::super::{
-    Format, collect_findings, emit_json, empty_in_window, eprint_window, warn_missing_agent_split,
-    window_line, with_window,
+    Format, WindowMeta, collect_findings, emit_json, empty_in_window, eprint_window,
+    warn_missing_agent_split, window_line, window_meta,
 };
+
+/// Global findings payload: the global fields of [`optimize_mod::Findings`]
+/// without `projects` (which lives at the top level of [`DoctorPayload`]).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub(crate) struct GlobalFindingsPayload {
+    pub main_out: i64,
+    pub sub_tokens: i64,
+    pub sub_agents: i64,
+    pub agents: Vec<optimize_mod::AgentCost>,
+    pub agent_split: crate::core::subagent::SplitCoverage,
+    pub floor: i64,
+    pub config_tokens: i64,
+    pub friction_global: Vec<optimize_mod::FrictionCat>,
+    pub cd_pct: Option<i64>,
+    pub top_commands: Vec<(String, i64)>,
+    pub hotspots: Vec<(String, i64)>,
+    pub unused: Vec<optimize_mod::SurfaceRef>,
+    pub always_on_heavy: Vec<optimize_mod::SurfaceRef>,
+    pub steer_pct: Option<i64>,
+    pub correct_pct: Option<i64>,
+}
+
+/// Typed payload for `saniwalens doctor --format json` and `/api/views/doctor`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct DoctorPayload {
+    pub global: Option<GlobalFindingsPayload>,
+    pub projects: Vec<optimize_mod::ProjectFindings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowMeta>,
+}
+
+/// Assemble the scope- and window-filtered doctor payload from the store.
+pub(crate) fn build_doctor_payload(
+    store: &Store,
+    filter: &ScopeFilter,
+    window: TimeRange,
+) -> Result<DoctorPayload> {
+    let optimize_mod::Findings {
+        main_out,
+        sub_tokens,
+        sub_agents,
+        agents,
+        agent_split,
+        floor,
+        config_tokens,
+        friction_global,
+        cd_pct,
+        top_commands,
+        hotspots,
+        unused,
+        always_on_heavy,
+        steer_pct,
+        correct_pct,
+        projects,
+    } = collect_findings(store, window)?;
+
+    let global = filter.includes_global().then_some(GlobalFindingsPayload {
+        main_out,
+        sub_tokens,
+        sub_agents,
+        agents,
+        agent_split,
+        floor,
+        config_tokens,
+        friction_global,
+        cd_pct,
+        top_commands,
+        hotspots,
+        unused,
+        always_on_heavy,
+        steer_pct,
+        correct_pct,
+    });
+    let projects = projects
+        .into_iter()
+        .filter(|p| filter.includes_project(&p.project))
+        .collect();
+    Ok(DoctorPayload {
+        global,
+        projects,
+        window: window_meta(window),
+    })
+}
 
 /// One-screen health check: the few most actionable findings from every view,
 /// split by the config layer that owns each fix — the global picture first,
@@ -30,28 +113,10 @@ pub(crate) fn doctor(
     format: Format,
 ) -> Result<()> {
     eprint_window(window);
-    let f = collect_findings(store, window)?;
+    let payload = build_doctor_payload(store, filter, window)?;
 
     if format == Format::Json {
-        // The routed findings, filtered the same way the text form is: the
-        // global picture (minus the projects list) and each visible project.
-        let global = filter.includes_global().then(|| {
-            let mut value = serde_json::to_value(&f).expect("findings serialize");
-            value.as_object_mut().expect("object").remove("projects");
-            value
-        });
-        let projects: Vec<&optimize_mod::ProjectFindings> = f
-            .projects
-            .iter()
-            .filter(|p| filter.includes_project(&p.project))
-            .collect();
-        return emit_json(&with_window(
-            serde_json::json!({
-                "global": global,
-                "projects": projects,
-            }),
-            window,
-        ));
+        return emit_json(&serde_json::to_value(&payload)?);
     }
 
     // The text form is written for someone who has never seen saniwalens's
@@ -83,14 +148,10 @@ pub(crate) fn doctor(
         println!("{}", style.dim(&line));
     }
 
-    let visible: Vec<_> = f
-        .projects
-        .iter()
-        .filter(|p| filter.includes_project(&p.project))
-        .collect();
+    let visible = &payload.projects;
     // The prose bypasses render()'s sanitize choke point, so every
     // transcript-derived value it interpolates is sanitized here — the
-    // agent names in doctor_agent_lines included: a hostile or
+    // agent names in agent_lines included: a hostile or
     // hallucinated name, path, or root must not carry control chars (ESC,
     // C0/C1, BEL) or invisible bidi/zero-width format chars to the terminal.
     let display = |p: &optimize_mod::ProjectFindings| {
@@ -107,7 +168,7 @@ pub(crate) fn doctor(
         lines: Vec<String>,
     }
     let mut items: Vec<Item> = Vec::new();
-    for p in &visible {
+    for p in visible {
         if p.total_friction() == 0 {
             continue;
         }
@@ -148,8 +209,8 @@ pub(crate) fn doctor(
             lines,
         });
     }
-    if filter.includes_global() {
-        for cat in &f.friction_global {
+    if let Some(global) = &payload.global {
+        for cat in &global.friction_global {
             items.push(Item {
                 weight: cat.count,
                 lines: vec![
@@ -177,8 +238,8 @@ pub(crate) fn doctor(
     items.sort_by_key(|item| std::cmp::Reverse(item.weight));
     let dropped_items = items.len().saturating_sub(4);
     items.truncate(4);
-    if filter.includes_global() {
-        if let Some(cd_pct) = f.cd_pct.filter(|pct| *pct >= 25) {
+    if let Some(global) = &payload.global {
+        if let Some(cd_pct) = global.cd_pct.filter(|pct| *pct >= 25) {
             items.push(Item {
                 weight: 0,
                 lines: vec![format!(
@@ -189,7 +250,7 @@ pub(crate) fn doctor(
                 )],
             });
         }
-        if let (Some(steer), Some(correct)) = (f.steer_pct, f.correct_pct)
+        if let (Some(steer), Some(correct)) = (global.steer_pct, global.correct_pct)
             && (correct >= 10 || steer >= 25)
         {
             items.push(Item {
@@ -208,10 +269,11 @@ pub(crate) fn doctor(
         println!("  {}", style.good("nothing recurring found — looking good"));
     }
     for (i, item) in items.iter().enumerate() {
-        let (first, rest) = item.lines.split_first().expect("item has lines");
-        println!("  {}. {first}", i + 1);
-        for line in rest {
-            println!("   {line}");
+        if let Some((first, rest)) = item.lines.split_first() {
+            println!("  {}. {first}", i + 1);
+            for line in rest {
+                println!("   {line}");
+            }
         }
     }
     // Never truncate silently (reporting honesty, cli.md).
@@ -225,18 +287,18 @@ pub(crate) fn doctor(
     }
 
     // ---- COST: what a session pays, in plain words. -------------------------
-    if filter.includes_global() {
+    if let Some(global) = &payload.global {
         println!("\n{}", style.heading("COST (token estimates, not billing)"));
-        if f.floor > 0 {
-            let residual = (f.floor - f.config_tokens).max(0);
+        if global.floor > 0 {
+            let residual = (global.floor - global.config_tokens).max(0);
             println!(
                 "  Every session starts with ~{} tokens of context before any work:",
-                style.bold(&fmt_tokens(f.floor))
+                style.bold(&fmt_tokens(global.floor))
             );
             if residual > 0 {
                 println!(
                     "  {} comes from your own global config files; the other {} is {}",
-                    fmt_tokens(f.config_tokens),
+                    fmt_tokens(global.config_tokens),
                     fmt_tokens(residual),
                     harness.display_name()
                 );
@@ -260,12 +322,17 @@ pub(crate) fn doctor(
         }
         println!(
             "  Output written so far: {} tokens by skills on the main thread, {} by {} subagent runs.",
-            fmt_tokens(f.main_out),
-            fmt_tokens(f.sub_tokens),
-            f.sub_agents
+            fmt_tokens(global.main_out),
+            fmt_tokens(global.sub_tokens),
+            global.sub_agents
         );
-        warn_missing_agent_split(&f.agent_split, window);
-        for line in doctor_agent_lines(&f, &style.command("saniwalens usage"), window) {
+        warn_missing_agent_split(&global.agent_split, window);
+        for line in agent_lines(
+            &global.agents,
+            &global.agent_split,
+            &style.command("saniwalens usage"),
+            window,
+        ) {
             if line.starts_with('…') {
                 println!("  {}", style.dim(&line));
             } else {
@@ -276,11 +343,13 @@ pub(crate) fn doctor(
 
     // ---- CONFIG WORTH PRUNING: installed-but-dead weight, by owner. ---------
     let mut pruning: Vec<String> = Vec::new();
-    if filter.includes_global() && (!f.unused.is_empty() || !f.always_on_heavy.is_empty()) {
+    if let Some(global) = &payload.global
+        && (!global.unused.is_empty() || !global.always_on_heavy.is_empty())
+    {
         pruning.push(format!(
             "  {}: {} → {}",
             harness.global_config_ref(),
-            prune_phrase(&f.unused, &f.always_on_heavy),
+            prune_phrase(&global.unused, &global.always_on_heavy),
             style.command("saniwalens waste --scope global")
         ));
     }
@@ -321,9 +390,9 @@ pub(crate) fn doctor(
     }
 
     // ---- LOOKS HEALTHY: say explicitly what needs no action. ----------------
-    if filter.includes_global() {
+    if let Some(global) = &payload.global {
         let mut healthy: Vec<String> = Vec::new();
-        if let (Some(steer), Some(correct)) = (f.steer_pct, f.correct_pct)
+        if let (Some(steer), Some(correct)) = (global.steer_pct, global.correct_pct)
             && correct < 10
             && steer < 25
         {
@@ -331,14 +400,14 @@ pub(crate) fn doctor(
                 "prompting mix ({steer}% steering / {correct}% corrections) — good autonomy balance"
             ));
         }
-        if f.friction_global.is_empty() {
+        if global.friction_global.is_empty() {
             healthy.push("no failure habit spans multiple projects".to_string());
         }
-        if f.always_on_heavy.is_empty() && f.floor > 0 {
+        if global.always_on_heavy.is_empty() && global.floor > 0 {
             healthy.push(format!(
                 "your global config is lean ({} of the ~{} startup tokens)",
-                fmt_tokens(f.config_tokens),
-                fmt_tokens(f.floor)
+                fmt_tokens(global.config_tokens),
+                fmt_tokens(global.floor)
             ));
         }
         if !healthy.is_empty() {
@@ -397,14 +466,14 @@ fn plural(n: usize, noun: &str) -> String {
 /// reported on stderr with its refresh hint. Under a drawn window the gap is
 /// the two time axes at work, so the sentence names the window instead of the
 /// pruned transcripts (`window.is_all()` keeps the full-history wording).
-fn doctor_agent_lines(
-    f: &optimize_mod::Findings,
+fn agent_lines(
+    agents: &[optimize_mod::AgentCost],
+    coverage: &crate::core::subagent::SplitCoverage,
     full_split: &str,
     window: TimeRange,
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    let top: Vec<String> = f
-        .agents
+    let top: Vec<String> = agents
         .iter()
         .take(3)
         .map(|a| {
@@ -420,8 +489,7 @@ fn doctor_agent_lines(
     if top.is_empty() {
         return lines;
     }
-    let coverage = &f.agent_split;
-    let shown: i64 = f.agents.iter().take(top.len()).map(|a| a.out_tokens).sum();
+    let shown: i64 = agents.iter().take(top.len()).map(|a| a.out_tokens).sum();
     let intro = if coverage.is_partial() {
         if window.is_all() {
             lines.push(format!(
@@ -451,13 +519,22 @@ fn doctor_agent_lines(
         top.join(", ")
     ));
     // Never truncate silently (reporting honesty, cli.md).
-    if f.agents.len() > top.len() {
+    if agents.len() > top.len() {
         lines.push(format!(
             "… and {} more agent type(s) not shown",
-            f.agents.len() - top.len()
+            agents.len() - top.len()
         ));
     }
     lines
+}
+
+#[cfg(test)]
+fn doctor_agent_lines(
+    f: &optimize_mod::Findings,
+    full_split: &str,
+    window: TimeRange,
+) -> Vec<String> {
+    agent_lines(&f.agents, &f.agent_split, full_split, window)
 }
 
 /// View-only (doctor view): humanize a token count: `6467406` → `6.5M`, `32139` → `32.1k`.
@@ -725,5 +802,128 @@ mod tests {
             shorten_to_tilde("/tmp/example/me", Some("")),
             "/tmp/example/me"
         );
+    }
+
+    #[test]
+    fn build_doctor_payload_empty_store_matches_json_contract() {
+        let store = Store::in_memory().unwrap();
+        let payload = build_doctor_payload(&store, &ScopeFilter::All, TimeRange::ALL).unwrap();
+        assert!(payload.global.is_some());
+        assert!(payload.projects.is_empty());
+        assert_eq!(payload.window, None);
+
+        let value = serde_json::to_value(&payload).unwrap();
+        let obj = value.as_object().unwrap();
+        assert!(obj.contains_key("global"));
+        assert!(obj.contains_key("projects"));
+        assert!(!obj.contains_key("window"));
+        assert!(!obj["global"].as_object().unwrap().contains_key("projects"));
+    }
+
+    #[test]
+    fn build_doctor_payload_respects_scope_and_bounded_window() {
+        use crate::core::span::{SessionStart, Source, Span};
+        use crate::core::subagent::SubagentRun;
+        use crate::core::surface::{LoadMode, Scope, Surface};
+        use crate::store::{IngestBatch, SessionMeta};
+
+        let mut store = Store::in_memory().unwrap();
+        store
+            .replace_surfaces(&[Surface {
+                kind: "skill".to_string(),
+                id: "idle-skill".to_string(),
+                scope: Scope::Global,
+                config_path: "/tmp/skills/idle-skill/SKILL.md".to_string(),
+                static_tokens: Some(500),
+                startup_tokens: Some(100),
+                load_mode: LoadMode::OnDemand,
+                paths: vec![],
+                description: Some("idle skill".to_string()),
+            }])
+            .unwrap();
+        let start_ms = 1_700_000_000_000;
+        let meta = SessionMeta {
+            id: "s1".to_string(),
+            project: "demo".to_string(),
+            slug: "demo".to_string(),
+            root: String::new(),
+            source_path: "/tmp/s1.jsonl".to_string(),
+            sub_tokens: 500,
+            sub_agent_count: 1,
+            start: Some(SessionStart {
+                timestamp_ms: start_ms,
+                ctx: 12_000,
+            }),
+        };
+        let span = Span {
+            skill: "used-skill".to_string(),
+            source: Source::Slash,
+            started_epoch_ms: start_ms + 100_000,
+            duration_sec: 2.0,
+            out_tokens: 300,
+            ctx_growth: 5,
+            ctx_start: 0,
+            ctx_peak: 5,
+            model: None,
+            is_trailing: false,
+            spawns: vec![],
+            sub_tokens: 0,
+            sub_agent_count: 0,
+            sub_tokens_estimated: false,
+        };
+        store
+            .ingest(
+                IngestBatch::new(&meta, &[span], &[])
+                    .tool_errors(&[(start_ms + 100_000, "timeout", "t", "Bash", "sleep 9")])
+                    .subagent_runs(&[SubagentRun {
+                        agent: Some("Explore".to_string()),
+                        agent_id: "Explore-1".to_string(),
+                        run_path: "/tmp/sub.jsonl".to_string(),
+                        tool_use_id: None,
+                        parent_agent_id: None,
+                        spawn_depth: 1,
+                        model: Some("opus".to_string()),
+                        prompt_id: None,
+                        out_tokens: 400,
+                        started_epoch_ms: start_ms + 100_000,
+                        root_tool_use_id: None,
+                    }]),
+            )
+            .unwrap();
+
+        let window = TimeRange {
+            start: Some(1_699_900_000),
+            end: Some(1_700_100_000),
+        };
+        let all_payload = build_doctor_payload(&store, &ScopeFilter::All, window).unwrap();
+        assert!(all_payload.global.is_some());
+        assert_eq!(all_payload.projects.len(), 1);
+        assert_eq!(all_payload.projects[0].project, "demo");
+        assert!(all_payload.window.is_some());
+
+        let all_json = serde_json::to_value(&all_payload).unwrap();
+        let findings = crate::cli::collect_findings(&store, window).unwrap();
+        let mut expected_global = serde_json::to_value(&findings).unwrap();
+        expected_global.as_object_mut().unwrap().remove("projects");
+        assert_eq!(all_json["global"], expected_global);
+        assert!(all_json["window"]["since"].is_string());
+        assert!(all_json["window"]["until"].is_string());
+
+        let project_only = build_doctor_payload(
+            &store,
+            &ScopeFilter::Project(Some("demo".to_string())),
+            TimeRange::ALL,
+        )
+        .unwrap();
+        assert!(project_only.global.is_none());
+        assert_eq!(project_only.projects.len(), 1);
+        let project_json = serde_json::to_value(&project_only).unwrap();
+        assert_eq!(project_json["global"], serde_json::Value::Null);
+        assert!(!project_json.as_object().unwrap().contains_key("window"));
+
+        let global_only =
+            build_doctor_payload(&store, &ScopeFilter::Global, TimeRange::ALL).unwrap();
+        assert!(global_only.global.is_some());
+        assert!(global_only.projects.is_empty());
     }
 }

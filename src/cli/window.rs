@@ -385,13 +385,28 @@ pub(crate) fn window_line(window: TimeRange) -> Option<String> {
     })
 }
 
+/// The JSON `window` object's typed shape — `{ "since": ..., "until": ... }`,
+/// `Some` only when the window is bounded (`!window.is_all()`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct WindowMeta {
+    pub since: Option<String>,
+    pub until: Option<String>,
+}
+
+/// Typed `window` metadata — `None` when unbounded (`TimeRange::ALL`), so
+/// payloads with `#[serde(skip_serializing_if = "Option::is_none")]` match
+/// [`with_window`] identically.
+pub(crate) fn window_meta(window: TimeRange) -> Option<WindowMeta> {
+    (!window.is_all()).then(|| {
+        let (since, until) = period::bounds(window, JST_OFFSET_SECS);
+        WindowMeta { since, until }
+    })
+}
+
 /// The JSON `window` object — added only when the flags drew a window, so the
 /// JSON contract without the flags is untouched.
 pub(crate) fn window_json(window: TimeRange) -> Option<serde_json::Value> {
-    (!window.is_all()).then(|| {
-        let (since, until) = period::bounds(window, JST_OFFSET_SECS);
-        serde_json::json!({ "since": since, "until": until })
-    })
+    window_meta(window).map(|meta| serde_json::json!({ "since": meta.since, "until": meta.until }))
 }
 
 /// Attach the evaluation window to a JSON payload — only when the flags drew
@@ -510,6 +525,26 @@ mod tests {
         let payload = with_window(serde_json::json!({ "total": 3 }), window);
         assert_eq!(payload["window"]["since"], "2026-10-01T00:00:00+09:00");
         assert_eq!(payload["total"], 3);
+
+        assert_eq!(window_meta(TimeRange::ALL), None);
+        assert_eq!(
+            window_meta(window),
+            Some(WindowMeta {
+                since: Some("2026-10-01T00:00:00+09:00".to_string()),
+                until: Some("2026-10-07T23:59:59+09:00".to_string()),
+            })
+        );
+        let open_end = TimeRange {
+            start: Some(1_790_780_400),
+            end: None,
+        };
+        assert_eq!(
+            window_meta(open_end),
+            Some(WindowMeta {
+                since: Some("2026-10-01T00:00:00+09:00".to_string()),
+                until: None,
+            })
+        );
     }
 
     #[test]
@@ -789,7 +824,8 @@ mod tests {
             | Command::Sql { .. }
             | Command::Optimize { .. }
             | Command::Cleanup { .. }
-            | Command::Tui => {
+            | Command::Tui
+            | Command::Web(..) => {
                 unreachable!("the whole-history commands take no period flags")
             }
         }

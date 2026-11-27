@@ -511,6 +511,7 @@ impl Store {
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                         | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )?;
+                conn.busy_timeout(std::time::Duration::from_secs(5))?;
                 Ok(Self { conn })
             }
         }
@@ -1665,6 +1666,18 @@ impl Store {
         )?;
         let rows = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Distinct non-empty normalized project slugs recorded in `sessions`,
+    /// sorted lexicographically.
+    pub fn distinct_projects(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT project FROM sessions WHERE project <> '' ORDER BY project",
+        )?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }

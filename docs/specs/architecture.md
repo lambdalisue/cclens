@@ -30,6 +30,7 @@ The design follows from three facts about the problem:
 flowchart LR
     raw["transcripts + config"] -->|analyze| db[("SQLite<br/>sessions ・ surfaces ・ events")]
     db -->|views / sql| out["CLI tables / Markdown"]
+    db -->|views / typed payloads| web["web GUI (saniwalens web)"]
     db -->|optimize| ai["interactive claude session<br/>(AI optimization proposals)"]
 ```
 
@@ -38,14 +39,19 @@ flowchart LR
   not build an artifact.
 - **The read commands** ― the curated views and the arbitrary-query `sql` ―
   query the store and render. See `cli.md`.
+- **The Web GUI (`saniwalens web`)** serves a local browser dashboard
+  (`127.0.0.1`) over the same store via shared typed view payloads
+  (`web.md`).
 
 The stages are decoupled *only* by the store. The read commands' **rendering**
 never reads raw input; `analyze` never renders. But the stages **compose**: a
-view runs the incremental `analyze` stage first by default (`cli.md`
-`--frozen`), the way `optimize` always has ― otherwise the store silently goes
-stale and the user cannot notice. Composition is stage-before-stage, not a leak:
-the view's queries still see only the store. Consumers read the same store. Two
-were anticipated, and shape what `analyze` must capture:
+view (and `saniwalens web` at startup) runs the incremental `analyze` stage first
+by default (`cli.md` `--frozen`), the way `optimize` always has ― otherwise the
+store silently goes stale and the user cannot notice. Composition is
+stage-before-stage, not a leak: the view's queries and the Web GUI's per-request
+queries still see only the store. Consumers read the same store. Two analytical
+consumers were anticipated from the start, and shape what `analyze` must
+capture:
 
 - **Optimization proposals** ― turning the findings into concrete advice. This
   is realized by `optimize` (`cli.md`): it composes the headline findings with a
@@ -93,7 +99,9 @@ exactly one layer.
 flowchart TD
     A["adapter<br/>(owns both Claude Code input formats)"] -->|domain model| C["core<br/>(pure: records→events, catalog×usage, aggregates)"]
     C -->|surfaces / events| S["store (SQLite)"]
-    S --> R["report (store → presentation)"]
+    S --> R["report (store → CLI presentation & typed payloads)"]
+    S --> W["web (stateless ReadOnly store + tiny_http adapter)"]
+    R -.->|shared typed payloads| W
 ```
 
 | Layer | Owns | Must NOT know |
@@ -101,25 +109,49 @@ flowchart TD
 | **adapter** | The raw shapes of *both* inputs: transcript JSONL (record types, field names, `subagents/` layout) and config files (skill/rule frontmatter, `settings.json`, MCP schemas, `CLAUDE.md`). Maps them into the internal domain model. | The SQLite schema; how costs are computed. |
 | **core** | Event extraction, static-cost weighing inputs, the catalog×usage join, the trend view's two-window joins (`core::trend`), the briefing's findings assembly (`core::findings`), and aggregation ― all **pure functions** over the domain model; a function that only shapes rows already fetched from the store is core's wherever it is called from today (the placement rule below). No I/O, no clock, no DB. | Claude Code field names or config path conventions; SQL. |
 | **store** | Persisting and querying `sessions` / `surfaces` / `events` in SQLite. | Raw input shapes. |
-| **report** | Turning query results into tables / Markdown and ranking wedges (`src/cli/`, laid out below). | Raw input shapes; SQL beyond the store's API. |
+| **report** | Turning query results into tables / Markdown / typed JSON payloads and ranking wedges (`src/cli/`, laid out below). | Raw input shapes; SQL beyond the store's API. |
+| **web** | Local loopback HTTP dashboard (`src/web/`, `docs/specs/web.md`): HTTP-library-isolated router, auth, query parsing, typed API handlers reusing the views' shared payloads, embedded zero-build assets, and a thin `tiny_http` adapter. Opens `Store` statelessly per request (`OpenMode::ReadOnly`). | Raw input shapes; SQL beyond the store's API; HTTP crate types outside `src/web/server.rs`. |
 
 The report layer is laid out as:
 
-- `cli/mod.rs`: the shell, dispatch and the public CLI API.
+- `cli/mod.rs`: the shell, dispatch and the public CLI API (`Command::Web`
+  delegates in one arm to `crate::web::run_web` so the shell stays within its
+  line budget).
 - `cli/views/`: one file per view. `cli/views/guide.rs` (the interactive entry),
   `cli/views/trend.rs` (the trend view and the one typed payload both its table
-  and JSON derive from), `cli/views/waste.rs`, `cli/views/models.rs` (the
-  per-model cost split), and `cli/views/sessions.rs` (the per-session cost
-  shape).
+  and JSON derive from), `cli/views/doctor.rs`, `cli/views/overhead.rs`,
+  `cli/views/waste.rs`, `cli/views/inventory.rs` (each owning the typed
+  `Serialize` payload shared by CLI `--format json` and `saniwalens web`),
+  `cli/views/models.rs` (the per-model cost split), and `cli/views/sessions.rs`
+  (the per-session cost shape).
 - `cli/window.rs`: the windowed flag surface every view shares: the period flags
-  declared once as clap arg groups, the `--format` values each view accepts, and
-  the windowed session-open dispatch the report arms resolve through (`open` for
-  views without `--scope`, `open_scoped` for scoped ones,
-  `open_scoped_table_json` for doctor's narrower `--format`, `open_pair` for
-  trend).
+  declared once as clap arg groups, the `--format` values each view accepts,
+  the shared `WindowMeta` payload struct, and the windowed session-open dispatch
+  the report arms resolve through (`open` for views without `--scope`,
+  `open_scoped` for scoped ones, `open_scoped_table_json` for doctor's narrower
+  `--format`, `open_pair` for trend).
 - `cli/headless.rs`: the headless advisor run (the logged pipe and the one guard
   owning the child and the heartbeat for the run's lifetime).
 - `cli/report.rs`: format, renderer, framing.
+
+The web layer (`src/web/`, `docs/specs/web.md`) keeps HTTP-crate types isolated
+behind `RawRequest` / `RawResponse` and never holds an open `Store` (which wraps
+`!Sync` `rusqlite::Connection`):
+
+- `src/web/mod.rs`: `WebState`, `WebStateConfig`, and transport-independent
+  routing (`handle_request`).
+- `src/web/http.rs`, `src/web/auth.rs`, `src/web/query.rs`: `Method`,
+  `RawRequest`/`RawResponse`, `WebError`, security headers, 256-bit
+  `SessionToken` + one-time exchange + `Host`/`Origin` guards, and
+  percent-decoded query parsing.
+- `src/web/api.rs`: `/api/auth/exchange`, `/api/meta`, and `/api/views/*`
+  handlers, each opening `Store` with `OpenMode::ReadOnly` per request and
+  reusing the typed payloads in `src/cli/views/`.
+- `src/web/assets.rs` and `src/web/assets/`: embedded zero-build ES modules and
+  inline SVG dashboard (`include_str!`), plus opt-in `SANIWALENS_WEB_DEV_DIR`.
+- `src/web/server.rs`: the thin `tiny_http` adapter, bounded worker pool,
+  `ServerHandle`, and `run_web` entrypoint (`tiny_http` stays strictly confined
+  here).
 
 ### The view-landing rule (per PR)
 

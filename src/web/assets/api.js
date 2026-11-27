@@ -1,0 +1,179 @@
+/**
+ * Browser API client & memory-only session token holder for saniwalens web.
+ *
+ * Security invariant: the session token lives exclusively in this module's
+ * closure memory and is NEVER written to localStorage, sessionStorage, cookies,
+ * or DOM attributes.
+ */
+
+let sessionToken = null;
+
+export class ApiError extends Error {
+  constructor(status, code, message) {
+    super(message || `HTTP ${status}`);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code || "unknown";
+  }
+}
+
+export function hasSessionToken() {
+  return typeof sessionToken === "string" && sessionToken.length > 0;
+}
+
+export function clearSessionToken() {
+  sessionToken = null;
+}
+
+/**
+ * Extract `#exchange=<hex>` from location.hash and scrub it immediately via
+ * history.replaceState so the one-time code leaves browser URL/history.
+ */
+export function extractAndScrubExchangeCode() {
+  const hash = window.location.hash || "";
+  const match = /^#exchange=([0-9a-fA-F]+)$/.exec(hash.trim());
+  if (!match) {
+    return null;
+  }
+  const cleanUrl = window.location.pathname + window.location.search;
+  window.history.replaceState(null, "", cleanUrl);
+  return match[1];
+}
+
+/**
+ * Accept either a full launch URL (`127.0.0.1:<port>/#exchange=<hex>`),
+ * `#exchange=<hex>`, or a raw hex exchange code pasted manually by the user.
+ */
+export function parseExchangeInput(rawInput) {
+  const text = (rawInput || "").trim();
+  if (!text) return null;
+  const hashIdx = text.indexOf("#exchange=");
+  const candidate = hashIdx >= 0 ? text.slice(hashIdx + "#exchange=".length) : text;
+  const cleaned = candidate.trim();
+  return /^[0-9a-fA-F]+$/.test(cleaned) ? cleaned : null;
+}
+
+export async function exchangeCode(code) {
+  const res = await fetch("/api/auth/exchange", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ code }),
+  });
+
+  const payload = await parseJsonSafe(res);
+  if (!res.ok) {
+    const errObj = payload && payload.error ? payload.error : {};
+    throw new ApiError(res.status, errObj.code, errObj.message);
+  }
+  if (!payload || typeof payload.token !== "string" || !payload.token) {
+    throw new ApiError(500, "invalid_exchange_response", "Missing session token");
+  }
+  sessionToken = payload.token;
+  return true;
+}
+
+async function parseJsonSafe(res) {
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function apiGet(path, queryObj = {}, signal = undefined) {
+  if (!hasSessionToken()) {
+    throw new ApiError(401, "unauthorized", "No active session token");
+  }
+  const params = new URLSearchParams();
+  for (const [key, val] of Object.entries(queryObj)) {
+    if (val !== null && val !== undefined && val !== "") {
+      params.set(key, String(val));
+    }
+  }
+  const qs = params.toString();
+  const url = qs ? `${path}?${qs}` : path;
+  const res = await fetch(url, {
+    method: "GET",
+    headers: {
+      "X-Saniwalens-Token": sessionToken,
+    },
+    signal,
+  });
+
+  const payload = await parseJsonSafe(res);
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearSessionToken();
+    }
+    const errObj = payload && payload.error ? payload.error : {};
+    throw new ApiError(res.status, errObj.code, errObj.message);
+  }
+  return payload;
+}
+
+function windowParams(filter) {
+  if (!filter) return {};
+  if (filter.windowPreset === "7d" || filter.windowPreset === "30d") {
+    return { last: filter.windowPreset };
+  }
+  if (filter.windowPreset === "custom") {
+    const out = {};
+    if (filter.since) out.since = filter.since;
+    if (filter.until) out.until = filter.until;
+    return out;
+  }
+  return {};
+}
+
+export function fetchMeta(harness, signal) {
+  return apiGet("/api/meta", harness ? { harness } : {}, signal);
+}
+
+export function fetchDoctor(filter, signal) {
+  return apiGet(
+    "/api/views/doctor",
+    {
+      harness: filter.harness,
+      scope: filter.scope,
+      ...windowParams(filter),
+    },
+    signal,
+  );
+}
+
+export function fetchOverhead(filter, signal) {
+  return apiGet(
+    "/api/views/overhead",
+    {
+      harness: filter.harness,
+      ...windowParams(filter),
+    },
+    signal,
+  );
+}
+
+export function fetchWaste(filter, signal) {
+  return apiGet(
+    "/api/views/waste",
+    {
+      harness: filter.harness,
+      scope: filter.scope,
+      ...windowParams(filter),
+    },
+    signal,
+  );
+}
+
+export function fetchInventory(filter, signal) {
+  return apiGet(
+    "/api/views/inventory",
+    {
+      harness: filter.harness,
+      scope: filter.scope,
+      ...windowParams(filter),
+    },
+    signal,
+  );
+}

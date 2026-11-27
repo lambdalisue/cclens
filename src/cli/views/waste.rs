@@ -18,8 +18,8 @@ use crate::core::surface::{
 use crate::store::{CatalogEntry, Store};
 
 use super::super::{
-    Align, Format, TableSpec, ViewCtx, empty_in_window, in_scope, render_view, savings_cell,
-    savings_suggestion, scope_cell,
+    Align, Format, TableSpec, ViewCtx, WindowMeta, empty_in_window, in_scope, render_view,
+    savings_cell, savings_suggestion, scope_cell, window_meta,
 };
 
 /// The never-fires evidence fetch cap: distinct read targets matched against
@@ -31,13 +31,132 @@ use super::super::{
 /// redefinition of the window.
 const READ_TARGETS_LIMIT: usize = 5_000;
 
-pub(crate) fn waste(
+/// How removing a waste row saves context at session start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WasteSavingsKind {
+    Tokens,
+    UnknownSchema,
+    Declutter,
+}
+
+impl From<StartupSavings> for WasteSavingsKind {
+    fn from(savings: StartupSavings) -> Self {
+        match savings {
+            StartupSavings::Tokens(_) => Self::Tokens,
+            StartupSavings::UnknownSchema => Self::UnknownSchema,
+            StartupSavings::Declutter => Self::Declutter,
+        }
+    }
+}
+
+/// One ranked cleanup opportunity in [`WastePayload`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct WasteRowPayload {
+    pub wedge: String,
+    pub kind: String,
+    pub id: String,
+    pub scope: String,
+    pub project: Option<String>,
+    pub savings: WasteSavingsKind,
+    pub savings_tokens: Option<u64>,
+    pub startup_tokens: Option<u64>,
+    pub on_demand_tokens: Option<u64>,
+    pub uses: Option<i64>,
+    pub suggestion: String,
+}
+
+impl WasteRowPayload {
+    /// Reconstruct [`StartupSavings`] for shared table cell formatting.
+    fn startup_savings(&self) -> StartupSavings {
+        match self.savings {
+            WasteSavingsKind::Tokens => StartupSavings::Tokens(self.savings_tokens.unwrap_or(0)),
+            WasteSavingsKind::UnknownSchema => StartupSavings::UnknownSchema,
+            WasteSavingsKind::Declutter => StartupSavings::Declutter,
+        }
+    }
+}
+
+/// Excluded catalog rows whose `load_mode` label did not parse.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct UnknownLoadModesPayload {
+    pub count: usize,
+    pub labels: Vec<String>,
+}
+
+/// Typed payload for `/api/views/waste` (and backing `saniwalens waste --format json`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct WastePayload {
+    pub wedges: Vec<WasteRowPayload>,
+    pub unknown_load_modes: UnknownLoadModesPayload,
+    pub unresolved_rules: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowMeta>,
+}
+
+impl WastePayload {
+    /// Exact CLI `--format json` contract: `wedges`, `unknown_load_modes`, and
+    /// optional `window` (CLI emits `unresolved_rules` on stderr instead).
+    pub(crate) fn cli_json(&self) -> Result<serde_json::Value> {
+        #[derive(serde::Serialize)]
+        struct CliView<'a> {
+            wedges: &'a [WasteRowPayload],
+            unknown_load_modes: &'a UnknownLoadModesPayload,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            window: &'a Option<WindowMeta>,
+        }
+        Ok(serde_json::to_value(CliView {
+            wedges: &self.wedges,
+            unknown_load_modes: &self.unknown_load_modes,
+            window: &self.window,
+        })?)
+    }
+}
+
+/// Assembled waste payload plus CLI stderr warning formatter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WasteAssembly {
+    pub payload: WastePayload,
+}
+
+/// Sort and deduplicate warning labels/ids for CLI stderr formatting.
+fn dedup_sorted(items: &[String]) -> String {
+    let mut unique = items.to_vec();
+    unique.sort();
+    unique.dedup();
+    unique.join(", ")
+}
+
+impl WasteAssembly {
+    /// Degraded-evidence warning lines for CLI stderr (empty when none fired).
+    pub(crate) fn warning_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let unknown = &self.payload.unknown_load_modes;
+        if !unknown.labels.is_empty() {
+            lines.push(format!(
+                "warning: {} catalog row(s) with unknown load_mode ({}) excluded from wedge routing",
+                unknown.count,
+                dedup_sorted(&unknown.labels)
+            ));
+        }
+        let unresolved = &self.payload.unresolved_rules;
+        if !unresolved.is_empty() {
+            lines.push(format!(
+                "warning: {} rule(s) with path globs too costly to evaluate ({}) excluded from never-fires detection",
+                unresolved.len(),
+                dedup_sorted(unresolved)
+            ));
+        }
+        lines
+    }
+}
+
+/// Assemble the ranked waste opportunities and degraded-evidence metadata.
+pub(crate) fn build_waste_payload(
     store: &Store,
-    _harness: &Harness,
     filter: &ScopeFilter,
     window: TimeRange,
-    format: Format,
-) -> Result<()> {
+) -> Result<WasteAssembly> {
     let catalog: Vec<_> = store
         .effective_catalog(window)?
         .into_iter()
@@ -200,71 +319,59 @@ pub(crate) fn waste(
 
     found.sort_by_key(|row| savings_rank(row.savings));
 
-    // Warn + count: the unknown rows above never reach a wedge, so the count
-    // is the visibility — stderr keeps it out of piped output (`usage` view
-    // warns the same way; see `missing_split_warning`).
-    if !unknown_load_modes.is_empty() {
-        let mut labels = unknown_load_modes.clone();
-        labels.sort();
-        labels.dedup();
-        eprintln!(
-            "{}",
-            Style::stderr().warn(&format!(
-                "warning: {} catalog row(s) with unknown load_mode ({}) excluded from wedge routing",
-                unknown_load_modes.len(),
-                labels.join(", ")
-            ))
-        );
-    }
-
-    // No silent coercion, same posture: a rule whose globs were too costly
-    // to evaluate never reaches the never-fires verdict, so the warning is
-    // the only trace — without it the exclusion would look like evidence.
-    if !verdict.unresolved.is_empty() {
-        let mut ids = verdict.unresolved.clone();
-        ids.sort();
-        ids.dedup();
-        eprintln!(
-            "{}",
-            Style::stderr().warn(&format!(
-                "warning: {} rule(s) with path globs too costly to evaluate ({}) excluded from never-fires detection",
-                verdict.unresolved.len(),
-                ids.join(", ")
-            ))
-        );
-    }
-
-    let wedges: Vec<serde_json::Value> = found
-        .iter()
+    let wedges: Vec<WasteRowPayload> = found
+        .into_iter()
         .map(|row| {
-            let (savings, savings_tokens) = match row.savings {
-                StartupSavings::Tokens(n) => ("tokens", Some(n)),
-                StartupSavings::UnknownSchema => ("unknown_schema", None),
-                StartupSavings::Declutter => ("declutter", None),
+            let savings_tokens = match row.savings {
+                StartupSavings::Tokens(n) => Some(n),
+                StartupSavings::UnknownSchema | StartupSavings::Declutter => None,
             };
-            serde_json::json!({
-                "wedge": row.wedge.label(),
-                "kind": row.kind,
-                "id": row.id,
-                "scope": row.scope,
-                "project": if row.project.is_empty() { None } else { Some(row.project) },
-                "savings": savings,
-                "savings_tokens": savings_tokens,
-                "startup_tokens": row.startup_tokens,
-                "on_demand_tokens": row.on_demand_tokens,
-                "uses": if is_usage_measurable(row.kind) { Some(row.uses) } else { None },
-                "suggestion": row.suggestion.clone(),
-            })
+            WasteRowPayload {
+                wedge: row.wedge.label().to_string(),
+                kind: row.kind.to_string(),
+                id: row.id.to_string(),
+                scope: row.scope.to_string(),
+                project: (!row.project.is_empty()).then(|| row.project.to_string()),
+                savings: row.savings.into(),
+                savings_tokens,
+                startup_tokens: row.startup_tokens,
+                on_demand_tokens: row.on_demand_tokens,
+                uses: is_usage_measurable(row.kind).then_some(row.uses),
+                suggestion: row.suggestion,
+            }
         })
         .collect();
-    let json = serde_json::json!({
-        "wedges": wedges,
-        "unknown_load_modes": {
-            "count": unknown_load_modes.len(),
-            "labels": unknown_load_modes,
+
+    Ok(WasteAssembly {
+        payload: WastePayload {
+            wedges,
+            unknown_load_modes: UnknownLoadModesPayload {
+                count: unknown_load_modes.len(),
+                labels: unknown_load_modes,
+            },
+            unresolved_rules: verdict.unresolved,
+            window: window_meta(window),
         },
-    });
-    let empty_msg = found.is_empty().then(|| {
+    })
+}
+
+pub(crate) fn waste(
+    store: &Store,
+    _harness: &Harness,
+    filter: &ScopeFilter,
+    window: TimeRange,
+    format: Format,
+) -> Result<()> {
+    let assembly = build_waste_payload(store, filter, window)?;
+
+    // Warn + count: excluded rows never reach a wedge, so stderr keeps the
+    // visibility out of piped output (`usage` view warns the same way).
+    for line in assembly.warning_lines() {
+        eprintln!("{}", Style::stderr().warn(&line));
+    }
+
+    let json = assembly.payload.cli_json()?;
+    let empty_msg = assembly.payload.wedges.is_empty().then(|| {
         empty_in_window(
             "nothing wasteful found — run `saniwalens analyze` first",
             window,
@@ -287,19 +394,17 @@ pub(crate) fn waste(
             Align::Right,
             Align::Left,
         ],
-        rows: found
+        rows: assembly
+            .payload
+            .wedges
             .iter()
             .map(|row| {
-                let uses_cell = if is_usage_measurable(row.kind) {
-                    row.uses.to_string()
-                } else {
-                    "-".to_string()
-                };
+                let uses_cell = row.uses.map_or_else(|| "-".to_string(), |n| n.to_string());
                 vec![
-                    row.wedge.label().to_string(),
+                    row.wedge.clone(),
                     format!("{}/{}", row.kind, row.id),
-                    scope_cell(row.scope, row.project),
-                    savings_cell(row.savings, row.startup_tokens),
+                    scope_cell(&row.scope, row.project.as_deref().unwrap_or("")),
+                    savings_cell(row.startup_savings(), row.startup_tokens),
                     uses_cell,
                     row.suggestion.clone(),
                 ]
@@ -395,5 +500,269 @@ mod tests {
             description: "Write git commit messages with hooks",
         };
         assert_eq!(catalog_entry(&catalog, &me).project, "beta");
+    }
+
+    #[test]
+    fn build_waste_payload_empty_store_matches_cli_and_web_contracts() {
+        let store = Store::in_memory().unwrap();
+        let assembly = build_waste_payload(&store, &ScopeFilter::All, TimeRange::ALL).unwrap();
+        assert!(assembly.payload.wedges.is_empty());
+        assert_eq!(
+            assembly.payload.unknown_load_modes,
+            UnknownLoadModesPayload {
+                count: 0,
+                labels: vec![],
+            }
+        );
+        assert!(assembly.payload.unresolved_rules.is_empty());
+        assert_eq!(assembly.payload.window, None);
+        assert!(assembly.warning_lines().is_empty());
+
+        assert_eq!(
+            assembly.payload.cli_json().unwrap(),
+            serde_json::json!({
+                "unknown_load_modes": { "count": 0, "labels": [] },
+                "wedges": [],
+            })
+        );
+    }
+
+    #[test]
+    fn build_waste_payload_surfaces_warnings_and_preserves_cli_json_contract() {
+        use crate::core::span::SessionStart;
+        use crate::core::surface::{LoadMode, Scope, Surface};
+        use crate::scratch::ScratchDir;
+        use crate::store::{IngestBatch, OpenMode, SessionMeta};
+
+        let dir = ScratchDir::new("saniwalens-waste-unit", "warnings");
+        let db = dir.join("store.db");
+        let hostile_glob = format!("{}*", "a/".repeat(260));
+        {
+            let mut store = Store::open(&db, OpenMode::ReadWrite).unwrap();
+            store
+                .replace_surfaces(&[
+                    Surface {
+                        kind: "claude_md".to_string(),
+                        id: "CLAUDE.md".to_string(),
+                        scope: Scope::Project("demo".to_string()),
+                        config_path: "/tmp/CLAUDE.md".to_string(),
+                        static_tokens: Some(1_000),
+                        startup_tokens: Some(1_000),
+                        load_mode: LoadMode::StartupFull,
+                        paths: vec![],
+                        description: None,
+                    },
+                    Surface {
+                        kind: "rule".to_string(),
+                        id: "hostile-rule".to_string(),
+                        scope: Scope::Global,
+                        config_path: "/tmp/rules/hostile.md".to_string(),
+                        static_tokens: Some(300),
+                        startup_tokens: Some(0),
+                        load_mode: LoadMode::PathConditional,
+                        paths: vec![hostile_glob],
+                        description: None,
+                    },
+                ])
+                .unwrap();
+            let meta = SessionMeta {
+                id: "s1".to_string(),
+                project: "demo".to_string(),
+                slug: "demo".to_string(),
+                root: String::new(),
+                source_path: "/tmp/s1.jsonl".to_string(),
+                sub_tokens: 0,
+                sub_agent_count: 0,
+                start: Some(SessionStart {
+                    timestamp_ms: 100_000_000,
+                    ctx: 9_000,
+                }),
+            };
+            store
+                .ingest(IngestBatch::new(&meta, &[], &[]).work_events(&[(
+                    100_000_000,
+                    "file_read",
+                    "main.rs",
+                    Some("/repo/src/main.rs"),
+                )]))
+                .unwrap();
+        }
+        // Inject a row with an unknown load_mode to test degraded-evidence warning surfacing.
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute(
+                "INSERT INTO surfaces (kind, id, scope, project, config_path, static_tokens, startup_tokens, load_mode, attrs_json, description)
+                 VALUES ('skill', 'weird-skill', 'global', '', '/tmp/weird/SKILL.md', 100, 20, 'mystery_mode', NULL, NULL)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&db, OpenMode::ReadOnly).unwrap();
+        let window = TimeRange {
+            start: Some(90_000),
+            end: Some(110_000),
+        };
+        let assembly = build_waste_payload(&store, &ScopeFilter::All, window).unwrap();
+
+        assert_eq!(assembly.payload.wedges.len(), 1);
+        assert_eq!(assembly.payload.wedges[0].wedge, "ALWAYS-ON HEAVY");
+        assert_eq!(assembly.payload.wedges[0].project.as_deref(), Some("demo"));
+        assert_eq!(assembly.payload.wedges[0].savings, WasteSavingsKind::Tokens);
+        assert_eq!(assembly.payload.wedges[0].savings_tokens, Some(1_000));
+        assert_eq!(assembly.payload.wedges[0].uses, None);
+        assert_eq!(
+            assembly.payload.unknown_load_modes,
+            UnknownLoadModesPayload {
+                count: 1,
+                labels: vec!["mystery_mode".to_string()],
+            }
+        );
+        assert_eq!(
+            assembly.payload.unresolved_rules,
+            vec!["hostile-rule".to_string()]
+        );
+        assert!(assembly.payload.window.is_some());
+
+        let warnings = assembly.warning_lines();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("unknown load_mode (mystery_mode)"));
+        assert!(warnings[1].contains("path globs too costly to evaluate (hostile-rule)"));
+
+        // Web payload serialization exposes unresolved_rules; CLI JSON omits it.
+        let web_json = serde_json::to_value(&assembly.payload).unwrap();
+        assert_eq!(
+            web_json["unresolved_rules"],
+            serde_json::json!(["hostile-rule"])
+        );
+        let cli_json = assembly.payload.cli_json().unwrap();
+        assert!(
+            !cli_json
+                .as_object()
+                .unwrap()
+                .contains_key("unresolved_rules")
+        );
+        assert!(cli_json.as_object().unwrap().contains_key("window"));
+        assert_eq!(cli_json["unknown_load_modes"]["count"], 1);
+    }
+
+    #[test]
+    fn build_waste_payload_covers_unknown_schema_unused_never_fires_and_redundant() {
+        use crate::core::span::SessionStart;
+        use crate::core::surface::{LoadMode, Scope, Surface};
+        use crate::store::{IngestBatch, SessionMeta};
+
+        let mut store = Store::in_memory().unwrap();
+        store
+            .replace_surfaces(&[
+                Surface {
+                    kind: "mcp_server".to_string(),
+                    id: "playwright".to_string(),
+                    scope: Scope::Global,
+                    config_path: "/tmp/mcp.json".to_string(),
+                    static_tokens: None,
+                    startup_tokens: None,
+                    load_mode: LoadMode::ToolSchema,
+                    paths: vec![],
+                    description: None,
+                },
+                Surface {
+                    kind: "skill".to_string(),
+                    id: "commit-a".to_string(),
+                    scope: Scope::Global,
+                    config_path: "/tmp/a/SKILL.md".to_string(),
+                    static_tokens: Some(400),
+                    startup_tokens: Some(40),
+                    load_mode: LoadMode::StartupDescription,
+                    paths: vec![],
+                    description: Some("Write git commit messages with hooks".to_string()),
+                },
+                Surface {
+                    kind: "skill".to_string(),
+                    id: "commit-b".to_string(),
+                    scope: Scope::Project("demo".to_string()),
+                    config_path: "/tmp/b/SKILL.md".to_string(),
+                    static_tokens: Some(400),
+                    startup_tokens: Some(40),
+                    load_mode: LoadMode::StartupDescription,
+                    paths: vec![],
+                    description: Some("Write git commits with hooks".to_string()),
+                },
+                Surface {
+                    kind: "rule".to_string(),
+                    id: "docs-rule".to_string(),
+                    scope: Scope::Global,
+                    config_path: "/tmp/docs.md".to_string(),
+                    static_tokens: Some(600),
+                    startup_tokens: Some(0),
+                    load_mode: LoadMode::PathConditional,
+                    paths: vec!["docs/**".to_string()],
+                    description: None,
+                },
+            ])
+            .unwrap();
+        let meta = SessionMeta {
+            id: "s1".to_string(),
+            project: "demo".to_string(),
+            slug: "demo".to_string(),
+            root: String::new(),
+            source_path: "/tmp/s1.jsonl".to_string(),
+            sub_tokens: 0,
+            sub_agent_count: 0,
+            start: Some(SessionStart {
+                timestamp_ms: 100_000_000,
+                ctx: 9_000,
+            }),
+        };
+        store
+            .ingest(IngestBatch::new(&meta, &[], &[]).work_events(&[(
+                100_000_000,
+                "file_read",
+                "main.rs",
+                Some("/repo/src/main.rs"),
+            )]))
+            .unwrap();
+
+        let all = build_waste_payload(&store, &ScopeFilter::All, TimeRange::ALL).unwrap();
+        // Ranking: UnknownSchema (playwright) before Declutter rows.
+        assert_eq!(all.payload.wedges[0].id, "playwright");
+        assert_eq!(
+            all.payload.wedges[0].savings,
+            WasteSavingsKind::UnknownSchema
+        );
+        assert_eq!(all.payload.wedges[0].savings_tokens, None);
+        assert_eq!(all.payload.wedges[0].project, None);
+        assert_eq!(all.payload.wedges[0].uses, Some(0));
+
+        assert!(
+            all.payload
+                .wedges
+                .iter()
+                .any(|w| w.id == "docs-rule" && w.wedge == "NEVER-FIRES" && w.uses.is_none())
+        );
+        assert!(
+            all.payload
+                .wedges
+                .iter()
+                .any(|w| w.id == "commit-a" && w.wedge == "REDUNDANT" && w.project.is_none())
+        );
+        assert!(all.payload.wedges.iter().any(|w| {
+            w.id == "commit-b" && w.wedge == "REDUNDANT" && w.project.as_deref() == Some("demo")
+        }));
+
+        // Scoped filter keeps only that scope's wedges.
+        let project_only = build_waste_payload(
+            &store,
+            &ScopeFilter::Project(Some("demo".to_string())),
+            TimeRange::ALL,
+        )
+        .unwrap();
+        assert!(
+            project_only
+                .payload
+                .wedges
+                .iter()
+                .all(|w| w.project.as_deref() == Some("demo"))
+        );
     }
 }

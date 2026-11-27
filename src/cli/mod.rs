@@ -297,6 +297,9 @@ enum Command {
         #[command(flatten)]
         format: FormatArgs,
     },
+    /// Interactive local Web dashboard (visual health check, overhead, and
+    /// catalog x usage explorer). Binds strictly to 127.0.0.1.
+    Web(crate::web::WebArgs),
 }
 
 pub fn run() -> Result<()> {
@@ -553,6 +556,15 @@ pub fn run() -> Result<()> {
             let entry = views::guide::Entry::preset(cli.harness, cli.profile, cli.language);
             views::guide::run_guide_entry(entry)
         }
+        Command::Web(args) => crate::web::run_web(
+            args,
+            harness,
+            config_db,
+            language,
+            resolved.language_source,
+            roots,
+            run_analyze,
+        ),
     }
 }
 

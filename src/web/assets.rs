@@ -1,0 +1,545 @@
+//! Embedded ES module dashboard assets and dev-dir override serving.
+
+use super::WebState;
+use super::http::{RawResponse, WebError};
+use super::query::percent_decode_path;
+
+struct EmbeddedAsset {
+    url_path: &'static str,
+    file_name: &'static str,
+    content_type: &'static str,
+    body: &'static str,
+}
+
+const ASSETS: &[EmbeddedAsset] = &[
+    EmbeddedAsset {
+        url_path: "/",
+        file_name: "index.html",
+        content_type: "text/html; charset=utf-8",
+        body: include_str!("assets/index.html"),
+    },
+    EmbeddedAsset {
+        url_path: "/index.html",
+        file_name: "index.html",
+        content_type: "text/html; charset=utf-8",
+        body: include_str!("assets/index.html"),
+    },
+    EmbeddedAsset {
+        url_path: "/assets/styles.css",
+        file_name: "styles.css",
+        content_type: "text/css; charset=utf-8",
+        body: include_str!("assets/styles.css"),
+    },
+    EmbeddedAsset {
+        url_path: "/assets/app.js",
+        file_name: "app.js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_str!("assets/app.js"),
+    },
+    EmbeddedAsset {
+        url_path: "/assets/api.js",
+        file_name: "api.js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_str!("assets/api.js"),
+    },
+    EmbeddedAsset {
+        url_path: "/assets/i18n.js",
+        file_name: "i18n.js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_str!("assets/i18n.js"),
+    },
+    EmbeddedAsset {
+        url_path: "/assets/charts.js",
+        file_name: "charts.js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_str!("assets/charts.js"),
+    },
+    EmbeddedAsset {
+        url_path: "/assets/views.js",
+        file_name: "views.js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_str!("assets/views.js"),
+    },
+];
+
+/// Decode and validate a static URL path, rejecting path traversal (`..`, `.`),
+/// backslashes, NUL bytes, and non-rooted paths.
+pub(crate) fn sanitize_static_path(path: &str) -> Result<String, WebError> {
+    let decoded = percent_decode_path(path).map_err(|_| WebError::NotFound)?;
+    if !decoded.starts_with('/') || decoded.contains('\0') || decoded.contains('\\') {
+        return Err(WebError::NotFound);
+    }
+    if decoded
+        .split('/')
+        .skip(1)
+        .any(|segment| segment == ".." || segment == ".")
+    {
+        return Err(WebError::NotFound);
+    }
+    Ok(decoded)
+}
+
+/// Serve `/` or `/assets/*` while rejecting path traversal segments (`..`, `.`),
+/// symlink escapes out of `dev_assets_dir`, and non-asset paths with `404 NotFound`.
+pub fn serve_static(state: &WebState, path: &str) -> Result<RawResponse, WebError> {
+    let decoded = sanitize_static_path(path)?;
+    let asset = ASSETS
+        .iter()
+        .find(|entry| entry.url_path == decoded)
+        .ok_or(WebError::NotFound)?;
+
+    if let Some(dev_dir) = &state.dev_assets_dir {
+        let base = std::fs::canonicalize(dev_dir).map_err(|_| WebError::NotFound)?;
+        let resolved =
+            std::fs::canonicalize(dev_dir.join(asset.file_name)).map_err(|_| WebError::NotFound)?;
+        if !resolved.starts_with(&base) || !resolved.is_file() {
+            return Err(WebError::NotFound);
+        }
+        let body = std::fs::read(&resolved).map_err(|_| WebError::NotFound)?;
+        return Ok(RawResponse::new(200, asset.content_type, body));
+    }
+
+    Ok(RawResponse::new(
+        200,
+        asset.content_type,
+        asset.body.as_bytes().to_vec(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::time::Instant;
+
+    use crate::adapter::harness::Harness;
+    use crate::core::optimize::AdvisorLanguage;
+    use crate::scratch::ScratchDir;
+    use crate::session_env::{EnvRoots, LanguageSource};
+    use crate::web::{ExchangeStore, SessionToken};
+
+    use super::*;
+
+    fn state_with_dev_dir(dev_dir: Option<std::path::PathBuf>) -> WebState {
+        WebState {
+            env_roots: EnvRoots {
+                state_home: None,
+                config_home: None,
+            },
+            home: None,
+            default_harness: Harness::Claude,
+            config_db: None,
+            explicit_db: None,
+            frozen: false,
+            initial_language: AdvisorLanguage::En,
+            language_source: LanguageSource::Default,
+            bound_port: 4567,
+            token: SessionToken::from_bytes([0x11; 32]),
+            exchanges: ExchangeStore::new(),
+            dev_assets_dir: dev_dir,
+            now: Instant::now,
+        }
+    }
+
+    #[test]
+    fn sanitize_static_path_blocks_traversal_even_when_targeting_valid_asset_names() {
+        assert_eq!(sanitize_static_path("/").unwrap(), "/");
+        assert_eq!(
+            sanitize_static_path("/assets/app.js").unwrap(),
+            "/assets/app.js"
+        );
+        for bad in [
+            "/assets/../index.html",
+            "/assets/%2e%2e/index.html",
+            "/assets/%2E%2E/",
+            "/assets/./app.js",
+            "/assets/..%2fCargo.toml",
+            "/assets/%2e%2e%5csecret",
+            "/assets/foo%00bar",
+            "relative/path",
+        ] {
+            let err = sanitize_static_path(bad).unwrap_err();
+            assert_eq!(err.status_code(), 404, "expected 404 for {bad}");
+        }
+    }
+
+    #[test]
+    fn embedded_assets_serve_all_routes_with_accurate_mime_types() {
+        let state = state_with_dev_dir(None);
+        let expected = [
+            ("/", "text/html; charset=utf-8"),
+            ("/index.html", "text/html; charset=utf-8"),
+            ("/assets/styles.css", "text/css; charset=utf-8"),
+            ("/assets/app.js", "application/javascript; charset=utf-8"),
+            ("/assets/api.js", "application/javascript; charset=utf-8"),
+            ("/assets/i18n.js", "application/javascript; charset=utf-8"),
+            ("/assets/charts.js", "application/javascript; charset=utf-8"),
+            ("/assets/views.js", "application/javascript; charset=utf-8"),
+        ];
+        for (path, mime) in expected {
+            let resp = serve_static(&state, path).unwrap_or_else(|e| panic!("failed {path}: {e}"));
+            assert_eq!(resp.status, 200, "path={path}");
+            assert_eq!(resp.content_type, mime, "path={path}");
+            assert!(!resp.body.is_empty(), "empty body for {path}");
+        }
+
+        let index = String::from_utf8(serve_static(&state, "/").unwrap().body).unwrap();
+        assert!(index.contains("/assets/styles.css"), "missing CSS link");
+        assert!(
+            index.contains(r#"<script type="module" src="/assets/app.js"></script>"#),
+            "missing module script tag"
+        );
+
+        for unknown in [
+            "/assets/missing.js",
+            "/assets/index.html",
+            "/styles.css",
+            "/favicon.ico",
+            "/assets/",
+        ] {
+            assert_eq!(
+                serve_static(&state, unknown).unwrap_err().status_code(),
+                404,
+                "expected 404 for {unknown}"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_assets_contain_zero_external_urls() {
+        let state = state_with_dev_dir(None);
+        for path in [
+            "/",
+            "/assets/styles.css",
+            "/assets/app.js",
+            "/assets/api.js",
+            "/assets/i18n.js",
+            "/assets/charts.js",
+            "/assets/views.js",
+        ] {
+            let body = String::from_utf8(serve_static(&state, path).unwrap().body).unwrap();
+            let cleaned = body.replace("http://www.w3.org/2000/svg", "");
+            let lower = cleaned.to_ascii_lowercase();
+            for forbidden in [
+                "http://",
+                "https://",
+                "//cdn",
+                "fonts.googleapis",
+                "unpkg.com",
+                "jsdelivr",
+                "cdnjs",
+            ] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "asset {path} must not contain external reference {forbidden:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn embedded_js_assets_forbid_unsafe_dom_injection() {
+        let state = state_with_dev_dir(None);
+        for path in [
+            "/assets/app.js",
+            "/assets/api.js",
+            "/assets/i18n.js",
+            "/assets/charts.js",
+            "/assets/views.js",
+        ] {
+            let body = String::from_utf8(serve_static(&state, path).unwrap().body).unwrap();
+            let lower = body.to_ascii_lowercase();
+            for forbidden in [
+                ".innerhtml",
+                ".outerhtml",
+                "document.write",
+                "insertadjacenthtml",
+            ] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "JS asset {path} must not use {forbidden}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dev_assets_dir_overrides_from_disk_and_blocks_symlink_traversal() {
+        let dir = ScratchDir::new("saniwalens-assets", "dev-override");
+        let dev_dir = dir.join("dev");
+        let outside_dir = dir.join("outside");
+        std::fs::create_dir_all(&dev_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        std::fs::write(
+            dev_dir.join("index.html"),
+            "<!doctype html><html><body>dev-override-ok</body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            dev_dir.join("app.js"),
+            "export const devMarker = 'from-disk';\n",
+        )
+        .unwrap();
+        let secret = outside_dir.join("secret.js");
+        std::fs::write(&secret, "export const secret = true;\n").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, dev_dir.join("api.js")).unwrap();
+
+        let state = state_with_dev_dir(Some(dev_dir));
+
+        let html = serve_static(&state, "/").unwrap();
+        assert_eq!(html.content_type, "text/html; charset=utf-8");
+        assert!(String::from_utf8_lossy(&html.body).contains("dev-override-ok"));
+
+        let js = serve_static(&state, "/assets/app.js").unwrap();
+        assert_eq!(js.content_type, "application/javascript; charset=utf-8");
+        assert!(String::from_utf8_lossy(&js.body).contains("from-disk"));
+
+        assert_eq!(
+            serve_static(&state, "/assets/../outside/secret.js")
+                .unwrap_err()
+                .status_code(),
+            404
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            serve_static(&state, "/assets/api.js")
+                .unwrap_err()
+                .status_code(),
+            404,
+            "symlink escaping dev_assets_dir must return 404"
+        );
+    }
+
+    #[test]
+    fn i18n_en_and_ja_dictionaries_and_glossary_have_identical_keys() {
+        let state = state_with_dev_dir(None);
+        let src = String::from_utf8(serve_static(&state, "/assets/i18n.js").unwrap().body).unwrap();
+
+        let en_map = extract_string_entries_in_block(&src, "en: {");
+        let ja_map = extract_string_entries_in_block(&src, "ja: {");
+        let en_keys: BTreeSet<String> = en_map.keys().cloned().collect();
+        let ja_keys: BTreeSet<String> = ja_map.keys().cloned().collect();
+        assert!(
+            en_keys.len() >= 50,
+            "expected rich i18n dictionary, got {} keys",
+            en_keys.len()
+        );
+        let missing_in_ja: Vec<_> = en_keys.difference(&ja_keys).collect();
+        let missing_in_en: Vec<_> = ja_keys.difference(&en_keys).collect();
+        assert!(
+            missing_in_ja.is_empty() && missing_in_en.is_empty(),
+            "en/ja mismatch: missing_in_ja={missing_in_ja:?}, missing_in_en={missing_in_en:?}"
+        );
+
+        // Verify template `{placeholder}` parity between English and Japanese.
+        for (key, en_val) in &en_map {
+            let ja_val = &ja_map[key];
+            assert!(!en_val.is_empty(), "empty en string for {key}");
+            assert!(!ja_val.is_empty(), "empty ja string for {key}");
+            assert_eq!(
+                extract_placeholders(en_val),
+                extract_placeholders(ja_val),
+                "placeholder mismatch for key {key}"
+            );
+        }
+
+        // Verify every literal `t(lang, "...")` reference across JS modules resolves.
+        for js_path in ["/assets/app.js", "/assets/charts.js", "/assets/views.js"] {
+            let js_src = String::from_utf8(serve_static(&state, js_path).unwrap().body).unwrap();
+            for used_key in extract_literal_t_keys(&js_src) {
+                assert!(
+                    en_keys.contains(&used_key),
+                    "{js_path} references missing i18n key {used_key:?}"
+                );
+            }
+        }
+
+        let glossary_start = src
+            .find("export const GLOSSARY = {")
+            .expect("GLOSSARY export in i18n.js");
+        let glossary_keys = extract_top_level_keys_in_block(&src[glossary_start..], "GLOSSARY = {");
+        let required_terms: BTreeSet<String> = [
+            "always-on",
+            "on-demand",
+            "path-conditional",
+            "residual",
+            "floor",
+            "wedge",
+            "unused",
+            "costly-rare",
+            "always-on-heavy",
+            "never-fires",
+            "redundant",
+            "orphaned",
+            "thrash",
+            "scope",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let missing_terms: Vec<_> = required_terms.difference(&glossary_keys).collect();
+        assert!(
+            missing_terms.is_empty(),
+            "missing required glossary terms: {missing_terms:?}"
+        );
+        for term in &glossary_keys {
+            let marker = format!("\"{term}\": {{");
+            let entry_block = slice_brace_block(&src[glossary_start..], &marker);
+            let term_block = slice_brace_block(entry_block, "term: {");
+            let body_block = slice_brace_block(entry_block, "body: {");
+            assert!(
+                term_block.contains("en:") && term_block.contains("ja:"),
+                "missing en/ja term in {term}"
+            );
+            assert!(
+                body_block.contains("en:") && body_block.contains("ja:"),
+                "missing en/ja body in {term}"
+            );
+        }
+    }
+
+    fn extract_string_entries_in_block(
+        src: &str,
+        marker: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        let block = slice_brace_block(src, marker);
+        let mut map = std::collections::BTreeMap::new();
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if let Some((k, rest)) = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.split_once("\": \""))
+            {
+                let val = rest.strip_suffix("\",").or_else(|| rest.strip_suffix('"'));
+                if let Some(val) = val {
+                    map.insert(k.to_string(), val.to_string());
+                }
+            }
+        }
+        map
+    }
+
+    fn extract_placeholders(template: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut rest = template;
+        while let Some(open) = rest.find('{') {
+            let after = &rest[open + 1..];
+            if let Some(close) = after.find('}') {
+                let name = &after[..close];
+                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    out.insert(name.to_string());
+                }
+                rest = &after[close + 1..];
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn extract_literal_t_keys(js_src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let needle = "t(lang, \"";
+        let mut rest = js_src;
+        while let Some(pos) = rest.find(needle) {
+            let after = &rest[pos + needle.len()..];
+            if let Some(end) = after.find('"') {
+                let key = &after[..end];
+                if !key.contains('{') && !key.ends_with('_') {
+                    out.push(key.to_string());
+                }
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn slice_brace_block<'a>(src: &'a str, marker: &str) -> &'a str {
+        let start = src
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing marker {marker:?}"));
+        let open_brace = src[start..]
+            .find('{')
+            .map(|offset| start + offset)
+            .expect("opening brace");
+        let bytes = src.as_bytes();
+        let mut i = open_brace;
+        let mut depth = 0usize;
+        let mut block_end = bytes.len();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' | b'\'' | b'`' => {
+                    let quote = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == quote {
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        block_end = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        &src[open_brace + 1..block_end]
+    }
+
+    fn extract_top_level_keys_in_block(src: &str, marker: &str) -> BTreeSet<String> {
+        let inner = slice_brace_block(src, marker);
+        let mut keys = BTreeSet::new();
+        let mut cur_depth = 0usize;
+        for line in inner.lines() {
+            let trimmed = line.trim();
+            if cur_depth == 0
+                && let Some(key) = trimmed
+                    .strip_prefix('"')
+                    .and_then(|rest| rest.split_once("\":"))
+                    .map(|(k, _)| k.to_string())
+            {
+                keys.insert(key);
+            }
+            let mut j = 0;
+            let lb = trimmed.as_bytes();
+            while j < lb.len() {
+                match lb[j] {
+                    b'"' | b'\'' | b'`' => {
+                        let q = lb[j];
+                        j += 1;
+                        while j < lb.len() {
+                            if lb[j] == b'\\' {
+                                j += 2;
+                                continue;
+                            }
+                            if lb[j] == q {
+                                break;
+                            }
+                            j += 1;
+                        }
+                    }
+                    b'{' => cur_depth += 1,
+                    b'}' => cur_depth = cur_depth.saturating_sub(1),
+                    _ => {}
+                }
+                j += 1;
+            }
+        }
+        keys
+    }
+}

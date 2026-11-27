@@ -14,3 +14,4 @@ pub mod session;
 pub mod session_env;
 pub mod store;
 pub mod time;
+pub mod web;

@@ -1,9 +1,9 @@
 # CLI Specification
 
 The CLI is the user's surface onto the stages (`architecture.md`): `analyze`
-populates the store, the **views** and `sql` read it, and `optimize` hands the
-findings to the harness's advisor session. This spec defines the command
-contract and the reporting model; exact flag spellings live with the
+populates the store, the **views**, `sql`, and `web` read it, and `optimize`
+hands the findings to the harness's advisor session. This spec defines the
+command contract and the reporting model; exact flag spellings live with the
 implementation and stay in sync via `.claude/rules/spec-sync.md`.
 
 ## `analyze` ― populate the store
@@ -187,6 +187,13 @@ Every command has a human form and a machine form, strictly separated.
   pins the JSON. Each metric carries `reason` (see *Reporting honesty*), the
   serialized `UnavailableReason` enum, and `direction == "unavailable"` exactly
   when `reason` is not null.
+- **`doctor`, `overhead`, `waste`, and `inventory`** likewise serialize from
+  typed payload structs (`cli/views/doctor.rs`, `cli/views/overhead.rs`,
+  `cli/views/waste.rs`, `cli/views/inventory.rs`, with shared `WindowMeta` in
+  `cli/window.rs`) so CLI `--format json` and `saniwalens web`'s `/api/views/*`
+  endpoints share a single source (`web.md`). `waste`'s `cli_json` omits
+  `unresolved_rules` (CLI prints those on stderr) while `/api/views/waste`
+  exposes them in JSON.
 
 `doctor`'s `--format` vocabulary is `table | json` only: `markdown` (and the
 `md` shorthand the other views accept) is refused at the flag stage
@@ -268,8 +275,10 @@ the variable is test-only, unsupported, and must never be set by users.
 ### Period ― narrow a report to a window of the history
 
 The windowed report views take `--since` / `--until` / `--last`, so "what did
-the agent cost last week" is a flag, not a `sql` query. `analyze`, `sql`, and
-`optimize` take none; they are whole-history by contract. Which commands are
+the agent cost last week" is a flag, not a `sql` query. `analyze`, `sql`,
+`optimize`, `tui`, `cleanup`, and `web` take none (`WHOLE_HISTORY` in
+`tests/cli_help_golden.rs`); `web` selects time windows interactively per API
+request in the browser instead of fixing one on argv. Which commands are
 windowed is derived from the subcommand tree (a command carrying `--last`),
 never a hand-maintained list; `tests/cli_help_golden.rs` pins that partition
 beside the `--help` captures.
@@ -471,6 +480,38 @@ slice off as complete; the JSON payload keeps its bare-array shape. The SQL
 text itself (argument or stdin) is unbounded — it is user-supplied input, not
 an amplification: only fetched rows balloon memory, and those are capped.
 
+## `web` ― interactive local dashboard
+
+```
+saniwalens web [--port <PORT>] [--no-open] [--frozen] [--db <path>]
+```
+
+Launches a local loopback-only HTTP server (`127.0.0.1:<port>`, default `0` for
+an OS-assigned ephemeral port) serving the embedded zero-build Web dashboard and
+typed JSON endpoints over the SQLite store. Full HTTP, security, API, and UI
+contracts live in `web.md` (`src/web/`).
+
+- **Global flags & language.** `--harness`, `--profile`, and `--language`
+  resolve through the same precedence chain as every other command; resolved
+  `language` (`en` | `ja`, via flag, `config.toml`, or OS locale) drives the Web
+  GUI's initial UI language, with live `EN / JA` toggling in the browser.
+- **Freshness & `--frozen`.** Startup opens the store through
+  `Session::open_read` ― running incremental `analyze` first unless `--frozen`
+  is set ― then drops the `Session` so each HTTP handler opens
+  `OpenMode::ReadOnly` independently. Under `--frozen`, an absent store fails
+  immediately with a non-zero exit before any listener binds.
+- **Explicit `--db`.** Locks the server to that single database file and disables
+  live harness switching (`harness_switchable: false`; requests naming another
+  harness fail with `409 Conflict`).
+- **Whole-history CLI.** `web` takes no `--last` / `--since` / `--until` flags
+  (`WHOLE_HISTORY` in `tests/cli_help_golden.rs`); time windows are chosen
+  interactively per API request.
+- **Browser launch & shutdown.** Prints the authenticated launch URL carrying a
+  single-use `#exchange=<hex>` fragment on stderr and opens the OS default
+  browser unless `--no-open` is passed (a browser-launch failure is non-fatal).
+  Installs `SIGINT` / `SIGTERM` handling before printing the URL so the server
+  exits cleanly with status 0.
+
 ## `optimize` ― act on the findings with an advisor session
 
 ```
@@ -514,16 +555,18 @@ and this paragraph together. `instructions` renders from the harness copy
 raw-input pointers name the harness whose rows the briefing renders.
 
 **Language.** `--language en|ja` (and the `language` config key, with the
-locale fallback beneath) switches the advisor's output language. The
-instruction is one sentence from a single source
-(`AdvisorLanguage::instruction_sentence` in `core::optimize`, carried on
-`HarnessCopy`); the briefing, headless, and apply instructions and the launch
-pointer all route through `instructions_for`, so every advisor-facing prompt
-carries it. Unset means English with no sentence, byte-identical to before;
-report tables stay English either way. The guided entry passes its `--language`
-preset (or the file default) to the inline run. Fixed protocol tokens are never
-translated: the `y`/`n`/`q` choice lines, the display-recovery line, and the
-headless proposal-only status line, so the `y`/`n`/`q` parse contract is
+locale fallback beneath) switches the user-facing language for the `optimize`
+advisor prompt, the `guide` TUI dialog, and the initial Web GUI (`web.md`);
+CLI report tables stay English. The advisor instruction is one sentence from a
+single source (`AdvisorLanguage::instruction_sentence` in `core::optimize`,
+carried on `HarnessCopy`); the briefing, headless, and apply instructions and
+the launch pointer all route through `instructions_for`, so every
+advisor-facing prompt carries it. Unset means English with no sentence,
+byte-identical to before. The guided entry passes its `--language` preset (or
+the file default) to the inline run, and `saniwalens web` passes the resolved
+language and source via `/api/meta`. Fixed protocol tokens are never translated:
+the `y`/`n`/`q` choice lines, the display-recovery line, and the headless
+proposal-only status line, so the `y`/`n`/`q` parse contract is
 language-independent. `optimize --verbose` names the deciding layer on stderr
 (`language: <en|ja> (decided by flag|config|locale|default)`), so prompt bytes
 are identical with or without the flag.

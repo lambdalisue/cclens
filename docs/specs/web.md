@@ -9,9 +9,9 @@ and guided drill-downs) and lets users act on findings directly from the
 browser.
 
 This specification defines the design intent and contract for `saniwalens web`.
-Code lands in vertical slices (Slices 1-4 below); existing specs
-(`architecture.md`, `cli.md`) are updated alongside each slice's implementation
-PR per `.claude/rules/spec-sync.md`.
+Code lands in vertical slices (Slice 1 MVP is landed; Slices 2-4 are planned
+below); existing specs (`architecture.md`, `cli.md`) are updated alongside each
+slice's implementation PR per `.claude/rules/spec-sync.md`.
 
 ## Design Goals & Non-Goals
 
@@ -50,62 +50,79 @@ The Web GUI is a peer presentation consumer of the store alongside `cli`:
 ```mermaid
 flowchart LR
     raw["transcripts + config"] -->|analyze| db[("SQLite<br/>sessions ・ surfaces ・ events")]
-    db --> core["pure core<br/>(findings ・ joins ・ typed view payloads)"]
+    db --> core["pure core + typed view payloads<br/>(core::* ・ cli/views/* ・ WindowMeta)"]
     core --> cli["cli / tui<br/>(tables ・ markdown ・ json)"]
-    core --> web["web core<br/>(router ・ auth ・ WebError)"]
-    web <--> http["thin HTTP adapter<br/>(isolated from handlers)"]
-    http <--> browser["local browser<br/>(ES modules + inline SVG)"]
+    core --> web["web core<br/>(src/web/{mod,api,auth,http,query,assets}.rs)"]
+    web <--> http["thin HTTP adapter<br/>(src/web/server.rs / tiny_http)"]
+    http <--> browser["local browser<br/>(src/web/assets/* ES modules + SVG)"]
 ```
 
 ### Single Source of Truth for View Data
 CLI `--format json` and Web `/api/views/*` MUST derive from the same **typed
-`Serialize` payload structs** (following the pattern already established in
+`Serialize` payload structs** (following the pattern in
 `src/cli/views/trend.rs`), not ad-hoc `serde_json::Value` mutation. Pure joins
-stay in `core` per `.claude/rules/pure-join-placement.md`; view payload
-assembly lives in the owning view/report module and is shared by both CLI JSON
-output and Web API handlers. The Web layer must never shell out to the CLI
-binary or parse terminal tables.
+stay in `core` per `.claude/rules/pure-join-placement.md`; typed view payload
+structs and builders (`DoctorPayload`, `OverheadPayload`, `WastePayload`,
+`InventoryPayload`, plus `WindowMeta` in `src/cli/window.rs`) live in their
+owning view modules (`src/cli/views/doctor.rs`, `src/cli/views/overhead.rs`,
+`src/cli/views/waste.rs`, `src/cli/views/inventory.rs`) and are shared by both
+CLI JSON output and `src/web/api.rs`. (`WastePayload::cli_json` omits
+`unresolved_rules` to preserve the CLI JSON contract where those ride stderr,
+while `/api/views/waste` includes them.) The Web layer must never shell out to
+the CLI binary or parse terminal tables.
 
 ### Module & HTTP-Library Isolation
-- `src/cli/mod.rs` carries only the `Command::Web` variant and a single-line
-  dispatch call, respecting the line-budget tripwire
-  (`tests/cli_mod_line_budget.rs`).
-- Server routing, security enforcement, query parsing (including
-  percent-decoding), `WebError` mapping, and API handlers operate over internal
-  value types (`RawRequest` / `RawResponse`) with **zero dependency on the HTTP
-  crate's request/response types**. This keeps all security and API contracts
-  unit-testable without sockets and keeps the HTTP library swappable in one
-  thin adapter module (mirroring `.claude/rules/format-isolation.md`).
+- `src/cli/mod.rs` carries only `Command::Web(crate::web::WebArgs)` and a
+  single dispatch call to `crate::web::run_web`, respecting the line-budget
+  tripwire (`tests/cli_mod_line_budget.rs`).
+- Server routing (`src/web/mod.rs`), HTTP value types and security headers
+  (`src/web/http.rs`), auth and `Host`/`Origin` enforcement (`src/web/auth.rs`),
+  query parsing including percent-decoding (`src/web/query.rs`), typed API
+  handlers (`src/web/api.rs`), and embedded asset serving (`src/web/assets.rs`)
+  operate over internal value types (`RawRequest` / `RawResponse`, `Method`,
+  `WebError`) with **zero dependency on `tiny_http`**. This keeps all security
+  and API contracts unit-testable without sockets and confines `tiny_http`
+  exclusively to `src/web/server.rs` (mirroring
+  `.claude/rules/format-isolation.md`).
 
 ### Store Ownership & Concurrency Model
 `Store` wraps `rusqlite::Connection` (`Send`, `!Sync`), and each harness owns a
 separate SQLite file (`harness.md`). Holding one `Mutex<Session>` across the
 server would serialize concurrent reads and block during `analyze`.
 
-- **Stateless per-request read opens**: `Arc<WebState>` holds owned startup
-  configuration (`EnvRoots`, default `Harness`, optional explicit `--db`,
-  `frozen`, initial `AdvisorLanguage`, `SessionToken`, bound port, optional dev
-  assets dir) and **never holds an open `Store`**. Each read API request
-  borrows a fresh `SessionEnv` from `EnvRoots` and opens the target harness's
-  store with `OpenMode::ReadOnly` for the duration of that request.
+- **Stateless per-request read opens**: `Arc<WebState>` (`src/web/mod.rs`) holds
+  owned startup configuration (`EnvRoots`, `home`, `default_harness`,
+  `config_db`, optional `explicit_db`, `frozen`, `initial_language`,
+  `language_source`, `bound_port`, `SessionToken`, `ExchangeStore`, optional
+  `dev_assets_dir`, clock `now`) and **never holds an open `Store`**. Startup
+  (`run_web` in `src/web/server.rs`) opens and drops `Session::open_read` up
+  front to refresh/validate the store; each read API request borrows a fresh
+  `SessionEnv` from `WebState::session_env()` and opens the target harness's
+  store with `OpenMode::ReadOnly` (validated by `guard_harness`) for the
+  duration of that request.
+- **Unanalyzed harnesses in switchable mode**: When `--db` is not locked and a
+  secondary harness's SQLite file does not yet exist on disk, API handlers
+  return `200 OK` with `store_exists: false, empty: true` instead of failing or
+  creating an empty database.
 - **Explicit `--db` lock**: When `--db <path>` is passed explicitly, the server
   binds to that single store and disables harness switching
   (`harness_switchable: false` in `GET /api/meta`; requests naming another
-  harness return `409 Conflict`).
+  harness return `409 Conflict` with error code `harness_locked`).
 - **Write serialization**: Mutating store jobs (`POST /api/analyze`, Slice 3)
   acquire a per-harness in-flight guard (`Mutex<HashSet<Harness>>`) so only one
   writer runs per store at a time, using `OpenMode::ReadWrite` on a worker
   thread while readers continue against SQLite's `busy_timeout`.
 
 ### Error Handling & Response Hygiene
-The Web layer uses a dedicated `WebError` enum (implementing `Display` +
-`Error` + `status_code()`) rather than string-matching `anyhow::Error`:
+`src/web/http.rs` defines a dedicated `WebError` enum (implementing `Display` +
+`Error` + `status_code()` + `error_code()`) rather than string-matching
+`anyhow::Error`:
 - `BadRequest` (`400`), `Unauthorized` (`401`), `Forbidden` (`403`),
-  `NotFound` (`404`), `Conflict` (`409`), `PayloadTooLarge` (`413`),
-  `Internal(anyhow::Error)` (`500`).
-- `Internal` logs details to stderr and returns a generic safe message to the
-  client so internal OS paths or SQLite diagnostics never leak into HTTP
-  responses.
+  `NotFound` (`404`), `MethodNotAllowed` (`405`), `Conflict` (`409`),
+  `PayloadTooLarge` (`413`), `Internal(anyhow::Error)` (`500`).
+- `Internal` logs details to stderr (`saniwalens web: internal error: ...`) and
+  returns a generic safe message (`"internal server error"`) to the client so
+  internal OS paths or SQLite diagnostics never leak into HTTP responses.
 
 ## Command Contract
 
@@ -121,8 +138,8 @@ same precedence chain as every other command (`cli.md`).
 - **`--no-open`**: Start the server and print the launch URL on stderr without
   launching the system browser (essential for SSH/headless/CI/tests).
 - **`--frozen`**: Skip startup auto-refresh and open the store read-only;
-  mutating endpoints (`POST /api/analyze`, `POST /api/optimize/*`) return
-  `409 Conflict` explaining that the server is running in frozen mode.
+  mutating endpoints (`POST /api/analyze`, `POST /api/optimize/*`, Slices 3-4)
+  return `409 Conflict` explaining that the server is running in frozen mode.
 - **Subcommand partition**: `web` carries no `--last` flag (time windows are
   selected interactively per request), so it joins `WHOLE_HISTORY` in
   `tests/cli_help_golden.rs`.
@@ -155,14 +172,16 @@ unjustified dependency cost.
     licenses ok, sources ok`) with zero new version duplicates and zero
     `deny.toml` changes.
 - **Bounded threads & non-blocking SSE**:
-  - Normal HTTP requests are dispatched to a bounded worker pool so one slow
-    query cannot stall others.
+  - `src/web/server.rs` dispatches normal HTTP requests to a bounded worker
+    pool (`4` worker threads, queue bound `16`, `200 ms` accept poll interval)
+    so one slow query cannot stall others, with `SIGINT`/`SIGTERM` handlers
+    installed before printing the launch URL on stderr.
   - Long-lived SSE streams (`GET /api/jobs/:id/events`, Slice 3+) run on a
     separate bounded pool (e.g. max 4 concurrent streams) and read from their
-    event channel with a short `recv_timeout` (e.g. 250 ms) that checks the
-    shared shutdown `AtomicBool` and yields EOF (`Ok(0)`) on shutdown. This
-    prevents SSE connections from starving regular API requests or hanging
-    process exit.
+    event channel with a short `recv_timeout` (e.g. 250 ms) that checks
+    `ServerHandle::shutdown_flag()` (`Arc<AtomicBool>`) and yields EOF
+    (`Ok(0)`) on shutdown. This prevents SSE connections from starving regular
+    API requests or hanging process exit.
 
 ## Security Model
 
@@ -191,44 +210,54 @@ DNS rebinding) and local argv snooping:
      (non-short-circuiting XOR accumulation with `std::hint::black_box`, or
      `subtle`). Missing or invalid tokens return `401 Unauthorized`.
 3. **Host header verification (DNS rebinding defense)**:
-   - Every request whose `Host` header is not exactly `127.0.0.1:<port>` or
-     `localhost:<port>` (case-insensitive hostname, exact port match) is
-     rejected with `403 Forbidden`.
+   - `validate_host` (`src/web/auth.rs`) rejects any request whose `Host` header
+     is missing, duplicated (`single_header` in `src/web/server.rs`), or not
+     exactly `127.0.0.1:<port>` or `localhost:<port>` (case-insensitive
+     hostname, exact port match, no leading zeros) with `403 Forbidden`.
 4. **Origin verification on mutations**:
-   - Every non-`GET`/`HEAD` request must carry an `Origin` header matching
-     `http://127.0.0.1:<port>` or `http://localhost:<port>`; missing or
-     mismatched `Origin` fails with `403 Forbidden`.
+   - Every non-`GET`/`HEAD` request must carry a single `Origin` header matching
+     `http://127.0.0.1:<port>` or `http://localhost:<port>`; missing,
+     duplicated, or mismatched `Origin` fails with `403 Forbidden`.
 5. **Request body size limit**:
    - Every request body read is bounded via `Read::take(MAX_BODY_BYTES + 1)`
-     (default `64 KiB` for JSON control endpoints); exceeding the cap fails
-     immediately with `413 Payload Too Large`.
+     (`MAX_BODY_BYTES = 64 KiB` in `src/web/http.rs`, plus `body_length()`
+     pre-check in `src/web/server.rs`); exceeding the cap fails immediately
+     with `413 Payload Too Large`.
 6. **Strict offline CSP & headers**:
-   - Responses carry:
+   - Responses carry (`apply_security_headers` in `src/web/http.rs`):
      - `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'`
      - `X-Content-Type-Options: nosniff`
      - `Cache-Control: no-store` on all `/api/*` responses
-7. **Privacy & output hygiene**:
+7. **Privacy, path-traversal, & output hygiene**:
    - Raw transcript secrets are never added to the store
      (`.claude/rules/session-data-privacy.md`).
+   - `sanitize_static_path` (`src/web/assets.rs`) rejects `..`, `.`,
+     backslashes, and NUL bytes after percent-decoding, and dev-mode file reads
+     canonicalize and enforce `starts_with(&base)` to block symlink escapes.
    - All dynamic text rendered in HTML/SVG uses DOM text APIs
-     (`textContent` / `createElementNS` / escaped attributes), never raw
-     `innerHTML` interpolation.
+     (`textContent` / `createElementNS` / `setAttribute`), never raw
+     `innerHTML` / `outerHTML` / `document.write` / `insertAdjacentHTML`
+     interpolation (enforced by unit tests in `src/web/assets.rs`).
 
 ## Frontend Architecture & Packaging
 
-- **Zero-build vanilla ES Modules**: Modular files (`index.html`, `styles.css`,
-  `app.js`, `api.js`, `i18n.js`, `charts/*.js`, `views/*.js`) embedded in the
-  binary via `include_str!` and served under `/` and `/assets/*`.
+- **Zero-build vanilla ES Modules**: Flat modular files under
+  `src/web/assets/` (`index.html`, `styles.css`, `app.js`, `api.js`, `i18n.js`,
+  `charts.js`, `views.js`) embedded in the binary via `include_str!` in
+  `src/web/assets.rs` and served under `/` (`/index.html`) and `/assets/*`.
 - **Nix / crate packaging contract**: Because `craneLib.filterCargoSources`
-  only keeps Cargo/Rust files, `flake.nix`'s `proseSources` filter MUST
-  include the embedded web asset tree so `nix build` matches `cargo build`.
+  only keeps Cargo/Rust files, `flake.nix`'s `proseSources` filter includes
+  `src/web/assets` and `src/web/assets/` so `nix build` matches `cargo build`.
+  `Cargo.toml` does not exclude `src/web/assets/`.
 - **Developer workflow**: An opt-in dev override (`SANIWALENS_WEB_DEV_DIR`)
   allows serving assets directly from disk for instant browser-reload iteration
   without recompiling Rust. In normal runs, only embedded assets are served.
-- **Visualization**: Custom inline SVG components (stacked bars, 2x2 scatter /
-  bubble plots, line/bar trends, heatmaps) with interactive hover tooltips,
-  click-to-explain side panels, and keyboard accessibility. Zero external
-  libraries or CDNs.
+- **Visualization**: Custom inline SVG components in `src/web/assets/charts.js`
+  (overhead stacked bar + per-project floors, Config x Usage 2x2 scatter map
+  with Prune zone, hover/click inspection) and story/explorer cards in
+  `src/web/assets/views.js` with interactive glossary `?` popovers and keyboard
+  accessibility (`Escape` / click-outside dismissal). Zero external libraries
+  or CDNs.
 - **Export**: Users can download the current view snapshot as a self-contained
   single HTML file directly from the browser (Slice 2).
 
@@ -250,31 +279,41 @@ DNS rebinding) and local argv snooping:
 
 All API endpoints live under `/api/` and return `application/json` (except SSE
 streams). Errors return `{ "error": { "code": "...", "message": "..." } }`.
-Query parameters are percent-decoded before parsing.
+Query parameters are percent-decoded before parsing (`src/web/query.rs`). Both
+`GET` and `HEAD` are supported on read endpoints (`HEAD` clears the response
+body).
 
-### Auth & Meta (Slice 1)
-- `POST /api/auth/exchange`: Trades a single-use, unexpired exchange code for
-  the active session token (`401` on invalid/expired/reused code; `Origin`
-  verified).
-- `GET /api/meta`: Active harness, available harnesses, `harness_switchable`,
-  profiles, resolved language + source, store path & freshness, frozen flag,
-  known projects.
+### Auth & Meta (Slice 1 ― Landed)
+- `POST /api/auth/exchange`: Trades a single-use, unexpired exchange code
+  (`{ "code": "..." }`) for `{ "token": "..." }` (`401` on
+  invalid/expired/reused code; `Origin` verified; `400` on invalid JSON).
+- `GET /api/meta?harness=`: Active `harness`, `available_harnesses`,
+  `harness_switchable`, `profiles`, resolved `language` + `language_source`,
+  `frozen`, `store_exists`, `store_path`, `analyzed_at`, `session_count`,
+  `project_count`, and `projects`.
 
-### Read Endpoints (Slices 1-2)
-- `GET /api/views/doctor?harness=&scope=&last=&since=&until=`: Structured
-  health check findings (global + per-project), session stats, cost summary.
-- `GET /api/views/overhead?harness=&last=&since=&until=`: Session-start context
-  floor reconciled against readable config surfaces.
-- `GET /api/views/waste?harness=&scope=&last=&since=&until=`: Ranked config
-  cleanup opportunities with savings and evidence.
-- `GET /api/views/inventory?harness=&scope=&last=&since=&until=`: Full catalog
-  x usage rows (feeds the 2x2 Config x Usage map and filterable table).
+### Read Endpoints (Slice 1 Landed; Slice 2 Planned)
+- `GET /api/views/doctor?harness=&scope=&last=&since=&until=` (Slice 1):
+  `DoctorViewResponse` (`harness`, `store_exists`, `empty`, `session_count`,
+  `project_count`, plus flattened `DoctorPayload` with `global`, `projects`, and
+  optional `window`).
+- `GET /api/views/overhead?harness=&last=&since=&until=` (Slice 1):
+  `OverheadViewResponse` (`harness`, `store_exists`, `empty`, `session_count`,
+  `project_count`, plus flattened `OverheadPayload` with `floor`,
+  `config_tokens`, `residual`, `per_project`, and optional `window`).
+- `GET /api/views/waste?harness=&scope=&last=&since=&until=` (Slice 1):
+  `WasteViewResponse` (`harness`, `store_exists`, `empty`, plus flattened
+  `WastePayload` with `wedges`, `unknown_load_modes`, `unresolved_rules`, and
+  optional `window`).
+- `GET /api/views/inventory?harness=&scope=&last=&since=&until=` (Slice 1):
+  `InventoryViewResponse` (`harness`, `store_exists`, `empty`, plus flattened
+  `InventoryPayload` with `surfaces` and optional `window`).
 - `GET /api/views/failures`, `/stuck`, `/trend`, `/usage`, `/models`,
-  `/sessions`, `/prompts` (Slice 2): Remaining curated views.
-- `POST /api/sql` (Slice 2, read-only): Execute arbitrary read-only SQL against
-  `OpenMode::ReadOnly` with the same row cap as `saniwalens sql`.
+  `/sessions`, `/prompts` (Slice 2 ― Planned): Remaining curated views.
+- `POST /api/sql` (Slice 2 ― Planned, read-only): Execute arbitrary read-only SQL
+  against `OpenMode::ReadOnly` with the same row cap as `saniwalens sql`.
 
-### Action Endpoints (Slices 3-4)
+### Action Endpoints (Slices 3-4 ― Planned)
 - `POST /api/analyze` + `GET /api/jobs/:id/events` (Slice 3): Trigger
   incremental `analyze` for the selected harness and stream progress/stats.
 - `GET /api/config` & `POST /api/config` (Slice 3): Inspect and update
@@ -289,28 +328,30 @@ Query parameters are percent-decoded before parsing.
 
 ## Vertical Slice Roadmap
 
-| Slice | User-Visible Value | Scope |
-| --- | --- | --- |
-| **Slice 1 (MVP)** | Launch `saniwalens web`, inspect visual Health Check, Overhead stacked bar, and Config x Usage 2x2 map with `en`/`ja` explanations and interactive harness/scope/window filters. | Server + security foundation (one-time exchange, `Host`/`Origin`, body limit, CSP, `WebError`), `/api/meta`, typed payloads for `doctor`/`overhead`/`waste`/`inventory`, core SVG charts, inline glossary tooltips, `en`/`ja` toggle. |
-| **Slice 2** | Deep-dive every remaining view (`failures`, `stuck`, `trend`, `usage`, `models`, `sessions`, `prompts`), run read-only SQL queries, and export a single-file HTML snapshot. | Remaining read APIs, trend/timeline/friction charts, SQL explorer with presets, HTML snapshot download. |
-| **Slice 3** | Keep data fresh and manage saniwalens settings directly from the browser. | `POST /api/analyze` + bounded SSE progress, `config.toml` GUI editor (harness/language/profiles), `cleanup` manager. |
-| **Slice 4** | Act on optimization findings safely from the browser with visual diffs and one-click backup/rollback. | Briefing viewer, `optimize` plan streaming, interactive diff review, selective apply & backup restore, copyable interactive launch command. |
+| Slice | Status | User-Visible Value | Scope |
+| --- | --- | --- | --- |
+| **Slice 1 (MVP)** | **Landed** | Launch `saniwalens web`, inspect visual Health Check, Overhead stacked bar, and Config x Usage 2x2 map with `en`/`ja` explanations and interactive harness/scope/window filters. | Server + security foundation (`src/web/mod.rs`, `src/web/http.rs`, `src/web/auth.rs`, `src/web/query.rs`, `src/web/api.rs`, `src/web/assets.rs`, `src/web/server.rs`), `/api/meta`, typed payloads in `src/cli/views/doctor.rs`, `src/cli/views/overhead.rs`, `src/cli/views/waste.rs`, `src/cli/views/inventory.rs` + `WindowMeta` in `src/cli/window.rs`, zero-build UI under `src/web/assets/`, inline glossary tooltips, `en`/`ja` toggle. |
+| **Slice 2** | **Planned** | Deep-dive every remaining view (`failures`, `stuck`, `trend`, `usage`, `models`, `sessions`, `prompts`), run read-only SQL queries, and export a single-file HTML snapshot. | Remaining read APIs, trend/timeline/friction charts, SQL explorer with presets, HTML snapshot download. |
+| **Slice 3** | **Planned** | Keep data fresh and manage saniwalens settings directly from the browser. | `POST /api/analyze` + bounded SSE progress, `config.toml` GUI editor (harness/language/profiles), `cleanup` manager. |
+| **Slice 4** | **Planned** | Act on optimization findings safely from the browser with visual diffs and one-click backup/rollback. | Briefing viewer, `optimize` plan streaming, interactive diff review, selective apply & backup restore, copyable interactive launch command. |
 
 ## Verification Strategy
 
-- **Unit tests (socket-free via `RawRequest` / `RawResponse`)**:
+- **Unit tests (socket-free via `RawRequest` / `RawResponse` in `src/web/http.rs`, `src/web/auth.rs`, `src/web/query.rs`, `src/web/api.rs`, `src/web/assets.rs`, `src/web/server.rs`)**:
   `SessionToken` redaction and constant-time verification, one-time exchange
   expiry & replay rejection, `Host`/`Origin` validation, request body cap
   (`413`), percent-decoding & query parameter parsing, `WebError` status
   mapping & internal-error redaction, `--frozen` / `--db` conflict guards,
-  typed view-payload parity with CLI JSON, i18n key parity (`en` vs `ja`).
-- **Integration tests**: Real server bound to `127.0.0.1:0` against a synthetic
-  SQLite fixture verifying HTTP status codes, JSON contracts, CSP/security
-  headers, concurrent read requests across harnesses, and clean shutdown via
-  `ServerHandle`.
-- **E2E tests**: Launch the compiled binary with `web --no-open --port 0`,
-  extract the printed URL + exchange code from stderr, exchange for a session
-  token, verify `/` and `/api/views/doctor` respond cleanly, and confirm clean
-  shutdown.
+  typed view-payload parity with CLI JSON, static path traversal & dev-dir
+  symlink escape rejection, zero external URLs / zero unsafe DOM injection, and
+  i18n key + placeholder parity (`en` vs `ja`).
+- **Integration & E2E tests (`tests/web_dashboard.rs`)**: Real server bound to
+  `127.0.0.1:0` against a synthetic SQLite fixture verifying HTTP status codes,
+  JSON parity with CLI `--format json`, CSP/security headers, concurrent read
+  requests across threads, and clean shutdown via `ServerHandle`; plus E2E runs
+  of `saniwalens web --no-open --port 0` verifying stderr launch URL + exchange
+  code, `/api/views/doctor`, `--frozen` missing-DB non-zero exit, non-frozen
+  auto-refresh, harness switching, and clean `SIGINT` shutdown.
 - **Gates**: `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`,
-  `cargo test`, and `cargo deny check`.
+  `cargo test`, `tests/prose_reference_gate.rs`, `tests/cli_help_golden.rs`,
+  `tests/cli_mod_line_budget.rs`, and `cargo deny check`.

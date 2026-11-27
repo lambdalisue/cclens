@@ -62,6 +62,11 @@
           # runs those tests - needs the tree, not just Cargo sources.
           || rel == "tests/golden"
           || pkgs.lib.hasPrefix "tests/golden/" rel
+          # Embedded zero-build Web GUI assets (`include_str!` in
+          # `src/web/assets.rs`) are `.html`/`.css`/`.js`, which
+          # `filterCargoSources` strips out.
+          || rel == "src/web/assets"
+          || pkgs.lib.hasPrefix "src/web/assets/" rel
           # `tests/pr_scaffold.rs` executes `scripts/pr_scaffold.py` via
           # `CARGO_MANIFEST_DIR` (line 19, `.expect` at line 28), so the
           # package build needs that one file - not the whole `scripts/`

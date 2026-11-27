@@ -2513,3 +2513,26 @@ fn the_epoch_index_leaves_windowed_output_byte_identical() {
         "the window must catch data for this check to be non-vacuous"
     );
 }
+
+#[test]
+fn distinct_projects_returns_sorted_unique_non_empty_slugs() {
+    let mut store = Store::in_memory().unwrap();
+    assert!(store.distinct_projects().unwrap().is_empty());
+
+    let mut s1 = session("s1");
+    s1.project = "beta".to_string();
+    let mut s2 = session("s2");
+    s2.project = "alpha".to_string();
+    let mut s3 = session("s3");
+    s3.project = "beta".to_string();
+    let mut s4 = session("s4");
+    s4.project = String::new();
+    for s in [&s1, &s2, &s3, &s4] {
+        store.ingest(IngestBatch::new(s, &[], &[])).unwrap();
+    }
+
+    assert_eq!(
+        store.distinct_projects().unwrap(),
+        vec!["alpha".to_string(), "beta".to_string()]
+    );
+}

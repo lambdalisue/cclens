@@ -69,17 +69,17 @@ Scenario: 空のストアまたは `--frozen` でストア未存在の場合に�
 ## 受け入れ基準
 
 ### 機能・UX
-- [ ] `saniwalens web [--port <PORT>] [--no-open] [--frozen] [--db <path>]` サブコマンドが追加され、グローバルフラグ（`--harness`, `--profile`, `--language`）と既存の優先順位で連動する
-- [ ] 既定では `127.0.0.1:0` にバインドし、OS 既定ブラウザで `#exchange=<hex>` 付き URL を開く（`--no-open` で抑止、起動失敗時も URL を stderr に表示して継続）
-- [ ] 以下 4 ビューが **型付き `Serialize` ペイロード構造体**（`serde_json::Value` の動的組み立てを廃止）として CLI 出力から分離され、CLI `--format json` と Web API の単一ソースになる:
+- [x] `saniwalens web [--port <PORT>] [--no-open] [--frozen] [--db <path>]` サブコマンドが追加され、グローバルフラグ（`--harness`, `--profile`, `--language`）と既存の優先順位で連動する
+- [x] 既定では `127.0.0.1:0` にバインドし、OS 既定ブラウザで `#exchange=<hex>` 付き URL を開く（`--no-open` で抑止、起動失敗時も URL を stderr に表示して継続）
+- [x] 以下 4 ビューが **型付き `Serialize` ペイロード構造体**（`serde_json::Value` の動的組み立てを廃止）として CLI 出力から分離され、CLI `--format json` と Web API の単一ソースになる:
   - `POST /api/auth/exchange`（単回消費・30秒有効の引き換えコードをセッショントークンへ交換）
   - `GET /api/meta`（ハーネス・利用可能ハーネス・`harness_switchable`・プロファイル・解決済み言語・ストア鮮度・プロジェクト一覧・frozen 状態）
   - `GET /api/views/doctor`
   - `GET /api/views/overhead`
   - `GET /api/views/waste`
   - `GET /api/views/inventory`
-- [ ] クエリパラメータ（`scope=project:<slug>` 等）はパーセントデコードした上で解析する
-- [ ] ダッシュボード UI（ビルド不要の Vanilla ES Modules + Inline SVG、`include_str!` 埋め込み）が以下を提供する:
+- [x] クエリパラメータ（`scope=project:<slug>` 等）はパーセントデコードした上で解析する
+- [x] ダッシュボード UI（ビルド不要の Vanilla ES Modules + Inline SVG、`include_str!` 埋め込み）が以下を提供する:
   - 起動直後に `location.hash` から引き換えコードを取得・`history.replaceState` で URL から消去し、`POST /api/auth/exchange` でセッショントークンを取得（JS メモリのみに保持）
   - ストーリーカード形式の健康診断（「何が起きているか / なぜ損か / 次の一手」＋実行コマンドコピー）
   - セッション開始時コンテキストの横積み上げバー（`overhead`：設定由来 vs residual の色分けと解説）
@@ -87,32 +87,32 @@ Scenario: 空のストアまたは `--frozen` でストア未存在の場合に�
   - ハーネス（`harness_switchable` が true のとき）・スコープ（all / global / project）・期間（all / 7d / 30d / カスタム）の動的切替
   - 専門用語（always-on / on-demand / residual / wedge 等）の `?` インライン解説ツールチップ
   - 初期言語の自動連動とヘッダーの `EN / JA` 即時トグル
-- [ ] 開発用環境変数（`SANIWALENS_WEB_DEV_DIR`）指定時のみディスクからアセット直読みでき、通常起動時はバイナリ埋め込みアセットのみ配信する
+- [x] 開発用環境変数（`SANIWALENS_WEB_DEV_DIR`）指定時のみディスクからアセット直読みでき、通常起動時はバイナリ埋め込みアセットのみ配信する
 
 ### Rust 設計・並行性・エラー処理
-- [ ] `Arc<WebState>` は `Store` / `Session` を常駐させず（`rusqlite::Connection` は `!Sync`）、owned な `EnvRoots` と起動設定のみを保持し、各 Read リクエストで `OpenMode::ReadOnly` の `Store` を短命に開く
-- [ ] HTTP クレート依存を薄いアダプタモジュールに隔離し、ルーティング・認証・セキュリティ検証・ハンドラは純粋な値型（`RawRequest` / `RawResponse`）で実装してソケット不要で単体テスト可能にする
-- [ ] `web` 層専用の `WebError` enum（`400/401/403/404/409/413/500`）を定義し、`Internal(anyhow::Error)` は詳細を stderr にのみ出してレスポンスには内部パスや SQLite 詳細を漏らさない
-- [ ] 通常リクエストは上限付きスレッドで並列処理し、`SIGINT`/`SIGTERM` で共有 `Arc<AtomicBool>`＋`Server::unblock()` によりクリーン終了する（Slice 3 の SSE 用独立スレッド分離を想定した境界にする）
+- [x] `Arc<WebState>` は `Store` / `Session` を常駐させず（`rusqlite::Connection` は `!Sync`）、owned な `EnvRoots` と起動設定のみを保持し、各 Read リクエストで `OpenMode::ReadOnly` の `Store` を短命に開く
+- [x] HTTP クレート依存を薄いアダプタモジュールに隔離し、ルーティング・認証・セキュリティ検証・ハンドラは純粋な値型（`RawRequest` / `RawResponse`）で実装してソケット不要で単体テスト可能にする
+- [x] `web` 層専用の `WebError` enum（`400/401/403/404/409/413/500`）を定義し、`Internal(anyhow::Error)` は詳細を stderr にのみ出してレスポンスには内部パスや SQLite 詳細を漏らさない
+- [x] 通常リクエストは上限付きスレッドで並列処理し、`SIGINT`/`SIGTERM` で共有 `Arc<AtomicBool>`＋`Server::unblock()` によりクリーン終了する（Slice 3 の SSE 用独立スレッド分離を想定した境界にする）
 
 ### セキュリティ・プライバシー
-- [ ] バインド先は `127.0.0.1` 固定（`0.0.0.0` 不可）
-- [ ] 起動ごとに `getrandom` で 256-bit `SessionToken([u8; 32])`（`Debug` は `"[REDACTED]"` 出力）を生成し、全 `/api/*`（`/api/auth/exchange` 除く）で固定長バイト配列に対する定数時間比較を行う（不正・欠落は `401`）
-- [ ] ブラウザ起動 URL には長期セッショントークンではなく **単回消費・30 秒有効の引き換えコード** を渡し、argv 露出リスクを最小化する
-- [ ] `Host` ヘッダ検証により `127.0.0.1:<port>` / `localhost:<port>` 以外を `403` で拒否する（DNS Rebinding 対策）
-- [ ] 非 `GET`/`HEAD` リクエストは同一オリジンの `Origin` ヘッダを必須とする（欠落・不一致は `403`）
-- [ ] リクエストボディ読み込みに `Read::take(MAX_BODY_BYTES + 1)`（既定 64 KiB）の上限を設け、超過時は `413 Payload Too Large` を返す
-- [ ] 全レスポンスにオフライン強制 `Content-Security-Policy`（`default-src 'self'` 等）と `X-Content-Type-Options: nosniff`、`/api/*` に `Cache-Control: no-store` を付与する
-- [ ] 外部 URL（CDN・Web フォント等）への参照が埋め込みアセット内に一切存在しない
-- [ ] HTML/SVG 描画は DOM テキスト API を使用し、未エスケープの `innerHTML` 補間を行わない（XSS 防止）
+- [x] バインド先は `127.0.0.1` 固定（`0.0.0.0` 不可）
+- [x] 起動ごとに `getrandom` で 256-bit `SessionToken([u8; 32])`（`Debug` は `"[REDACTED]"` 出力）を生成し、全 `/api/*`（`/api/auth/exchange` 除く）で固定長バイト配列に対する定数時間比較を行う（不正・欠落は `401`）
+- [x] ブラウザ起動 URL には長期セッショントークンではなく **単回消費・30 秒有効の引き換えコード** を渡し、argv 露出リスクを最小化する
+- [x] `Host` ヘッダ検証により `127.0.0.1:<port>` / `localhost:<port>` 以外を `403` で拒否する（DNS Rebinding 対策）
+- [x] 非 `GET`/`HEAD` リクエストは同一オリジンの `Origin` ヘッダを必須とする（欠落・不一致は `403`）
+- [x] リクエストボディ読み込みに `Read::take(MAX_BODY_BYTES + 1)`（既定 64 KiB）の上限を設け、超過時は `413 Payload Too Large` を返す
+- [x] 全レスポンスにオフライン強制 `Content-Security-Policy`（`default-src 'self'` 等）と `X-Content-Type-Options: nosniff`、`/api/*` に `Cache-Control: no-store` を付与する
+- [x] 外部 URL（CDN・Web フォント等）への参照が埋め込みアセット内に一切存在しない
+- [x] HTML/SVG 描画は DOM テキスト API を使用し、未エスケープの `innerHTML` 補間を行わない（XSS 防止）
 
 ### アーキテクチャ・配布・ゲート
-- [ ] 依存スパイクで確認した極小クレート構成（HTTP サーバー + `getrandom` + シグナル処理）が `cargo deny check` を新規例外ゼロで通過する
-- [ ] `src/cli/mod.rs` には `Command::Web` と 1 行 dispatch のみを置き、`tests/cli_mod_line_budget.rs` を通す
-- [ ] `tests/cli_help_golden.rs` の `WHOLE_HISTORY` に `"web"` を追加し、既存 11 ビューの `--help` および `--format json` 出力がバイト同一を維持する
-- [ ] `docs/specs/web.md`・`docs/specs/architecture.md`・`docs/specs/cli.md` を同一 PR で同期し、`tests/prose_reference_gate.rs` を通す
-- [ ] `flake.nix` の `proseSources` に Web アセットを含め、`nix build`（利用可能なら）および `cargo install --path .` 相当でビルド・テストが通る
-- [ ] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
+- [x] 依存スパイクで確認した極小クレート構成（HTTP サーバー + `getrandom` + シグナル処理）が `cargo deny check` を新規例外ゼロで通過する
+- [x] `src/cli/mod.rs` には `Command::Web` と 1 行 dispatch のみを置き、`tests/cli_mod_line_budget.rs` を通す
+- [x] `tests/cli_help_golden.rs` の `WHOLE_HISTORY` に `"web"` を追加し、既存 11 ビューの `--help` および `--format json` 出力がバイト同一を維持する
+- [x] `docs/specs/web.md`・`docs/specs/architecture.md`・`docs/specs/cli.md` を同一 PR で同期し、`tests/prose_reference_gate.rs` を通す
+- [x] `flake.nix` の `proseSources` に Web アセットを含め、`nix build`（利用可能なら）および `cargo install --path .` 相当でビルド・テストが通る
+- [x] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
 
 ## テスト戦略（t_wada スタイル Outside-In）
 
@@ -187,8 +187,8 @@ cargo deny check
 - **XSS / 文字化け**: トランスクリプト由来の文字列には任意の文字（`<script>` や bidi 制御文字等）が混ざり得る。フロントエンドは必ず `textContent` / `createElementNS` 等で描画すること。
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] CLI `--format json` と Web API のパリティテストおよびセキュリティテストがすべてパスする
-- [ ] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
-- [ ] コードレビュー完了（spec compliance + code quality）
-- [ ] `docs/specs/web.md`・`docs/specs/architecture.md`・`docs/specs/cli.md` および `flake.nix` が更新済み
+- [x] 全 BDD シナリオが自動テストとして実装されパスする
+- [x] CLI `--format json` と Web API のパリティテストおよびセキュリティテストがすべてパスする
+- [x] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
+- [x] コードレビュー完了（spec compliance + code quality）
+- [x] `docs/specs/web.md`・`docs/specs/architecture.md`・`docs/specs/cli.md` および `flake.nix` が更新済み

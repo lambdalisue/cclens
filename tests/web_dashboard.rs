@@ -2108,3 +2108,187 @@ fn e2e_analyze_post_sse_completion_reflects_doctor() {
 
     terminate_web_child(guard);
 }
+
+// ---- Slice 3 Task 3: cleanup manager (list + keep-N sweep) ----
+
+fn post_cleanup(addr: SocketAddr, token: &str, body: &[u8]) -> HttpResponse {
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    send_http(
+        addr,
+        "POST",
+        "/api/cleanup",
+        &[
+            ("Origin", &origin),
+            ("X-Saniwalens-Token", token),
+            ("Content-Type", "application/json"),
+        ],
+        body,
+    )
+}
+
+fn get_cleanup(addr: SocketAddr, token: &str) -> HttpResponse {
+    send_http(
+        addr,
+        "GET",
+        "/api/cleanup",
+        &[("X-Saniwalens-Token", token)],
+        &[],
+    )
+}
+
+fn stamp_mtime(path: &Path, secs: u64) {
+    use std::time::{Duration, SystemTime};
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+
+#[test]
+fn integration_cleanup_get_preview_sweep_get_round_trip_over_tcp() {
+    let dir = ScratchDir::new("saniwalens-web-cleanup", "roundtrip");
+    let plans = dir.join("state").join("saniwalens").join("plans");
+    let backups = dir.join("state").join("saniwalens").join("backups");
+    std::fs::create_dir_all(&plans).unwrap();
+    std::fs::create_dir_all(&backups).unwrap();
+    for (name, body, secs) in [
+        ("plan-oldest.md", "old", 100),
+        ("plan-mid.md", "mid!", 200),
+        ("plan-newest.md", "newest!", 300),
+    ] {
+        std::fs::write(plans.join(name), body).unwrap();
+        stamp_mtime(&plans.join(name), secs);
+    }
+    let generation = backups.join("2026-01-01T00-00-00");
+    std::fs::create_dir_all(&generation).unwrap();
+    std::fs::write(generation.join("a.md"), "12345").unwrap();
+
+    let handle = ServerHandle::spawn(synthetic_config(&dir, None, false), 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    // GET: both areas listed with names, sizes, mtimes, and totals.
+    let listed = get_cleanup(addr, &token);
+    assert_eq!(listed.status, 200);
+    let listed_json = listed.json();
+    assert_eq!(listed_json["total_count"], 4);
+    assert_eq!(listed_json["total_bytes"], 3 + 4 + 7 + 5);
+    let areas = listed_json["areas"].as_array().unwrap();
+    assert_eq!(areas[0]["area"], "plans");
+    assert_eq!(areas[0]["count"], 3);
+    // Newest-first display order.
+    assert_eq!(areas[0]["entries"][0]["name"], "plan-newest.md");
+    assert_eq!(areas[0]["entries"][2]["name"], "plan-oldest.md");
+    assert!(
+        areas[0]["entries"][0]["modified"]
+            .as_str()
+            .unwrap()
+            .starts_with("1970-01-01T00:05:00")
+    );
+    assert_eq!(areas[1]["area"], "backups");
+    assert_eq!(areas[1]["count"], 1);
+    assert_eq!(areas[1]["total_bytes"], 5);
+
+    // POST dry_run: preview names the oldest victim and frees nothing.
+    let preview = post_cleanup(addr, &token, br#"{"keep":2,"dry_run":true}"#);
+    assert_eq!(preview.status, 200);
+    let preview_json = preview.json();
+    assert_eq!(preview_json["dry_run"], true);
+    assert_eq!(preview_json["victim_count"], 1);
+    assert_eq!(preview_json["freed_bytes"], 3);
+    assert!(plans.join("plan-oldest.md").exists());
+
+    // POST real: the oldest generation is deleted, the newest two stay.
+    let swept = post_cleanup(addr, &token, br#"{"keep":2,"dry_run":false}"#);
+    assert_eq!(swept.status, 200);
+    let swept_json = swept.json();
+    assert_eq!(swept_json["victim_count"], 1);
+    assert!(!plans.join("plan-oldest.md").exists());
+    assert!(plans.join("plan-mid.md").exists());
+    assert!(plans.join("plan-newest.md").exists());
+
+    // GET again: the listing reflects the sweep.
+    let relisted = get_cleanup(addr, &token);
+    assert_eq!(relisted.status, 200);
+    let relisted_json = relisted.json();
+    assert_eq!(relisted_json["total_count"], 3);
+    assert_eq!(relisted_json["areas"][0]["count"], 2);
+
+    // keep boundary rejections over TCP.
+    for (body, code) in [
+        (r#"{"keep":-1,"dry_run":true}"#, "invalid_keep"),
+        (r#"{"keep":2}"#, "invalid_dry_run"),
+        (r#"not json"#, "invalid_json"),
+    ] {
+        let rejected = post_cleanup(addr, &token, body.as_bytes());
+        assert_eq!(rejected.status, 400, "{body}");
+        assert_eq!(rejected.json()["error"]["code"], code, "{body}");
+    }
+
+    handle.shutdown();
+}
+
+#[test]
+fn integration_cleanup_guards_over_tcp() {
+    let dir = ScratchDir::new("saniwalens-web-cleanup", "guards");
+    let handle = ServerHandle::spawn(synthetic_config(&dir, None, false), 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+
+    // Missing token -> 401.
+    let no_token = send_http(
+        addr,
+        "POST",
+        "/api/cleanup",
+        &[("Origin", &origin), ("Content-Type", "application/json")],
+        br#"{"keep":2,"dry_run":true}"#,
+    );
+    assert_eq!(no_token.status, 401);
+
+    // Missing Origin -> 403.
+    let no_origin = send_http(
+        addr,
+        "POST",
+        "/api/cleanup",
+        &[
+            ("X-Saniwalens-Token", &token),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"keep":2,"dry_run":true}"#,
+    );
+    assert_eq!(no_origin.status, 403);
+
+    // Over-cap body -> 413 via the shared route guard.
+    let big = vec![b'x'; MAX_BODY_BYTES + 1];
+    let too_big = send_http(
+        addr,
+        "POST",
+        "/api/cleanup",
+        &[
+            ("Origin", &origin),
+            ("X-Saniwalens-Token", &token),
+            ("Content-Type", "application/json"),
+        ],
+        &big,
+    );
+    assert_eq!(too_big.status, 413);
+
+    handle.shutdown();
+
+    // Frozen mode rejects the mutation but still serves the read.
+    let frozen = ServerHandle::spawn(synthetic_config(&dir, None, true), 0).unwrap();
+    let frozen_addr = frozen.addr();
+    let frozen_url = frozen.issue_launch_url().unwrap();
+    let frozen_token = exchange_token(frozen_addr, &frozen_url);
+    let denied = post_cleanup(frozen_addr, &frozen_token, br#"{"keep":2,"dry_run":true}"#);
+    assert_eq!(denied.status, 409);
+    assert_eq!(denied.json()["error"]["code"], "frozen_mode");
+    let readable = get_cleanup(frozen_addr, &frozen_token);
+    assert_eq!(readable.status, 200);
+    frozen.shutdown();
+}

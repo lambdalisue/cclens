@@ -142,4 +142,4 @@ grep -rn "pub.*fn " src/cli/handoff.rs src/cli/headless.rs src/cli/deliver.rs
 - [x] 許可パス境界・TOCTOU・途中失敗巻き戻し・ロールバック復元の安全性主張がすべて実テストで裏付けられている
 - [x] `HeadlessRun` による子プロセス回収がタイムアウト・異常終了・`SIGINT` の全経路でテストされている
 - [x] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
-- [ ] コードレビュー完了・ドキュメント更新済み
+- [x] コードレビュー完了・ドキュメント更新済み

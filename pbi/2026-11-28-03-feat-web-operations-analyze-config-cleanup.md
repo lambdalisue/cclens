@@ -74,7 +74,7 @@ Scenario: cleanup 画面で保存済みプランとバックアップを一覧�
 ### 品質・ゲート
 - [x] すべての `POST` エンドポイントで `Origin` 検証・トークン検証・`64 KiB` ボディ上限が強制される
 - [x] `docs/specs/web.md` を更新し、`tests/prose_reference_gate.rs` を通す
-- [ ] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
+- [x] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
 
 ## テスト戦略（t_wada スタイル Outside-In）
 
@@ -127,8 +127,8 @@ grep -rn "pub fn " src/cli/cleanup.rs
 - **`--db` 明示時の `POST /api/analyze`**: `--db` 明示起動時は明示された DB と既定ハーネスに対してのみ `analyze` を許可し、別ハーネス指定は `409 Conflict` にすること。
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] SSE 接続中の並行 Read および `SIGINT`/シャットダウン時の即時終了が統合テストで証明されている
-- [ ] `config.toml` のコメント/未知キー保持と `cleanup` のパス境界安全性がテストされている
-- [ ] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
-- [ ] コードレビュー完了・ドキュメント更新済み
+- [x] 全 BDD シナリオが自動テストとして実装されパスする
+- [x] SSE 接続中の並行 Read および `SIGINT`/シャットダウン時の即時終了が統合テストで証明されている
+- [x] `config.toml` のコメント/未知キー保持と `cleanup` のパス境界安全性がテストされている
+- [x] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
+- [x] コードレビュー完了・ドキュメント更新済み

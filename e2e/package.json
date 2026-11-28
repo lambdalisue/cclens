@@ -1,0 +1,20 @@
+{
+  "name": "saniwalens-web-e2e",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Isolated Playwright e2e for saniwalens web. Excluded from cargo packaging.",
+  "type": "module",
+  "scripts": {
+    "e2e": "playwright test",
+    "e2e-smoke": "playwright test tests/smoke.spec.ts",
+    "install-browsers": "playwright install --with-deps chromium"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1",
+    "@types/node": "^22.7.0",
+    "typescript": "5.6.3"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

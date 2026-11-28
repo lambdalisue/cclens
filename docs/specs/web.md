@@ -151,7 +151,7 @@ same precedence chain as every other command (`cli.md`).
 - **`--no-open`**: Start the server and print the launch URL on stderr without
   launching the system browser (essential for SSH/headless/CI/tests).
 - **`--frozen`**: Skip startup auto-refresh and open the store read-only;
-  mutating endpoints (`POST /api/analyze`, `POST /api/optimize/*`, Slices 3-4)
+  mutating endpoints (`POST /api/analyze`, `POST /api/config`, `POST /api/optimize/*`, Slices 3-4)
   return `409 Conflict` explaining that the server is running in frozen mode.
 - **Subcommand partition**: `web` carries no `--last` flag (time windows are
   selected interactively per request), so it joins `WHOLE_HISTORY` in
@@ -300,7 +300,8 @@ DNS rebinding) and local argv snooping:
   explanations, action suggestions, and glossary tooltips immediately without
   reloading data.
 - **Persistence**: An optional "Save as default" action writes `language` to
-  `config.toml` via the existing safe TOML upsert seam (Slice 3).
+  `config.toml` via the shared safe TOML upsert seam
+  (`src/adapter/config_file.rs`, Slice 3 Task 2 ― Landed).
 - **Data vs. prose separation**: API responses carry structured domain facts
   (enums, counts, tokens, file paths, scope labels, evidence keys); the
   frontend `i18n` catalog renders human-readable explanations in the active
@@ -380,14 +381,23 @@ body).
   `authorizer`; requires `Origin` and `X-Saniwalens-Token`, and remains enabled
   under `--frozen`.
 
-### Action Endpoints (Slice 3 Task 1 ― Landed; rest Planned)
+### Action Endpoints (Slice 3 Tasks 1-2 ― Landed; cleanup Planned)
 - `POST /api/analyze` + `GET /api/jobs/:id/events` (Slice 3 Task 1 ― Landed):
   Trigger incremental `analyze` for the selected harness (`202 Accepted` with
   `{ "job_id" }`; `409 Conflict` with `already_running` / `frozen_mode` /
   `harness_locked`) and stream progress/stats as `text/event-stream` frames
   (token in `X-Saniwalens-Token` header, never in the query).
-- `GET /api/config` & `POST /api/config` (Slice 3): Inspect and update
-  `config.toml` (`default_harness`, `language`, `profiles`).
+- `GET /api/config` & `POST /api/config` (Slice 3 Task 2 ― Landed): Inspect and
+  update `config.toml` (`default_harness`, `language`, `profiles`). `GET`
+  returns the file's own values plus the resolved effective defaults and is
+  allowed under `--frozen`. `POST` (`Origin` + token, `64 KiB` cap,
+  `409 Conflict` under `--frozen`) validates every value before writing
+  (known harness / known language / `profile_name_is_valid` names, `400`
+  otherwise) and persists through the shared line-based TOML upsert in
+  `src/adapter/config_file.rs` — the same implementation the guided TUI
+  (`src/cli/views/guide.rs`) uses — so comments and unknown keys survive.
+  The header language toggle offers one-click "save this language as
+  default" (`src/web/assets/views.js`, `src/web/assets/app.js`).
 - `GET /api/cleanup` & `POST /api/cleanup` (Slice 3): List and prune saved
   plans and backups via the existing `cli::cleanup` seam.
 - `POST /api/optimize/briefing`, `POST /api/optimize/plan`,
@@ -402,7 +412,7 @@ body).
 | --- | --- | --- | --- |
 | **Slice 1 (MVP)** | **Landed** | Launch `saniwalens web`, inspect visual Health Check, Overhead stacked bar, and Config x Usage 2x2 map with `en`/`ja` explanations and interactive harness/scope/window filters. | Server + security foundation (`src/web/mod.rs`, `src/web/http.rs`, `src/web/auth.rs`, `src/web/query.rs`, `src/web/api.rs`, `src/web/assets.rs`, `src/web/server.rs`), `/api/meta`, typed payloads in `src/cli/views/doctor.rs`, `src/cli/views/overhead.rs`, `src/cli/views/waste.rs`, `src/cli/views/inventory.rs` + `WindowMeta` in `src/cli/window.rs`, zero-build UI under `src/web/assets/`, inline glossary tooltips, `en`/`ja` toggle. |
 | **Slice 2** | **Landed** | Deep-dive every remaining view (`failures`, `stuck`, `trend`, `usage`, `models`, `sessions`, `prompts`), run read-only SQL queries, and export CSV/JSON or a token-free single-file HTML snapshot. | Typed payloads across `src/cli/views/failures.rs`, `src/cli/views/stuck.rs`, `src/cli/views/trend.rs`, `src/cli/views/usage.rs`, `src/cli/views/models.rs`, `src/cli/views/sessions.rs`, and `src/cli/views/prompts.rs`; remaining 7 `/api/views/*` endpoints; `GET /api/sql/schema` + read-only `POST /api/sql`; `Harness::capabilities()` on `/api/meta`; 6-tab UI, 5 new inline SVG charts, and SQL explorer (`src/web/assets/views_extra.js`, `src/web/assets/charts_extra.js`); RFC 4180 formula-neutralized CSV/JSON and token-free single-file HTML snapshot (`src/web/assets/export.js`). |
-| **Slice 3** | **Planned** | Keep data fresh and manage saniwalens settings directly from the browser. | `POST /api/analyze` + bounded SSE progress, `config.toml` GUI editor (harness/language/profiles), `cleanup` manager. |
+| **Slice 3** | **Tasks 1-2 Landed, cleanup Planned** | Keep data fresh and manage saniwalens settings directly from the browser. | `POST /api/analyze` + bounded SSE progress (Task 1 ― Landed), `config.toml` GUI editor (harness/language/profiles, Task 2 ― Landed), `cleanup` manager (Planned). |
 | **Slice 4** | **Planned** | Act on optimization findings safely from the browser with visual diffs and one-click backup/rollback. | Briefing viewer, `optimize` plan streaming, interactive diff review, selective apply & backup restore, copyable interactive launch command. |
 
 ## Verification Strategy
@@ -431,7 +441,11 @@ body).
   acceptance (`202` + job id, `409` on double-start / `--frozen` / `--db`
   lock), SSE progress-before-completion with per-event flush, reads served
   during an open stream, and sub-second `ServerHandle::shutdown` with a stream
-  open; plus an E2E `POST /api/analyze` → SSE `done` → `/api/views/doctor`
+  open; plus Slice 3 Task 2 coverage: `POST /api/config` validation (`400`
+  on unknown harness / language / profile name), a comment- and
+  unknown-key-preserving round trip over a synthetic `XDG_CONFIG_HOME`,
+  one-click language-default save, and `409 Conflict` under `--frozen`;
+  plus an E2E `POST /api/analyze` → SSE `done` → `/api/views/doctor`
   reflection loop against synthetic transcripts.
 - **Gates**: `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`,
   `cargo test`, `tests/prose_reference_gate.rs`, `tests/cli_help_golden.rs`,

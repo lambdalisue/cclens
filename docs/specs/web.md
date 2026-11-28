@@ -448,6 +448,17 @@ body).
   `kilocode` → `$XDG_CONFIG_HOME/kilo` else `~/.config/kilo`, plus the
   store's known project roots — pinned by `tests/web_optimize_api.rs`
   (stub-subprocess E2E through the real `HeadlessRun`, synthetic fixtures).
+  The browser surface on top of those endpoints (Task 4) is the Optimize tab
+  (`src/web/assets/optimize.js`, rendered through `src/web/assets/views_extra.js`
+  with state and SSE streaming in `src/web/assets/app.js`): health cards and
+  the waste/inventory explorer hand off via `optimize.open`, the briefing
+  renders as a collapsible preview with a one-click CLI copy, plan progress
+  streams on the shared `GET /api/jobs/:id/events` route with a header token
+  and client-side cancel/wait, diffs render line-by-line through `textContent`
+  only, proposal-only items stay checkbox-free, and apply runs behind a
+  dry-run preview plus an explicit backup-generation modal with one-click
+  rollback — pinned by `src/web/assets.rs` (dictionary parity, header-token
+  SSE, diff-branch and fence-note markers) and `tests/web_dashboard.rs`.
 
 ## Vertical Slice Roadmap
 
@@ -456,7 +467,7 @@ body).
 | **Slice 1 (MVP)** | **Landed** | Launch `saniwalens web`, inspect visual Health Check, Overhead stacked bar, and Config x Usage 2x2 map with `en`/`ja` explanations and interactive harness/scope/window filters. | Server + security foundation (`src/web/mod.rs`, `src/web/http.rs`, `src/web/auth.rs`, `src/web/query.rs`, `src/web/api.rs`, `src/web/assets.rs`, `src/web/server.rs`), `/api/meta`, typed payloads in `src/cli/views/doctor.rs`, `src/cli/views/overhead.rs`, `src/cli/views/waste.rs`, `src/cli/views/inventory.rs` + `WindowMeta` in `src/cli/window.rs`, zero-build UI under `src/web/assets/`, inline glossary tooltips, `en`/`ja` toggle. |
 | **Slice 2** | **Landed** | Deep-dive every remaining view (`failures`, `stuck`, `trend`, `usage`, `models`, `sessions`, `prompts`), run read-only SQL queries, and export CSV/JSON or a token-free single-file HTML snapshot. | Typed payloads across `src/cli/views/failures.rs`, `src/cli/views/stuck.rs`, `src/cli/views/trend.rs`, `src/cli/views/usage.rs`, `src/cli/views/models.rs`, `src/cli/views/sessions.rs`, and `src/cli/views/prompts.rs`; remaining 7 `/api/views/*` endpoints; `GET /api/sql/schema` + read-only `POST /api/sql`; `Harness::capabilities()` on `/api/meta`; 6-tab UI, 5 new inline SVG charts, and SQL explorer (`src/web/assets/views_extra.js`, `src/web/assets/charts_extra.js`); RFC 4180 formula-neutralized CSV/JSON and token-free single-file HTML snapshot (`src/web/assets/export.js`). |
 | **Slice 3** | **Landed** | Keep data fresh and manage saniwalens settings directly from the browser. | `POST /api/analyze` + bounded SSE progress (Task 1), `config.toml` GUI editor (harness/language/profiles, Task 2), `cleanup` manager (Task 3). |
-| **Slice 4** | **Planned** | Act on optimization findings safely from the browser with visual diffs and one-click backup/rollback. | Briefing viewer, `optimize` plan streaming, interactive diff review, selective apply & backup restore, copyable interactive launch command. |
+| **Slice 4** | **Landed** | Act on optimization findings safely from the browser with visual diffs and one-click backup/rollback. | Briefing viewer, `optimize` plan streaming, interactive diff review, selective apply & backup restore, copyable interactive launch command (Optimize tab). |
 
 ## Verification Strategy
 

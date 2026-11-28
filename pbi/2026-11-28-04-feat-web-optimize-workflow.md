@@ -53,25 +53,25 @@ Scenario: 許可外パスへの書き込み・外部変更（TOCTOU）・`--froz
 ## 受け入れ基準
 
 ### ブリーフィング・プラン生成
-- [ ] `POST /api/optimize/briefing`（`Origin` + トークン必須）が既存の `core::optimize` を呼び出してブリーフィング本文・対象項目サマリ・ハーネス実行モード（`interactive` / `headless`）・CLI 再現コマンドを返す
-- [ ] `POST /api/optimize/plan`（Headless ハーネス向け、`Origin` + トークン必須）が以下を満たす:
+- [x] `POST /api/optimize/briefing`（`Origin` + トークン必須）が既存の `core::optimize` を呼び出してブリーフィング本文・対象項目サマリ・ハーネス実行モード（`interactive` / `headless`）・CLI 再現コマンドを返す
+- [x] `POST /api/optimize/plan`（Headless ハーネス向け、`Origin` + トークン必須）が以下を満たす:
   - 既存の `BriefingFile`（`0600` ポインタファイル）と `HeadlessRun` RAII ガード（子プロセス強制回収・タイムアウト境界・`SIGINT` 時の確実な停止）を再利用する
   - Slice 3 のジョブ基盤＋SSE 経由で進捗（経過時間・イベント数・ログ抜粋）を配信し、プロセス異常終了やタイムアウトを構造化エラーで通知する
   - プランテキストを `$XDG_STATE_HOME/saniwalens/plans/` に `0600` で保存し、構造化された変更提案（対象パス、変更種別、before/after テキスト、SHA-256 事前チェックサム、proposal-only 項目）を返す
   - Interactive ハーネスに対して呼ばれた場合は `409 Conflict` で理由と代替手順（ブリーフィング＋CLI コマンド）を返す
 
 ### 安全な選択適用・バックアップ・ロールバック
-- [ ] `POST /api/optimize/apply`（`Origin` + トークン必須）が以下をすべて満たす:
+- [x] `POST /api/optimize/apply`（`Origin` + トークン必須）が以下をすべて満たす:
   - **許可パス境界（Allowlist）**: 書き換え対象は正規化後の実パス（シンボリックリンク解決後）が「対象ハーネスのグローバル設定ルート（例: `~/.claude`, `~/.config/opencode`, `~/.config/kilo`）」または「ストアに記録された既知プロジェクトルート配下の設定ファイル（`.claude/`, `CLAUDE.md`, `AGENTS.md`, `.kilorules`, `kilo.json` 等）」に収まるもののみ許可。範囲外・シンボリックリンク越境は全件ロールバック前に `403 Forbidden` で拒否する
   - **TOCTOU 防止**: リクエストに含まれる各ファイルの事前 SHA-256 チェックサムを適用直前に再検証し、1 件でも不一致なら何も書かずに `409 Conflict` で中断する
   - **バックアップ世代とマニフェスト**: 変更前に `$XDG_STATE_HOME/saniwalens/backups/<timestamp-id>/` を `0700` で作成し、変更前ファイル群と復元用マニフェスト（元パス・変更前ハッシュ・適用後ハッシュ・作成時刻・`0600`）を保存する
   - **原子的置換**: 同一ディレクトリ内の一時ファイルへ書き込み後 `rename`（パーミッション維持）し、途中失敗時は既適用分を自動ロールバックしてエラーを返す
-- [ ] `POST /api/optimize/rollback`（`Origin` + トークン必須）が指定バックアップ世代のマニフェストを検証し、境界チェック＋現在ファイルとのハッシュ照合（外部編集済みなら確認フラグなしは `409 Conflict`）を経て元ファイルへ復元する
-- [ ] `--frozen` モードでは `POST /api/optimize/plan`、`apply`、`rollback` をすべて `409 Conflict` で拒否する（`briefing` の読み取りプレビューのみ許可）
+- [x] `POST /api/optimize/rollback`（`Origin` + トークン必須）が指定バックアップ世代のマニフェストを検証し、境界チェック＋現在ファイルとのハッシュ照合（外部編集済みなら確認フラグなしは `409 Conflict`）を経て元ファイルへ復元する
+- [x] `--frozen` モードでは `POST /api/optimize/plan`、`apply`、`rollback` をすべて `409 Conflict` で拒否する（`briefing` の読み取りプレビューのみ許可）
 
 ### フロントエンド UX
-- [ ] 健康診断（`doctor`）および `waste` カードから「この内容を最適化へ」の導線を提供する
-- [ ] 最適化画面に以下を実装する（`en`/`ja` 対応、外部ライブラリゼロ）:
+- [x] 健康診断（`doctor`）および `waste` カードから「この内容を最適化へ」の導線を提供する
+- [x] 最適化画面に以下を実装する（`en`/`ja` 対応、外部ライブラリゼロ）:
   - ブリーフィングの折りたたみプレビューと CLI 再現コマンドのワンクリックコピー
   - Headless プラン生成の SSE 進捗バー＋キャンセル/待機表示
   - ファイル単位のビジュアル Diff ビューア（行単位の追加＝緑・削除＝赤のハイライト、`textContent` による安全な描画）
@@ -79,9 +79,9 @@ Scenario: 許可外パスへの書き込み・外部変更（TOCTOU）・`--froz
   - 適用確認モーダル（バックアップ保存先の明示）と、適用履歴からのワンクリックロールバック UI
 
 ### 品質・ゲート
-- [ ] `docs/specs/web.md`・`docs/specs/cli.md` を同期し、`tests/prose_reference_gate.rs` を通す
-- [ ] `verify-safety-claims` 相当の検証: 許可パス境界・TOCTOU チェックサム・ロールバック復元をそれぞれ「ガードを壊したらテストが落ちる」レベルで自動テスト固定する
-- [ ] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
+- [x] `docs/specs/web.md`・`docs/specs/cli.md` を同期し、`tests/prose_reference_gate.rs` を通す
+- [x] `verify-safety-claims` 相当の検証: 許可パス境界・TOCTOU チェックサム・ロールバック復元をそれぞれ「ガードを壊したらテストが落ちる」レベルで自動テスト固定する
+- [x] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
 
 ## テスト戦略（t_wada スタイル Outside-In）
 
@@ -138,8 +138,8 @@ grep -rn "pub.*fn " src/cli/handoff.rs src/cli/headless.rs src/cli/deliver.rs
 - **ファイル削除の扱い**: プランが「未使用スキルの削除」を提案する場合も、必ずバックアップ世代に元ファイルを退避したうえで削除し、ロールバックで元パスへ再作成できるようにすること。
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 許可パス境界・TOCTOU・途中失敗巻き戻し・ロールバック復元の安全性主張がすべて実テストで裏付けられている
-- [ ] `HeadlessRun` による子プロセス回収がタイムアウト・異常終了・`SIGINT` の全経路でテストされている
-- [ ] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
+- [x] 全 BDD シナリオが自動テストとして実装されパスする
+- [x] 許可パス境界・TOCTOU・途中失敗巻き戻し・ロールバック復元の安全性主張がすべて実テストで裏付けられている
+- [x] `HeadlessRun` による子プロセス回収がタイムアウト・異常終了・`SIGINT` の全経路でテストされている
+- [x] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
 - [ ] コードレビュー完了・ドキュメント更新済み

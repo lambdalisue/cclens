@@ -1,21 +1,12 @@
 import type { Page } from "@playwright/test";
 
 export async function gotoWithExchange(page: Page, launchUrl: string): Promise<void> {
-  let lastError: unknown = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      await page.goto(launchUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
-      await page.waitForSelector("#nav-tab-overview", { timeout: 20_000 });
-      const hash = await page.evaluate(() => window.location.hash);
-      if (hash.includes("exchange=")) {
-        throw new Error("exchange code was not scrubbed from location.hash");
-      }
-      return;
-    } catch (err) {
-      lastError = err;
-    }
+  await page.goto(launchUrl, { waitUntil: "commit", timeout: 30_000 });
+  await page.waitForSelector("#nav-tab-overview", { timeout: 30_000 });
+  const hash = await page.evaluate(() => window.location.hash);
+  if (hash.includes("exchange=")) {
+    throw new Error("exchange code was not scrubbed from location.hash");
   }
-  throw lastError;
 }
 
 export async function exchangeDirectly(port: number, code: string): Promise<string> {

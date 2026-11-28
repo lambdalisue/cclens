@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "e2e": "playwright test",
-    "e2e-smoke": "playwright test tests/smoke.spec.ts",
+    "e2e-smoke": "playwright test tests/01-smoke.spec.ts",
     "install-browsers": "playwright install --with-deps chromium"
   },
   "devDependencies": {

@@ -46,11 +46,14 @@ export async function startWeb(home: TempHome, extraArgs: string[] = []): Promis
 }
 
 async function waitForReady(port: number): Promise<void> {
-  const deadline = Date.now() + 15_000;
+  const deadline = Date.now() + 20_000;
   for (;;) {
     try {
-      const res = await fetch(`http://127.0.0.1:${port}/assets/app.js`);
-      if (res.ok) {
+      const [root, app] = await Promise.all([
+        fetch(`http://127.0.0.1:${port}/`),
+        fetch(`http://127.0.0.1:${port}/assets/app.js`),
+      ]);
+      if (root.ok && app.ok) {
         return;
       }
     } catch {

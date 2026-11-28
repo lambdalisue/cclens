@@ -384,7 +384,7 @@ function renderTopBar(state, actions) {
     controls.append(btn);
   }
 
-  // EN / JA Toggle
+  // EN / JA Toggle + one-click "save this language as default"
   {
     const group = el("div", "lang-toggle");
     group.setAttribute("role", "group");
@@ -397,11 +397,186 @@ function renderTopBar(state, actions) {
       group.append(btn);
     }
     controls.append(group);
+    const saveLang = el("button", "btn-secondary lang-save-btn", t(lang, "controls.save_default_lang"));
+    saveLang.type = "button";
+    saveLang.title = t(lang, "controls.save_default_lang");
+    saveLang.addEventListener("click", () => actions.onSaveDefaultLanguage());
+    controls.append(saveLang);
+    if (state.langSaveMsg) {
+      const note = el("span", "lang-save-note", state.langSaveMsg);
+      note.setAttribute("role", "status");
+      controls.append(note);
+    }
+  }
+
+  // Settings (config.toml editor) toggle
+  {
+    const btn = el("button", "btn-secondary settings-btn", t(lang, "controls.settings"));
+    btn.type = "button";
+    btn.setAttribute("aria-expanded", String(Boolean(state.settingsOpen)));
+    btn.addEventListener("click", () => actions.onSettingsToggle());
+    controls.append(btn);
   }
 
   inner.append(left, controls);
   header.append(inner);
   return header;
+}
+
+/* ---- Settings panel (config.toml GUI editor) ---- */
+
+function settingsHarnessOptions(state) {
+  const meta = state.meta;
+  if (meta && Array.isArray(meta.available_harnesses) && meta.available_harnesses.length > 0) {
+    return meta.available_harnesses.map((h) => ({ value: h.id, label: h.display_name }));
+  }
+  return [
+    { value: "claude", label: "Claude Code" },
+    { value: "opencode", label: "opencode" },
+    { value: "kilocode", label: "kilocode" },
+  ];
+}
+
+function renderSettingsPanel(state, actions) {
+  const { lang } = state;
+  const draft = state.settingsDraft || { defaultHarness: "", language: lang, profiles: [] };
+  const section = el("section", "panel-section settings-panel");
+  section.setAttribute("aria-label", t(lang, "settings.title"));
+  section.append(el("h2", "section-title", t(lang, "settings.title")));
+  section.append(el("p", "section-subtitle", t(lang, "settings.description")));
+
+  if (state.settingsLoading) {
+    const bar = el("div", "banner banner-info");
+    bar.setAttribute("role", "status");
+    bar.textContent = t(lang, "settings.loading");
+    section.append(bar);
+    return section;
+  }
+  const config = state.settingsConfig;
+  if (!config) {
+    const bar = el("div", "banner banner-danger");
+    bar.textContent = state.settingsError || t(lang, "settings.load_failed");
+    const close = el("button", "btn-secondary", t(lang, "settings.close"));
+    close.type = "button";
+    close.addEventListener("click", () => actions.onSettingsToggle());
+    section.append(bar, close);
+    return section;
+  }
+
+  section.append(
+    el("p", "mono settings-path", config.path || t(lang, "settings.path_missing")),
+  );
+
+  // Default harness
+  {
+    const field = el("div", "control-field");
+    const label = el("label", "control-label", t(lang, "settings.default_harness"));
+    label.htmlFor = "settings-harness";
+    const sel = el("select", "control-select");
+    sel.id = "settings-harness";
+    for (const o of settingsHarnessOptions(state)) {
+      const opt = el("option", "", o.label);
+      opt.value = o.value;
+      if (o.value === draft.defaultHarness) opt.selected = true;
+      sel.append(opt);
+    }
+    sel.addEventListener("change", () => actions.onSettingsDraftChange("defaultHarness", sel.value));
+    field.append(label, sel);
+    section.append(field);
+  }
+
+  // Language
+  {
+    const field = el("div", "control-field");
+    const label = el("label", "control-label", t(lang, "settings.language"));
+    label.htmlFor = "settings-language";
+    const sel = el("select", "control-select");
+    sel.id = "settings-language";
+    for (const code of ["en", "ja"]) {
+      const opt = el("option", "", code);
+      opt.value = code;
+      if (code === draft.language) opt.selected = true;
+      sel.append(opt);
+    }
+    sel.addEventListener("change", () => actions.onSettingsDraftChange("language", sel.value));
+    field.append(label, sel);
+    section.append(field);
+  }
+
+  // Profiles
+  section.append(el("h3", "settings-subhead", t(lang, "settings.profiles")));
+  if (!draft.profiles || draft.profiles.length === 0) {
+    section.append(el("p", "settings-empty", t(lang, "settings.no_profiles")));
+  } else {
+    const list = el("ul", "settings-profiles");
+    for (const p of draft.profiles) {
+      const item = el("li", "settings-profile");
+      item.append(
+        el("span", "mono", p.name),
+        el("span", "", " — "),
+        el("span", "", p.harness),
+      );
+      list.append(item);
+    }
+    section.append(list);
+  }
+  {
+    const row = el("div", "settings-add-row");
+    const nameLabel = el("label", "control-label", t(lang, "settings.profile_name"));
+    nameLabel.htmlFor = "settings-profile-name";
+    const nameInput = el("input", "control-input");
+    nameInput.type = "text";
+    nameInput.id = "settings-profile-name";
+    nameInput.value = draft.newName || "";
+    nameInput.setAttribute("placeholder", "work");
+    nameInput.addEventListener("input", () => actions.onSettingsNameInput(nameInput.value));
+    const harnessLabel = el("label", "control-label", t(lang, "settings.profile_harness"));
+    harnessLabel.htmlFor = "settings-profile-harness";
+    const harnessSel = el("select", "control-select");
+    harnessSel.id = "settings-profile-harness";
+    for (const o of settingsHarnessOptions(state)) {
+      const opt = el("option", "", o.label);
+      opt.value = o.value;
+      if (o.value === (draft.newHarness || "claude")) opt.selected = true;
+      harnessSel.append(opt);
+    }
+    harnessSel.addEventListener("change", () =>
+      actions.onSettingsDraftChange("newHarness", harnessSel.value),
+    );
+    const add = el("button", "btn-secondary", t(lang, "settings.profile_add"));
+    add.type = "button";
+    add.addEventListener("click", () => actions.onSettingsAddProfile());
+    row.append(nameLabel, nameInput, harnessLabel, harnessSel, add);
+    section.append(row);
+  }
+
+  if (state.settingsStatus) {
+    const bar = el(
+      "div",
+      state.settingsStatus.ok ? "banner banner-info" : "banner banner-danger",
+    );
+    bar.setAttribute("role", "status");
+    bar.textContent = state.settingsStatus.text;
+    section.append(bar);
+  }
+
+  {
+    const row = el("div", "settings-actions");
+    const save = el(
+      "button",
+      "btn-primary",
+      state.settingsSaving ? t(lang, "settings.saving") : t(lang, "settings.save"),
+    );
+    save.type = "button";
+    save.disabled = Boolean(state.settingsSaving);
+    save.addEventListener("click", () => actions.onSettingsSave());
+    const close = el("button", "btn-secondary", t(lang, "settings.close"));
+    close.type = "button";
+    close.addEventListener("click", () => actions.onSettingsToggle());
+    row.append(save, close);
+    section.append(row);
+  }
+  return section;
 }
 
 function formatAnalyzedTime(iso) {
@@ -494,6 +669,10 @@ export function renderDashboard(root, state, actions) {
       rules: waste.unresolved_rules.join(", "),
     });
     main.append(b);
+  }
+
+  if (state.settingsOpen) {
+    main.append(renderSettingsPanel(state, actions));
   }
 
   if (meta && !meta.store_exists) {

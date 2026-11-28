@@ -177,6 +177,15 @@ fn route_request(
             }
             return api::handle_analyze(state, req);
         }
+        if req.path == "/api/config" {
+            if req.method == Method::Get {
+                return api::handle_config_get(state, req);
+            }
+            if req.method == Method::Post {
+                return api::handle_config_post(state, req);
+            }
+            return Err(WebError::MethodNotAllowed);
+        }
         // Job-event streams are served by the thin HTTP adapter's dedicated
         // SSE threads (`server.rs`), never by the worker pool: reaching the
         // shared router means the request did not take that path.

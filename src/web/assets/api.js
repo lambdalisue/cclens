@@ -240,6 +240,36 @@ export function fetchSqlSchema(harness, signal) {
   return apiGet("/api/sql/schema", harness ? { harness } : {}, signal);
 }
 
+/** GET /api/config: current config.toml content and resolved defaults. */
+export function fetchConfig(signal) {
+  return apiGet("/api/config", {}, signal);
+}
+
+/** POST /api/config: validate and persist config.toml edits. */
+export async function saveConfig(payload, signal) {
+  if (!hasSessionToken()) {
+    throw new ApiError(401, "unauthorized", "No active session token");
+  }
+  const res = await fetch("/api/config", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Saniwalens-Token": sessionToken,
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  const parsed = await parseJsonSafe(res);
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearSessionToken();
+    }
+    const errObj = parsed && parsed.error ? parsed.error : {};
+    throw new ApiError(res.status, errObj.code, errObj.message);
+  }
+  return parsed;
+}
+
 /** POST /api/sql: read-only, single statement, bounded rows. */
 export async function runSqlQuery({ query, harness, limit }, signal) {
   if (!hasSessionToken()) {

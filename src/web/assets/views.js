@@ -828,10 +828,20 @@ export function renderDashboard(root, state, actions) {
   const main = el("main", "dashboard-main");
   const { meta, doctor, overhead, waste, inventory, lang, loading, errorMsg } = state;
 
-  if (loading) {
+  if (loading || state.bootPhase) {
     const bar = el("div", "banner banner-info");
     bar.setAttribute("role", "status");
-    bar.textContent = t(lang, "controls.loading");
+    if (state.bootPhase === "exchange") {
+      bar.textContent = t(lang, "boot.exchanging");
+    } else if (state.bootPhase === "views") {
+      bar.textContent = t(lang, "boot.views");
+    } else if (state.bootPhase === "finishing") {
+      bar.textContent = t(lang, "boot.finishing");
+    } else if (state.bootPhase) {
+      bar.textContent = t(lang, "boot.connecting");
+    } else {
+      bar.textContent = t(lang, "controls.loading");
+    }
     main.append(bar);
   }
 

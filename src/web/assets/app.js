@@ -72,6 +72,7 @@ const state = {
     sortDir: "desc",
   },
   loading: false,
+  bootPhase: null,
   errorMsg: null,
   authError: null,
   selectedKey: null,
@@ -1135,11 +1136,17 @@ document.addEventListener("keydown", (ev) => {
 async function boot() {
   const code = extractAndScrubExchangeCode();
   if (code) {
+    state.bootPhase = "exchange";
+    rerender();
     try {
       await exchangeCode(code);
+      state.bootPhase = "views";
+      rerender();
       await initializeSession();
+      state.bootPhase = null;
       return;
     } catch (err) {
+      state.bootPhase = null;
       state.authError =
         err instanceof ApiError && err.status === 401
           ? t(state.lang, "auth.rejected")

@@ -8,8 +8,12 @@
   </head>
   <body>
     <div id="app" class="app-shell">
-      <div class="boot-loading" role="status" aria-live="polite">
-        Loading saniwalens dashboard...
+      <div class="boot-loading" role="status" aria-live="polite" data-boot-phase="connect">
+        <span id="boot-phase-text">Loading saniwalens dashboard...</span>
+        <span id="boot-slow-hint" hidden>
+          Still loading after a while?
+          <a href="" id="boot-reload-link">Reload this tab</a>
+        </span>
       </div>
     </div>
     <noscript>
@@ -17,6 +21,38 @@
         saniwalens web requires JavaScript enabled in your local browser.
       </div>
     </noscript>
+    <script>
+      (function () {
+        var el = document.querySelector(".boot-loading");
+        if (!el) return;
+        var text = document.getElementById("boot-phase-text");
+        var hint = document.getElementById("boot-slow-hint");
+        var reload = document.getElementById("boot-reload-link");
+        if (reload) {
+          reload.addEventListener("click", function (ev) {
+            ev.preventDefault();
+            window.location.reload();
+          });
+        }
+        var nav = (navigator.language || "").toLowerCase().startsWith("ja");
+        var phases = nav
+          ? ["接続中...", "起動符号を交換中...", "画面を読込中..."]
+          : ["Connecting...", "Exchanging launch code...", "Loading views..."];
+        var i = 0;
+        var timer = setInterval(function () {
+          if (!document.body.contains(el)) {
+            clearInterval(timer);
+            return;
+          }
+          i = (i + 1) % phases.length;
+          if (text) text.textContent = phases[i];
+          el.setAttribute("data-boot-phase", ["connect", "exchange", "views"][i]);
+        }, 4000);
+        setTimeout(function () {
+          if (document.body.contains(el) && hint) hint.hidden = false;
+        }, 15000);
+      })();
+    </script>
     <script type="module" src="/assets/app.js"></script>
   </body>
 </html>

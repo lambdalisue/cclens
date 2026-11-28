@@ -24,6 +24,7 @@ exclude = [
   "AGENTS.md",
   "cliff.toml",
   "deny.toml",
+  "e2e/",
   "flake.lock",
   "flake.nix",
   "justfile",

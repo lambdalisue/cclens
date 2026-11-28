@@ -23,6 +23,16 @@ fmt:
 build:
     cargo build --release
 
+# browser e2e (Playwright, Chromium only, optional): full suite
+e2e:
+    npm --prefix e2e install
+    npm --prefix e2e run e2e
+
+# browser e2e smoke only (launch + overview + language toggle)
+e2e-smoke:
+    npm --prefix e2e install
+    npm --prefix e2e run e2e-smoke
+
 # print a CHANGELOG section draft for a git range (PBI 26):
 # `just release-notes v0.5.4..HEAD`. Draft only — the maintainer pastes,
 # edits, and commits by hand (CHANGELOG.md stays hand-written).

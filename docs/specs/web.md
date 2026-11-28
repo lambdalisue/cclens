@@ -430,6 +430,24 @@ body).
   a mid-apply failure, deletion support with recreation on rollback, and a
   confirm-flagged restore gate over externally modified files — all against
   synthetic scratch fixtures, with no HTTP or UI code.
+  The HTTP wiring on top of both (Task 3) lives in `src/web/optimize.rs`,
+  routed from `src/web/mod.rs` with no changes to Slice 3 or Task 1/2 code:
+  `POST /api/optimize/briefing` renders the `core::optimize` briefing plus
+  run mode and CLI repro command (read-only, `--frozen`-safe);
+  `POST /api/optimize/plan` runs headless harnesses as a `JobManager` job
+  (`202`, progress on `GET /api/jobs/:id/events`, structured `error` codes on
+  timeout/abnormal exit) behind a `BriefingFile` pointer and the `HeadlessRun`
+  guard, saving `plans/plan-<job_id>.md` (`0600`) for
+  `GET /api/optimize/plans/:job_id` (strict-parse result with line diffs);
+  interactive harnesses get `409` with the CLI alternative;
+  `POST /api/optimize/apply` / `rollback` map the transaction errors to
+  `403` (allowlist) / `409` (checksum drift, frozen, external edit) and name
+  the backup generation in the response. The `Harness → AllowRoots` mapping
+  is finalized here: `claude` → `$CLAUDE_CONFIG_DIR` else `~/.claude`,
+  `opencode` → `$XDG_CONFIG_HOME/opencode` else `~/.config/opencode`,
+  `kilocode` → `$XDG_CONFIG_HOME/kilo` else `~/.config/kilo`, plus the
+  store's known project roots — pinned by `tests/web_optimize_api.rs`
+  (stub-subprocess E2E through the real `HeadlessRun`, synthetic fixtures).
 
 ## Vertical Slice Roadmap
 

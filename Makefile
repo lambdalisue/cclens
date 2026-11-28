@@ -29,10 +29,10 @@ RELEASE_BIN := target/release/$(BIN)
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build test install uninstall check fmt clean
+.PHONY: help build test install uninstall check fmt clean e2e e2e-smoke deny
 
 help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-10s\033[0m %s\n", $$1, $$2}'
 
 build: ## Build the release binary (target/release/saniwalens)
 	$(CARGO) build --release $(CARGOFLAGS)
@@ -56,3 +56,14 @@ fmt: ## Format all Rust code in place
 
 clean: ## Remove build artifacts
 	$(CARGO) clean
+
+e2e-smoke: ## Run browser e2e smoke only (launch + overview + language toggle)
+	npm --prefix e2e install
+	npm --prefix e2e run e2e-smoke
+
+e2e: ## Run browser e2e full suite (Playwright, Chromium only, optional)
+	npm --prefix e2e install
+	npm --prefix e2e run e2e
+
+deny: ## Run cargo-deny policy gate (advisories + licenses + bans + sources)
+	cargo deny check

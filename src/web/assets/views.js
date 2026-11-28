@@ -418,6 +418,15 @@ function renderTopBar(state, actions) {
     controls.append(btn);
   }
 
+  // Storage cleanup (plans/backups manager) toggle
+  {
+    const btn = el("button", "btn-secondary cleanup-btn", t(lang, "cleanup.toggle"));
+    btn.type = "button";
+    btn.setAttribute("aria-expanded", String(Boolean(state.cleanupOpen)));
+    btn.addEventListener("click", () => actions.onCleanupToggle());
+    controls.append(btn);
+  }
+
   inner.append(left, controls);
   header.append(inner);
   return header;
@@ -579,6 +588,185 @@ function renderSettingsPanel(state, actions) {
   return section;
 }
 
+/* ---- Cleanup panel (plans/backups manager) ---- */
+
+function renderCleanupPanel(state, actions) {
+  const { lang } = state;
+  const box = state.cleanup || {};
+  const section = el("section", "panel-section cleanup-panel");
+  section.setAttribute("aria-label", t(lang, "cleanup.title"));
+  section.append(el("h2", "section-title", t(lang, "cleanup.title")));
+  section.append(el("p", "section-desc", t(lang, "cleanup.subtitle")));
+
+  const frozen = Boolean(state.meta && state.meta.frozen);
+  if (frozen) {
+    const note = el("div", "banner banner-info");
+    note.setAttribute("role", "status");
+    note.textContent = t(lang, "cleanup.frozen");
+    section.append(note);
+  }
+
+  if (box.loading) {
+    const bar = el("div", "banner banner-info");
+    bar.setAttribute("role", "status");
+    bar.textContent = t(lang, "cleanup.loading");
+    section.append(bar);
+    return section;
+  }
+  if (!box.data) {
+    const bar = el("div", "banner banner-danger");
+    bar.textContent = box.error || t(lang, "cleanup.load_failed");
+    const row = el("div", "settings-actions");
+    const retry = el("button", "btn-secondary", t(lang, "cleanup.refresh"));
+    retry.type = "button";
+    retry.addEventListener("click", () => actions.onCleanupRefresh());
+    const close = el("button", "btn-secondary", t(lang, "cleanup.close"));
+    close.type = "button";
+    close.addEventListener("click", () => actions.onCleanupToggle());
+    row.append(retry, close);
+    section.append(bar, row);
+    return section;
+  }
+
+  const data = box.data;
+  section.append(
+    el("p", "mono cleanup-total", t(lang, "cleanup.total", {
+      count: data.total_count,
+      size: data.total_display,
+    })),
+  );
+
+  if (!data.areas || data.areas.length === 0 || data.total_count === 0) {
+    section.append(el("p", "settings-empty", t(lang, "cleanup.empty")));
+  } else {
+    for (const area of data.areas) {
+      section.append(el("h3", "settings-subhead", `${area.area} (${area.count})`));
+      if (!area.entries || area.entries.length === 0) {
+        section.append(el("p", "settings-empty", t(lang, "cleanup.empty")));
+        continue;
+      }
+      const table = el("table", "cleanup-table");
+      const head = el("tr", "");
+      head.append(
+        el("th", "", t(lang, "cleanup.col_name")),
+        el("th", "", t(lang, "cleanup.col_size")),
+        el("th", "", t(lang, "cleanup.col_modified")),
+      );
+      table.append(head);
+      for (const entry of area.entries) {
+        const row = el("tr", "");
+        row.append(
+          el("td", "mono", entry.name),
+          el("td", "", entry.size_display),
+          el("td", "mono", (entry.modified || "").replace("T", " ")),
+        );
+        table.append(row);
+      }
+      section.append(table);
+    }
+  }
+
+  // Keep-N controls + two-step confirmed delete.
+  {
+    const field = el("div", "control-field");
+    const label = el("label", "control-label", t(lang, "cleanup.keep_label"));
+    label.htmlFor = "cleanup-keep";
+    const input = el("input", "control-input");
+    input.type = "number";
+    input.id = "cleanup-keep";
+    input.min = "0";
+    input.step = "1";
+    input.value = box.keepRaw !== undefined && box.keepRaw !== null ? box.keepRaw : "2";
+    input.setAttribute("aria-label", t(lang, "cleanup.keep_label"));
+    input.addEventListener("input", () => actions.onCleanupKeepInput(input.value));
+    const previewBtn = el(
+      "button",
+      "btn-secondary",
+      box.previewing ? t(lang, "cleanup.previewing") : t(lang, "cleanup.preview"),
+    );
+    previewBtn.type = "button";
+    previewBtn.disabled = Boolean(box.previewing || box.applying || frozen);
+    previewBtn.addEventListener("click", () => actions.onCleanupPreview());
+    field.append(label, input, previewBtn);
+    section.append(field);
+  }
+
+  if (box.status) {
+    const bar = el(
+      "div",
+      box.status.ok ? "banner banner-info" : "banner banner-danger",
+    );
+    bar.setAttribute("role", "status");
+    bar.textContent = box.status.text;
+    section.append(bar);
+  }
+
+  if (box.preview) {
+    const preview = box.preview;
+    if (preview.victim_count === 0) {
+      section.append(
+        el("p", "settings-empty", t(lang, "cleanup.preview_none", { keep: preview.keep })),
+      );
+    } else {
+      section.append(
+        el("p", "cleanup-preview", t(lang, "cleanup.preview_summary", {
+          count: preview.victim_count,
+          size: preview.freed_display,
+        })),
+      );
+      const skippedCount = (preview.areas || []).reduce(
+        (sum, area) => sum + (area.skipped ? area.skipped.length : 0),
+        0,
+      );
+      if (skippedCount > 0) {
+        section.append(
+          el("p", "cleanup-skipped", t(lang, "cleanup.skipped", { count: skippedCount })),
+        );
+      }
+      if (!box.armed) {
+        const del = el(
+          "button",
+          "btn-primary",
+          t(lang, "cleanup.apply", { count: preview.victim_count }),
+        );
+        del.type = "button";
+        del.disabled = Boolean(box.applying || frozen);
+        del.addEventListener("click", () => actions.onCleanupApply());
+        section.append(del);
+      } else {
+        section.append(
+          el("p", "banner banner-warn", t(lang, "cleanup.confirm", {
+            count: preview.victim_count,
+            size: preview.freed_display,
+          })),
+        );
+        const del = el(
+          "button",
+          "btn-primary",
+          box.applying ? t(lang, "cleanup.applying") : t(lang, "cleanup.apply", { count: preview.victim_count }),
+        );
+        del.type = "button";
+        del.disabled = Boolean(box.applying || frozen);
+        del.addEventListener("click", () => actions.onCleanupApply());
+        section.append(del);
+      }
+    }
+  }
+
+  {
+    const row = el("div", "settings-actions");
+    const refresh = el("button", "btn-secondary", t(lang, "cleanup.refresh"));
+    refresh.type = "button";
+    refresh.addEventListener("click", () => actions.onCleanupRefresh());
+    const close = el("button", "btn-secondary", t(lang, "cleanup.close"));
+    close.type = "button";
+    close.addEventListener("click", () => actions.onCleanupToggle());
+    row.append(refresh, close);
+    section.append(row);
+  }
+  return section;
+}
+
 function formatAnalyzedTime(iso) {
   if (!iso) return "";
   const trimmed = String(iso).trim();
@@ -673,6 +861,10 @@ export function renderDashboard(root, state, actions) {
 
   if (state.settingsOpen) {
     main.append(renderSettingsPanel(state, actions));
+  }
+
+  if (state.cleanupOpen) {
+    main.append(renderCleanupPanel(state, actions));
   }
 
   if (meta && !meta.store_exists) {

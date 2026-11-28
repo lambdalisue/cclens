@@ -244,7 +244,6 @@ export function fetchSqlSchema(harness, signal) {
 export function fetchConfig(signal) {
   return apiGet("/api/config", {}, signal);
 }
-
 /** POST /api/config: validate and persist config.toml edits. */
 export async function saveConfig(payload, signal) {
   if (!hasSessionToken()) {
@@ -257,6 +256,36 @@ export async function saveConfig(payload, signal) {
       "X-Saniwalens-Token": sessionToken,
     },
     body: JSON.stringify(payload),
+    signal,
+  });
+  const parsed = await parseJsonSafe(res);
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearSessionToken();
+    }
+    const errObj = parsed && parsed.error ? parsed.error : {};
+    throw new ApiError(res.status, errObj.code, errObj.message);
+  }
+  return parsed;
+}
+
+/** GET /api/cleanup: saved plans/backups generations with sizes and totals. */
+export function fetchCleanup(signal) {
+  return apiGet("/api/cleanup", {}, signal);
+}
+
+/** POST /api/cleanup: keep-N sweep; `dryRun` previews without deleting. */
+export async function postCleanup(keep, dryRun, signal) {
+  if (!hasSessionToken()) {
+    throw new ApiError(401, "unauthorized", "No active session token");
+  }
+  const res = await fetch("/api/cleanup", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Saniwalens-Token": sessionToken,
+    },
+    body: JSON.stringify({ keep, dry_run: dryRun }),
     signal,
   });
   const parsed = await parseJsonSafe(res);

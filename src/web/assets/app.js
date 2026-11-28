@@ -6,6 +6,7 @@ import {
   ApiError,
   exchangeCode,
   extractAndScrubExchangeCode,
+  fetchCleanup,
   fetchConfig,
   fetchDoctor,
   fetchFailures,
@@ -22,6 +23,7 @@ import {
   fetchWaste,
   hasSessionToken,
   parseExchangeInput,
+  postCleanup,
   runSqlQuery,
   saveConfig,
 } from "/assets/api.js";
@@ -88,6 +90,8 @@ const state = {
   settingsStatus: null,
   settingsDraft: null,
   langSaveMsg: null,
+  cleanupOpen: false,
+  cleanup: null,
 };
 
 let activeController = null;
@@ -410,6 +414,39 @@ async function loadSettings() {
   rerender();
 }
 
+async function loadCleanup() {
+  if (!state.cleanup) {
+    state.cleanup = { keepRaw: "2" };
+  }
+  state.cleanup.loading = true;
+  state.cleanup.error = null;
+  rerender();
+  try {
+    const data = await fetchCleanup();
+    state.cleanup.loading = false;
+    state.cleanup.data = data;
+    state.cleanup.error = null;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      state.cleanupOpen = false;
+      state.cleanup = null;
+      handleError(err);
+      return;
+    }
+    state.cleanup.loading = false;
+    state.cleanup.error = err && err.message ? err.message : String(err);
+  }
+  rerender();
+}
+
+function parseKeepRaw(raw) {
+  const text = (raw !== undefined && raw !== null ? String(raw) : "").trim();
+  if (!/^\d+$/.test(text)) return null;
+  const num = Number(text);
+  if (!Number.isSafeInteger(num)) return null;
+  return num;
+}
+
 const actions = {
   onHarnessChange(harness) {
     state.filter.harness = harness;
@@ -472,7 +509,115 @@ const actions = {
     }
     rerender();
   },
-  onSettingsDraftChange(field, value) {
+  onCleanupToggle() {
+    state.cleanupOpen = !state.cleanupOpen;
+    if (state.cleanupOpen && (!state.cleanup || !state.cleanup.data) && !state.cleanup?.loading) {
+      loadCleanup();
+      return;
+    }
+    rerender();
+  },
+  onCleanupRefresh() {
+    state.cleanup = {
+      keepRaw: (state.cleanup && state.cleanup.keepRaw) || "2",
+      preview: null,
+      armed: false,
+      status: null,
+    };
+    loadCleanup();
+  },
+  onCleanupKeepInput(value) {
+    if (!state.cleanup) {
+      state.cleanup = {};
+    }
+    state.cleanup.keepRaw = value;
+    state.cleanup.armed = false;
+  },
+  async onCleanupPreview() {
+    if (!state.cleanup || state.cleanup.previewing) return;
+    const keep = parseKeepRaw(state.cleanup.keepRaw);
+    if (keep === null) {
+      state.cleanup.preview = null;
+      state.cleanup.armed = false;
+      state.cleanup.status = { ok: false, text: t(state.lang, "cleanup.invalid_keep") };
+      rerender();
+      return;
+    }
+    state.cleanup.previewing = true;
+    state.cleanup.armed = false;
+    state.cleanup.status = null;
+    rerender();
+    try {
+      const preview = await postCleanup(keep, true);
+      state.cleanup.previewing = false;
+      state.cleanup.preview = preview;
+    } catch (err) {
+      state.cleanup.previewing = false;
+      if (err instanceof ApiError && err.status === 401) {
+        state.cleanupOpen = false;
+        state.cleanup = null;
+        handleError(err);
+        return;
+      }
+      const detail = err && err.message ? `: ${err.message}` : "";
+      state.cleanup.status = {
+        ok: false,
+        text: `${t(state.lang, "cleanup.failed")}${detail}`,
+      };
+    }
+    rerender();
+  },
+  async onCleanupApply() {
+    if (!state.cleanup || !state.cleanup.preview || state.cleanup.applying) return;
+    if (!state.cleanup.armed) {
+      state.cleanup.armed = true;
+      rerender();
+      return;
+    }
+    const keep = parseKeepRaw(state.cleanup.keepRaw);
+    if (keep === null) {
+      state.cleanup.armed = false;
+      state.cleanup.status = { ok: false, text: t(state.lang, "cleanup.invalid_keep") };
+      rerender();
+      return;
+    }
+    state.cleanup.applying = true;
+    rerender();
+    try {
+      const result = await postCleanup(keep, false);
+      state.cleanup.applying = false;
+      state.cleanup.armed = false;
+      const skipped = (result.areas || []).reduce(
+        (sum, area) => sum + (area.skipped ? area.skipped.length : 0),
+        0,
+      );
+      let text = t(state.lang, "cleanup.result", {
+        count: result.victim_count,
+        size: result.freed_display,
+      });
+      if (skipped > 0) {
+        text += ` ${t(state.lang, "cleanup.skipped", { count: skipped })}`;
+      }
+      state.cleanup.status = { ok: true, text };
+      state.cleanup.preview = null;
+      const data = await fetchCleanup();
+      state.cleanup.data = data;
+    } catch (err) {
+      state.cleanup.applying = false;
+      if (err instanceof ApiError && err.status === 401) {
+        state.cleanupOpen = false;
+        state.cleanup = null;
+        handleError(err);
+        return;
+      }
+      const detail = err && err.message ? `: ${err.message}` : "";
+      state.cleanup.status = {
+        ok: false,
+        text: `${t(state.lang, "cleanup.failed")}${detail}`,
+      };
+    }
+    rerender();
+  },  onSettingsDraftChange(field, value) {
     if (!state.settingsDraft) return;
     state.settingsDraft[field] = value;
     rerender();

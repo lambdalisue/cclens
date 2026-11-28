@@ -156,6 +156,7 @@ mod tests {
             jobs: std::sync::Arc::new(crate::web::JobManager::new()),
             analyze: crate::web::default_analyze_hook(),
             shutdown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            plan_threads: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             dev_assets_dir: dev_dir,
             now: Instant::now,
         }

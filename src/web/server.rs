@@ -168,6 +168,19 @@ impl ServerHandle {
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
+        // In-flight plan workers notice the shutdown flag within one tick (the
+        // abortable headless wait) and drop the `HeadlessRun` guard — killing
+        // and reaping the advisor child — so joining here reaps every plan
+        // child instead of leaving it until the briefing timeout. Request
+        // workers are already gone, so no new plan can be racing this drain.
+        let mut plan_threads = self
+            .state
+            .plan_threads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for handle in plan_threads.drain(..) {
+            let _ = handle.join();
+        }
         // SSE readers notice the shutdown flag within one recv tick, so every
         // stream ends and joins here: shutdown never hangs on an open stream.
         let mut sse_threads = self

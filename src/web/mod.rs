@@ -7,7 +7,9 @@
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crate::adapter::harness::Harness;
@@ -71,6 +73,7 @@ impl WebStateConfig {
             jobs: Arc::new(JobManager::new()),
             analyze: self.analyze,
             shutdown: Arc::new(AtomicBool::new(false)),
+            plan_threads: Arc::new(Mutex::new(Vec::new())),
             dev_assets_dir: self.dev_assets_dir,
             now: self.now,
         })
@@ -98,6 +101,11 @@ pub struct WebState {
     pub jobs: Arc<JobManager>,
     pub analyze: AnalyzeHook,
     pub shutdown: Arc<AtomicBool>,
+    /// In-flight `POST /api/optimize/plan` worker threads, tracked like the
+    /// SSE threads in `server.rs`: shutdown joins every one, whose abortable
+    /// wait drops the `HeadlessRun` guard — killing and reaping the advisor
+    /// child — instead of leaving it until the briefing timeout.
+    pub plan_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     pub dev_assets_dir: Option<PathBuf>,
     pub now: fn() -> Instant,
 }

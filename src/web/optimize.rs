@@ -36,6 +36,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use crate::adapter::harness::Harness;
@@ -481,6 +482,48 @@ fn read_capped(path: &Path, cap: usize) -> std::io::Result<(String, bool)> {
         })
 }
 
+/// The process side of a server-owned plan run: the real logged headless pipe
+/// (`HeadlessRun` guard, kill/reap/timeout), except the child wait also
+/// watches the server shutdown flag and bails when it fires — so
+/// `ServerHandle::shutdown` drops the guard, which kills and reaps the child,
+/// instead of leaving it until the briefing timeout. The kill itself stays in
+/// `HeadlessRun`'s `Drop`; this wrapper only shortens the wait, so a run that
+/// completes before shutdown takes byte-for-byte the normal path.
+struct ShutdownAwareAdvisor {
+    stop: Arc<AtomicBool>,
+}
+
+impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
+    fn direct(
+        &mut self,
+        binary: &str,
+        leading: &[&str],
+        prompt: &str,
+    ) -> anyhow::Result<std::process::ExitStatus> {
+        crate::cli::deliver::ProcessAdvisor.direct(binary, leading, prompt)
+    }
+
+    fn headless(
+        &mut self,
+        binary: &str,
+        leading: &[&str],
+        prompt: &str,
+        render: Option<crate::adapter::harness::RunLineRenderer>,
+        timeout: Option<std::time::Duration>,
+    ) -> anyhow::Result<(std::process::ExitStatus, PathBuf)> {
+        headless::run_headless_abortable(
+            binary,
+            leading,
+            prompt,
+            render,
+            headless::Beat::default(),
+            timeout,
+            headless::keep_run_log(),
+            &self.stop,
+        )
+    }
+}
+
 /// Run one plan job: build the briefing, launch the advisor behind a
 /// `BriefingFile` pointer through `runner`, extract the plan from the kept
 /// run log, save it to `plans/` (`0600`, `plan-<job_id>.md`), and parse it
@@ -661,7 +704,9 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
     };
     let jobs = Arc::clone(&state.jobs);
     let worker_job_id = job_id.clone();
-    if let Err(err) = std::thread::Builder::new()
+    let worker_stop = Arc::clone(&state.shutdown);
+    let worker_plan_threads = Arc::clone(&state.plan_threads);
+    match std::thread::Builder::new()
         .name(format!("saniwalens-web-plan-{job_id}"))
         .spawn(move || {
             // The raw log must survive a successful run so the plan text can
@@ -675,7 +720,10 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
                 &worker_job_id,
                 JobEvent::started(&worker_job_id, params.harness),
             );
-            let mut advisor = crate::cli::deliver::ProcessAdvisor;
+            // Server-owned run: the same `HeadlessRun` guard as every CLI
+            // launch, but the wait bails on shutdown so the guard drops —
+            // killing and reaping the child — instead of running to timeout.
+            let mut advisor = ShutdownAwareAdvisor { stop: worker_stop };
             match run_plan_once(&mut advisor, &params) {
                 Ok(plan_path) => {
                     eprintln!(
@@ -713,12 +761,23 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
                     );
                 }
             }
-        })
-    {
-        state.jobs.cancel(&job_id, resolved.harness);
-        return Err(WebError::Internal(anyhow::anyhow!(
-            "spawn plan worker: {err}"
-        )));
+        }) {
+        Ok(handle) => {
+            // Tracked like the SSE threads in `server.rs`: shutdown joins
+            // every in-flight plan worker, whose abortable wait drops the
+            // `HeadlessRun` guard — killing and reaping the child — instead
+            // of hanging on it.
+            worker_plan_threads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(handle);
+        }
+        Err(err) => {
+            state.jobs.cancel(&job_id, resolved.harness);
+            return Err(WebError::Internal(anyhow::anyhow!(
+                "spawn plan worker: {err}"
+            )));
+        }
     }
 
     #[derive(serde::Serialize)]
@@ -1441,6 +1500,7 @@ mod tests {
             jobs: Arc::new(crate::web::JobManager::new()),
             analyze: crate::web::default_analyze_hook(),
             shutdown: Arc::new(AtomicBool::new(false)),
+            plan_threads: Arc::new(std::sync::Mutex::new(Vec::new())),
             dev_assets_dir: None,
             now: Instant::now,
         }

@@ -1548,6 +1548,7 @@ mod tests {
             jobs: Arc::new(crate::web::JobManager::new()),
             analyze,
             shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            plan_threads: Arc::new(std::sync::Mutex::new(Vec::new())),
             dev_assets_dir: None,
             now: Instant::now,
         }

@@ -923,8 +923,18 @@ fn server_shutdown_does_not_hang_on_a_running_plan() {
     let db = dir.join("store.db");
     seed_store_with_project(&db, &project);
 
+    // A long-running stub that records its pid: shutdown must kill and reap
+    // it (no zombie, `wait()` consumed), not merely return while it runs on.
+    let pid_file = dir.join("stub.pid");
     let slow = dir.join("slow-advisor.sh");
-    std::fs::write(&slow, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    std::fs::write(
+        &slow,
+        format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -948,12 +958,27 @@ fn server_shutdown_does_not_hang_on_a_running_plan() {
     );
     assert_eq!(plan.status, 202);
 
+    // Wait until the worker actually spawned the stub before shutting down:
+    // otherwise the reap assertion would race the spawn.
+    let spawned = Instant::now();
+    while !pid_file.exists() {
+        assert!(
+            spawned.elapsed() < Duration::from_secs(10),
+            "the plan worker never spawned the stub advisor"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     let started = Instant::now();
     handle.shutdown();
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "shutdown hung on a running plan: {:?}",
-        started.elapsed()
+        elapsed < Duration::from_secs(10),
+        "shutdown hung on a running plan: {elapsed:?}"
+    );
+    assert!(
+        pid_is_dead(&pid_file),
+        "shutdown left the stub child alive or as a zombie"
     );
 }
 

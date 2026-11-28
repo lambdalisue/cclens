@@ -1692,7 +1692,20 @@ fn integration_analyze_double_start_conflicts_then_releases_after_finish() {
     assert_eq!(second.json()["error"]["code"], "already_running");
 
     // After the worker finishes, the guard is released and a new run starts.
-    std::thread::sleep(Duration::from_millis(2500));
+    // Poll for the terminal state instead of a fixed sleep: the stub job
+    // runs 2000ms, so a fixed 2500ms wait leaves only 500ms margin and
+    // flakes under parallel load.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if handle.state().jobs.is_done(&job_id) == Some(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "analyze job did not finish in time"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let third = post_analyze(addr, &token, b"{}");
     assert_eq!(third.status, 202);
 

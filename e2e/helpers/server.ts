@@ -38,11 +38,29 @@ export async function startWeb(home: TempHome, extraArgs: string[] = []): Promis
     proc.on("exit", (code) => reject(new Error(`server exited early code=${code} stderr=${stderr.slice(-500)}`)));
   });
   const srv = await found;
-  await delay(200);
+  await waitForReady(srv.port);
   if (proc.exitCode !== null) {
     throw new Error(`server died after launch; stderr=${stderr.slice(-500)}`);
   }
   return srv;
+}
+
+async function waitForReady(port: number): Promise<void> {
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/assets/app.js`);
+      if (res.ok) {
+        return;
+      }
+    } catch {
+      // Server not accepting connections yet, retry below.
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`server on port ${port} never served static assets`);
+    }
+    await delay(200);
+  }
 }
 
 export async function stopWeb(srv: WebServer): Promise<void> {

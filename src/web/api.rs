@@ -1,7 +1,7 @@
 //! Typed API handlers (`/api/auth/exchange`, `/api/meta`, `/api/views/*`, `/api/sql*`).
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ use crate::adapter::config_file::{
     profile_name_is_valid, render_default_harness, render_language, render_profile,
 };
 use crate::adapter::harness::{Harness, HarnessCapabilities};
+use crate::cli::cleanup::{collect_entries, format_bytes, select_victims, sweep_area};
 use crate::cli::views::doctor::{DoctorPayload, GlobalFindingsPayload, build_doctor_payload};
 use crate::cli::views::failures::{FailuresPayload, UnknownLabelsPayload, build_failures_payload};
 use crate::cli::views::inventory::{InventoryPayload, build_inventory_payload};
@@ -1219,6 +1220,232 @@ pub(crate) fn handle_config_post(
             .map_err(WebError::Internal)?;
     }
     RawResponse::json(&read_config_response(state)?)
+}
+
+/// One listed cleanup generation: a plan file or one backup generation dir.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CleanupEntry {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub size_display: String,
+    pub modified: String,
+}
+
+/// One cleanup area (`plans` / `backups`) with its generations newest-first.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CleanupArea {
+    pub area: &'static str,
+    pub entries: Vec<CleanupEntry>,
+    pub total_bytes: u64,
+    pub total_display: String,
+    pub count: usize,
+}
+
+/// Typed response returned by `GET /api/cleanup`: the `plans` / `backups`
+/// generations listed through the shared `cli::cleanup` seam.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CleanupListResponse {
+    pub areas: Vec<CleanupArea>,
+    pub total_bytes: u64,
+    pub total_display: String,
+    pub total_count: usize,
+}
+
+/// The `plans` / `backups` dirs under the state home, resolved exactly like
+/// the `cleanup` CLI command (`src/cli/cleanup.rs`).
+fn cleanup_areas(state: &WebState) -> Result<Vec<(&'static str, PathBuf)>, WebError> {
+    let env = state.session_env();
+    let home = env.home.map(std::path::Path::new);
+    let plans = crate::cli::handoff::plans_dir(env.state_home, home).map_err(WebError::Internal)?;
+    let backups =
+        crate::cli::handoff::backups_dir(env.state_home, home).map_err(WebError::Internal)?;
+    Ok(vec![("plans", plans), ("backups", backups)])
+}
+
+/// List one area newest-first through [`collect_entries`]: the same entries
+/// the CLI lists, minus its table rendering.
+fn list_cleanup_area(area: &'static str, dir: &Path) -> CleanupArea {
+    let mut listed = collect_entries(dir).entries;
+    // Newest-first for display, mirroring the CLI listing: a newer mtime
+    // wins, and an mtime tie breaks on the path for a deterministic order.
+    listed.sort_by(|left, right| {
+        right
+            .modified
+            .cmp(&left.modified)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    let total_bytes: u64 = listed.iter().map(|entry| entry.bytes).sum();
+    let entries = listed
+        .into_iter()
+        .map(|entry| CleanupEntry {
+            name: entry
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entry.path.display().to_string()),
+            path: entry.path.display().to_string(),
+            size_bytes: entry.bytes,
+            size_display: format_bytes(entry.bytes),
+            modified: crate::time::format_system_time_utc_rfc3339(entry.modified),
+        })
+        .collect::<Vec<_>>();
+    let count = entries.len();
+    let total_display = format_bytes(total_bytes);
+    CleanupArea {
+        area,
+        entries,
+        total_bytes,
+        total_display,
+        count,
+    }
+}
+
+/// Return the saved plans and backups generations (`GET /api/cleanup`,
+/// Slice 3 Task 3). Read-only: allowed under `--frozen`.
+pub(crate) fn handle_cleanup_get(state: &WebState) -> Result<RawResponse, WebError> {
+    let areas = cleanup_areas(state)?
+        .into_iter()
+        .map(|(area, dir)| list_cleanup_area(area, &dir))
+        .collect::<Vec<_>>();
+    let total_bytes: u64 = areas.iter().map(|area| area.total_bytes).sum();
+    let total_count: usize = areas.iter().map(|area| area.count).sum();
+    let total_display = format_bytes(total_bytes);
+    RawResponse::json(&CleanupListResponse {
+        areas,
+        total_bytes,
+        total_display,
+        total_count,
+    })
+}
+
+/// Validate and apply a `cleanup` sweep (`POST /api/cleanup`, Slice 3
+/// Task 3). `dry_run: true` previews through [`select_victims`] without
+/// deleting; `dry_run: false` deletes through [`sweep_area`], which
+/// re-checks every victim with `is_within` right before the delete.
+pub(crate) fn handle_cleanup_post(
+    state: &WebState,
+    req: &RawRequest<'_>,
+) -> Result<RawResponse, WebError> {
+    if state.frozen {
+        return Err(WebError::Conflict {
+            code: "frozen_mode",
+            message: "server is running with --frozen; cleanup is disabled".to_string(),
+        });
+    }
+
+    let body: serde_json::Value =
+        serde_json::from_slice(req.body).map_err(|_| WebError::BadRequest {
+            code: "invalid_json",
+            message: "expected JSON body like {\"keep\": 2, \"dry_run\": true}".to_string(),
+        })?;
+    let keep = body
+        .get("keep")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| WebError::BadRequest {
+            code: "invalid_keep",
+            message: "expected 'keep' to be a non-negative integer".to_string(),
+        })?;
+    let dry_run = body
+        .get("dry_run")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| WebError::BadRequest {
+            code: "invalid_dry_run",
+            message: "expected 'dry_run' to be a boolean".to_string(),
+        })?;
+    let keep_usize: usize = keep.try_into().map_err(|_| WebError::BadRequest {
+        code: "invalid_keep",
+        message: "expected 'keep' to fit the platform word size".to_string(),
+    })?;
+
+    #[derive(serde::Serialize)]
+    struct VictimView {
+        area: &'static str,
+        path: String,
+        size_bytes: u64,
+    }
+    #[derive(serde::Serialize)]
+    struct AreaReport {
+        area: &'static str,
+        kept: usize,
+        removed: Vec<VictimView>,
+        removed_bytes: u64,
+        skipped: Vec<String>,
+    }
+    #[derive(serde::Serialize)]
+    struct CleanupPostResponse {
+        keep: u64,
+        dry_run: bool,
+        victim_count: usize,
+        freed_bytes: u64,
+        freed_display: String,
+        areas: Vec<AreaReport>,
+    }
+
+    let mut reports = Vec::new();
+    for (area, dir) in cleanup_areas(state)? {
+        let collected = collect_entries(&dir).entries;
+        if dry_run {
+            // Preview only: the same victim choice the sweep would make, with
+            // the same boundary scoping, but nothing is deleted.
+            let (kept, victims) = select_victims(collected, keep_usize);
+            let mut removed = Vec::new();
+            let mut skipped = Vec::new();
+            for victim in victims {
+                if crate::cli::cleanup::is_within(&dir, &victim.path) {
+                    removed.push(VictimView {
+                        area,
+                        path: victim.path.display().to_string(),
+                        size_bytes: victim.bytes,
+                    });
+                } else {
+                    skipped.push(victim.path.display().to_string());
+                }
+            }
+            let removed_bytes: u64 = removed.iter().map(|entry| entry.size_bytes).sum();
+            reports.push(AreaReport {
+                area,
+                kept: kept.len(),
+                removed,
+                removed_bytes,
+                skipped,
+            });
+        } else {
+            let report = sweep_area(&dir, collected, keep_usize).map_err(WebError::Internal)?;
+            let removed = report
+                .removed
+                .iter()
+                .map(|entry| VictimView {
+                    area,
+                    path: entry.path.display().to_string(),
+                    size_bytes: entry.bytes,
+                })
+                .collect::<Vec<_>>();
+            let removed_bytes: u64 = removed.iter().map(|entry| entry.size_bytes).sum();
+            reports.push(AreaReport {
+                area,
+                kept: report.kept,
+                removed,
+                removed_bytes,
+                skipped: report
+                    .skipped
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect(),
+            });
+        }
+    }
+    let victim_count: usize = reports.iter().map(|report| report.removed.len()).sum();
+    let freed_bytes: u64 = reports.iter().map(|report| report.removed_bytes).sum();
+    let freed_display = format_bytes(freed_bytes);
+    RawResponse::json(&CleanupPostResponse {
+        keep,
+        dry_run,
+        victim_count,
+        freed_bytes,
+        freed_display,
+        areas: reports,
+    })
 }
 
 /// Best-effort `projects_dir` for the worker: the store's own meta when a
@@ -3235,6 +3462,385 @@ mod tests {
         let big = RawRequest {
             body: &big_body,
             ..post_config_req(b"", Some(origin), Some(&open_token))
+        };
+        assert_eq!(handle_request_at(&open, &big, t0).status, 413);
+    }
+
+    fn post_cleanup_req<'a>(
+        body: &'a [u8],
+        origin: Option<&'a str>,
+        token: Option<&'a str>,
+    ) -> RawRequest<'a> {
+        RawRequest {
+            method: Method::Post,
+            path: "/api/cleanup",
+            query: "",
+            host: Some("127.0.0.1:4567"),
+            origin,
+            token,
+            body,
+            body_too_large: false,
+        }
+    }
+
+    fn seed_cleanup_area(dir: &Path, area: &str, files: &[(&str, &str, u64)]) -> PathBuf {
+        use std::time::{Duration, SystemTime};
+        let area_dir = dir.join("state").join("saniwalens").join(area);
+        std::fs::create_dir_all(&area_dir).unwrap();
+        for (name, body, secs) in files {
+            let path = area_dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(*secs);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        }
+        area_dir
+    }
+
+    fn cleanup_test_state(dir: &Path) -> WebState {
+        test_state(Some(&dir.join("state")), Some(&dir.join("config")), None)
+    }
+
+    #[test]
+    fn cleanup_get_lists_both_areas_with_sizes_and_totals() {
+        let dir = ScratchDir::new("saniwalens-web", "cleanup-get");
+        seed_cleanup_area(&dir, "plans", &[("plan-a.md", "12345", 100)]);
+        // Backups generations are dirs in production: one generation dir with
+        // a nested file keeps the recursive total honest here too.
+        let backups_dir = dir.join("state").join("saniwalens").join("backups");
+        std::fs::create_dir_all(&backups_dir).unwrap();
+        let gen_dir = backups_dir.join("gen-dir");
+        std::fs::create_dir_all(&gen_dir).unwrap();
+        std::fs::write(gen_dir.join("a.md"), "12345").unwrap();
+        std::fs::write(gen_dir.join("b.md"), "1234567").unwrap();
+
+        let state = cleanup_test_state(&dir);
+        let token = state.token.to_hex();
+        let t0 = Instant::now();
+
+        let resp = handle_request_at(&state, &get_req("/api/cleanup", "", Some(&token)), t0);
+        assert_eq!(resp.status, 200);
+        let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(json["total_count"], 2);
+        // plans/plan-a.md (5 B) + backups/gen-dir (5 + 7 = 12 B).
+        assert_eq!(json["total_bytes"], 17);
+        assert_eq!(json["total_display"], "17 B");
+        let areas = json["areas"].as_array().unwrap();
+        assert_eq!(areas.len(), 2);
+        assert_eq!(areas[0]["area"], "plans");
+        assert_eq!(areas[0]["count"], 1);
+        assert_eq!(areas[0]["total_bytes"], 5);
+        assert_eq!(areas[0]["entries"][0]["name"], "plan-a.md");
+        assert_eq!(areas[0]["entries"][0]["size_bytes"], 5);
+        assert_eq!(areas[0]["entries"][0]["size_display"], "5 B");
+        assert!(
+            areas[0]["entries"][0]["modified"]
+                .as_str()
+                .unwrap()
+                .starts_with("1970-01-01T00:01:40"),
+            "{}",
+            areas[0]["entries"][0]["modified"]
+        );
+        assert_eq!(areas[1]["area"], "backups");
+        assert_eq!(areas[1]["count"], 1);
+        assert_eq!(areas[1]["total_bytes"], 12);
+    }
+
+    #[test]
+    fn cleanup_get_lists_missing_areas_as_empty_and_allows_frozen() {
+        let dir = ScratchDir::new("saniwalens-web", "cleanup-missing");
+        let mut state = cleanup_test_state(&dir);
+        state.frozen = true;
+        let token = state.token.to_hex();
+        let t0 = Instant::now();
+
+        let resp = handle_request_at(&state, &get_req("/api/cleanup", "", Some(&token)), t0);
+        assert_eq!(resp.status, 200);
+        let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(json["total_count"], 0);
+        assert_eq!(json["total_bytes"], 0);
+        assert_eq!(json["areas"][0]["entries"], serde_json::json!([]));
+        assert_eq!(json["areas"][1]["entries"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn cleanup_post_rejects_bad_keep_and_json_shapes() {
+        let dir = ScratchDir::new("saniwalens-web", "cleanup-invalid");
+        let state = cleanup_test_state(&dir);
+        let token = state.token.to_hex();
+        let origin = "http://127.0.0.1:4567";
+        let t0 = Instant::now();
+
+        for (body, code) in [
+            (r#"{"keep":-1,"dry_run":true}"#, "invalid_keep"),
+            (r#"{"keep":1.5,"dry_run":true}"#, "invalid_keep"),
+            (r#"{"keep":"2","dry_run":true}"#, "invalid_keep"),
+            (r#"{"dry_run":true}"#, "invalid_keep"),
+            (r#"{"keep":2}"#, "invalid_dry_run"),
+            (r#"{"keep":2,"dry_run":"yes"}"#, "invalid_dry_run"),
+            (r#"{"keep":2,"dry_run":1}"#, "invalid_dry_run"),
+            (r#"not json"#, "invalid_json"),
+            (r#"[1,2]"#, "invalid_keep"),
+        ] {
+            let resp = handle_request_at(
+                &state,
+                &post_cleanup_req(body.as_bytes(), Some(origin), Some(&token)),
+                t0,
+            );
+            assert_eq!(resp.status, 400, "body={body}");
+            let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(json["error"]["code"], code, "body={body}");
+        }
+    }
+
+    #[test]
+    fn cleanup_post_accepts_keep_boundaries_zero_and_huge() {
+        let dir = ScratchDir::new("saniwalens-web", "cleanup-keep-bounds");
+        seed_cleanup_area(&dir, "plans", &[("plan-a.md", "12345", 100)]);
+        let state = cleanup_test_state(&dir);
+        let token = state.token.to_hex();
+        let origin = "http://127.0.0.1:4567";
+        let t0 = Instant::now();
+
+        // keep = 0 previews every generation as a victim without deleting.
+        let zero = handle_request_at(
+            &state,
+            &post_cleanup_req(br#"{"keep":0,"dry_run":true}"#, Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(zero.status, 200);
+        let zero_json: serde_json::Value = serde_json::from_slice(&zero.body).unwrap();
+        assert_eq!(zero_json["dry_run"], true);
+        assert_eq!(zero_json["keep"], 0);
+        assert_eq!(zero_json["victim_count"], 1);
+        assert_eq!(zero_json["freed_bytes"], 5);
+        assert!(
+            dir.join("state")
+                .join("saniwalens")
+                .join("plans")
+                .join("plan-a.md")
+                .exists()
+        );
+
+        // keep far above the generation count previews zero victims.
+        let huge = handle_request_at(
+            &state,
+            &post_cleanup_req(
+                br#"{"keep":18446744073709551615,"dry_run":true}"#,
+                Some(origin),
+                Some(&token),
+            ),
+            t0,
+        );
+        // u64::MAX overflows usize on 32-bit targets: 400 there, 200 with no
+        // victims on 64-bit. Either way the file survives the preview.
+        let huge_json: serde_json::Value = serde_json::from_slice(&huge.body).unwrap();
+        if huge.status == 200 {
+            assert_eq!(huge_json["victim_count"], 0);
+            assert_eq!(huge_json["freed_bytes"], 0);
+        } else {
+            assert_eq!(huge.status, 400);
+            assert_eq!(huge_json["error"]["code"], "invalid_keep");
+        }
+        assert!(
+            dir.join("state")
+                .join("saniwalens")
+                .join("plans")
+                .join("plan-a.md")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn cleanup_post_dry_run_previews_then_real_sweep_deletes_only_oldest() {
+        let dir = ScratchDir::new("saniwalens-web", "cleanup-sweep");
+        let plans = seed_cleanup_area(
+            &dir,
+            "plans",
+            &[
+                ("plan-oldest.md", "old", 100),
+                ("plan-mid.md", "mid!", 200),
+                ("plan-newest.md", "newest!", 300),
+            ],
+        );
+        let state = cleanup_test_state(&dir);
+        let token = state.token.to_hex();
+        let origin = "http://127.0.0.1:4567";
+        let t0 = Instant::now();
+
+        // Preview: exactly the oldest victim, nothing deleted.
+        let preview = handle_request_at(
+            &state,
+            &post_cleanup_req(br#"{"keep":2,"dry_run":true}"#, Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(preview.status, 200);
+        let preview_json: serde_json::Value = serde_json::from_slice(&preview.body).unwrap();
+        assert_eq!(preview_json["dry_run"], true);
+        assert_eq!(preview_json["victim_count"], 1);
+        assert_eq!(preview_json["freed_bytes"], 3);
+        assert_eq!(preview_json["freed_display"], "3 B");
+        assert!(plans.join("plan-oldest.md").exists());
+        assert!(plans.join("plan-mid.md").exists());
+        assert!(plans.join("plan-newest.md").exists());
+
+        // Real sweep: the oldest generation goes, the newest two stay.
+        let swept = handle_request_at(
+            &state,
+            &post_cleanup_req(br#"{"keep":2,"dry_run":false}"#, Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(swept.status, 200);
+        let swept_json: serde_json::Value = serde_json::from_slice(&swept.body).unwrap();
+        assert_eq!(swept_json["dry_run"], false);
+        assert_eq!(swept_json["victim_count"], 1);
+        assert_eq!(swept_json["freed_bytes"], 3);
+        assert!(!plans.join("plan-oldest.md").exists(), "the oldest is gone");
+        assert!(
+            plans.join("plan-mid.md").exists(),
+            "a kept generation stays"
+        );
+        assert!(plans.join("plan-newest.md").exists(), "the newest stays");
+
+        // A second identical sweep finds nothing left to remove.
+        let again = handle_request_at(
+            &state,
+            &post_cleanup_req(br#"{"keep":2,"dry_run":false}"#, Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(again.status, 200);
+        let again_json: serde_json::Value = serde_json::from_slice(&again.body).unwrap();
+        assert_eq!(again_json["victim_count"], 0);
+        assert_eq!(again_json["freed_bytes"], 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_post_never_follows_an_escaping_symlink_target() {
+        use std::os::unix::fs::symlink;
+        let dir = ScratchDir::new("saniwalens-web", "cleanup-escape");
+        let plans = seed_cleanup_area(
+            &dir,
+            "plans",
+            &[("plan-old.md", "old", 100), ("plan-new.md", "new", 300)],
+        );
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("secret.md");
+        std::fs::write(&target, "secret").unwrap();
+        // An escaping link: the victim choice names it, but the sweep must
+        // skip the link itself and never touch its target.
+        let link = plans.join("plan-link.md");
+        symlink(&target, &link).unwrap();
+        // keep = 0 names every entry a victim however the filesystem
+        // timestamps fall, so the escaping link is always in the victim set
+        // and this stays deterministic without stamping symlink mtimes.
+
+        let state = cleanup_test_state(&dir);
+        let token = state.token.to_hex();
+        let origin = "http://127.0.0.1:4567";
+        let t0 = Instant::now();
+
+        // Preview first: both real plans would go, the escaping link is
+        // reported skipped, and nothing is deleted yet.
+        let preview = handle_request_at(
+            &state,
+            &post_cleanup_req(br#"{"keep":0,"dry_run":true}"#, Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(preview.status, 200);
+        let preview_json: serde_json::Value = serde_json::from_slice(&preview.body).unwrap();
+        assert_eq!(preview_json["victim_count"], 2);
+        let skipped = preview_json["areas"][0]["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].as_str().unwrap().ends_with("plan-link.md"));
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+
+        let swept = handle_request_at(
+            &state,
+            &post_cleanup_req(br#"{"keep":0,"dry_run":false}"#, Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(swept.status, 200);
+        let swept_json: serde_json::Value = serde_json::from_slice(&swept.body).unwrap();
+        assert_eq!(swept_json["victim_count"], 2);
+        let swept_skipped = swept_json["areas"][0]["skipped"].as_array().unwrap();
+        assert_eq!(swept_skipped.len(), 1);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "secret");
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "the escaping link itself stays"
+        );
+        assert!(!plans.join("plan-old.md").exists());
+        assert!(!plans.join("plan-new.md").exists());
+    }
+
+    #[test]
+    fn cleanup_post_is_rejected_under_frozen_and_by_route_guards() {
+        let dir = ScratchDir::new("saniwalens-web", "cleanup-guards");
+        let mut frozen = cleanup_test_state(&dir);
+        frozen.frozen = true;
+        let frozen_token = frozen.token.to_hex();
+        let origin = "http://127.0.0.1:4567";
+        let t0 = Instant::now();
+
+        let denied = handle_request_at(
+            &frozen,
+            &post_cleanup_req(
+                br#"{"keep":2,"dry_run":true}"#.as_slice(),
+                Some(origin),
+                Some(&frozen_token),
+            ),
+            t0,
+        );
+        assert_eq!(denied.status, 409);
+        let denied_json: serde_json::Value = serde_json::from_slice(&denied.body).unwrap();
+        assert_eq!(denied_json["error"]["code"], "frozen_mode");
+        // Frozen still allows the read.
+        let readable = handle_request_at(
+            &frozen,
+            &get_req("/api/cleanup", "", Some(&frozen_token)),
+            t0,
+        );
+        assert_eq!(readable.status, 200);
+
+        let open = cleanup_test_state(&dir);
+        let open_token = open.token.to_hex();
+
+        // Missing Origin -> 403, missing token -> 401, wrong method -> 405.
+        let no_origin = handle_request_at(
+            &open,
+            &post_cleanup_req(br#"{}"#.as_slice(), None, Some(&open_token)),
+            t0,
+        );
+        assert_eq!(no_origin.status, 403);
+        let no_token = handle_request_at(
+            &open,
+            &post_cleanup_req(br#"{}"#.as_slice(), Some(origin), None),
+            t0,
+        );
+        assert_eq!(no_token.status, 401);
+        let put = RawRequest {
+            method: Method::Other("PUT".to_string()),
+            ..post_cleanup_req(b"{}", Some(origin), Some(&open_token))
+        };
+        assert_eq!(handle_request_at(&open, &put, t0).status, 405);
+        let get_on_post_only = handle_request_at(
+            &open,
+            &get_req("/api/unknown-cleanup", "", Some(&open_token)),
+            t0,
+        );
+        assert_eq!(get_on_post_only.status, 404);
+
+        // Over-cap body -> 413 via the shared route guard.
+        let big_body = vec![b'x'; MAX_BODY_BYTES + 1];
+        let big = RawRequest {
+            body: &big_body,
+            ..post_cleanup_req(b"", Some(origin), Some(&open_token))
         };
         assert_eq!(handle_request_at(&open, &big, t0).status, 413);
     }

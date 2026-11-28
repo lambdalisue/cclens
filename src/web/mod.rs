@@ -186,6 +186,15 @@ fn route_request(
             }
             return Err(WebError::MethodNotAllowed);
         }
+        if req.path == "/api/cleanup" {
+            if req.method == Method::Get {
+                return api::handle_cleanup_get(state);
+            }
+            if req.method == Method::Post {
+                return api::handle_cleanup_post(state, req);
+            }
+            return Err(WebError::MethodNotAllowed);
+        }
         // Job-event streams are served by the thin HTTP adapter's dedicated
         // SSE threads (`server.rs`), never by the worker pool: reaching the
         // shared router means the request did not take that path.

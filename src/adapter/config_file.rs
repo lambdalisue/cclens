@@ -139,6 +139,268 @@ pub fn load(path: &Path) -> Result<Option<FileConfig>> {
     parse(&content, &path.display().to_string()).map(Some)
 }
 
+/// Profile names are TOML bare keys and path-safe segments: ASCII
+/// alphanumerics plus `-` and `_` only.
+pub fn profile_name_is_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The comment line a freshly created config starts with. Both save paths
+/// write it only when creating a new file; an existing config is never
+/// touched outside its target key line.
+pub(crate) const CONFIG_HEADER: &str = "# saniwalens defaults (written by the guided TUI).";
+
+/// Where `upsert_toml_line` looks for the key, and where it puts the line
+/// when the key is missing. The save paths share one line-editing
+/// skeleton and differ only in these two decisions, kept explicit at the
+/// call site.
+#[derive(Debug, Clone)]
+pub(crate) enum InsertStrategy {
+    /// Top-level key (`default_harness`, `language`): the line matches only
+    /// before the first table header, and a missing line is inserted there —
+    /// before the first `[table]`, or at EOF for a table-less config.
+    BeforeFirstTable,
+    /// Section key (`harness` under `[profiles.<name>]`): the line matches
+    /// only inside the section whose header path equals `path`, and a
+    /// missing line is inserted at that section's end (before the next
+    /// table header, or at EOF). A section that never appears is appended
+    /// at EOF as `[{path}]` after one blank line (none on an empty config).
+    SectionEnd { path: String },
+}
+
+/// Line-based TOML upsert shared by every config save path (the guided TUI
+/// and `saniwalens web` use the same implementation): replace the
+/// first line matching `key_matches` inside the strategy's region with
+/// `line`, otherwise insert `line` at the strategy's position. Everything
+/// else — comments, blank lines, other sections, header spelling — is
+/// preserved verbatim, so re-saving an unchanged value leaves the file
+/// byte-identical. No Serialize round-trip: `FileConfig` is
+/// Deserialize-only, and a rewrite would eat the user's comments.
+///
+/// A same-named table spelled in a form the section matcher cannot align
+/// (array-of-tables or exotic spellings) refuses the append with a stderr
+/// warning instead of writing invalid TOML. The warning is plain text: the
+/// TUI's styled wrapper renders identically when stderr is not a terminal
+/// (pipes, captures, tests), so shared callers stay byte-identical there.
+pub(crate) fn upsert_toml_line(
+    existing: Option<&str>,
+    fresh_file: String,
+    line: String,
+    key_matches: impl Fn(&str) -> bool,
+    strategy: InsertStrategy,
+) -> String {
+    let Some(text) = existing else {
+        return fresh_file;
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut done = false;
+    // Whether the scan sits in the region the key may live in: outside
+    // every table (`BeforeFirstTable`) or inside the target section
+    // (`SectionEnd`).
+    let mut in_region = matches!(strategy, InsertStrategy::BeforeFirstTable);
+    // Where a `SectionEnd` insert lands once the target section closes;
+    // the `BeforeFirstTable` insert is resolved after the scan instead.
+    let mut insert_at: Option<usize> = None;
+    for raw in text.lines() {
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with('[') {
+            // A table header closes the target section, so a missing key
+            // line belongs right before it.
+            if in_region && !done && matches!(strategy, InsertStrategy::SectionEnd { .. }) {
+                insert_at = Some(out.len());
+                done = true;
+            }
+            in_region = match &strategy {
+                InsertStrategy::BeforeFirstTable => false,
+                InsertStrategy::SectionEnd { path } => {
+                    table_header(raw).is_some_and(|table| table == path.as_str())
+                }
+            };
+        }
+        let is_target = !done && in_region && key_matches(trimmed);
+        out.push(if is_target {
+            line.clone()
+        } else {
+            raw.to_string()
+        });
+        done = done || is_target;
+    }
+    // The target section running to EOF closes there: the same "end of
+    // section" insert as the header-closed case in the loop.
+    if in_region && !done && matches!(strategy, InsertStrategy::SectionEnd { .. }) {
+        insert_at = Some(out.len());
+        done = true;
+    }
+    if !done {
+        match strategy {
+            InsertStrategy::BeforeFirstTable => {
+                let pos = out
+                    .iter()
+                    .position(|l| l.trim_start().starts_with('['))
+                    .unwrap_or(out.len());
+                out.insert(pos, line);
+            }
+            InsertStrategy::SectionEnd { path } => {
+                if out.iter().any(|l| starts_same_named_table(l, &path)) {
+                    // A same-named table starts somewhere the section
+                    // matcher could not align (array-of-tables form,
+                    // exotic spellings). Appending `[{path}]` would define
+                    // the table twice — invalid TOML that breaks every
+                    // later startup's config parse — so refuse the append
+                    // and say so instead of corrupting the file.
+                    eprintln!(
+                        "config already defines [{path}]; not appending a duplicate — edit the section by hand"
+                    );
+                } else {
+                    if !out.is_empty() {
+                        out.push(String::new());
+                    }
+                    out.push(format!("[{path}]"));
+                    out.push(line);
+                }
+            }
+        }
+    } else if let Some(pos) = insert_at {
+        out.insert(pos, line);
+    }
+    let mut rendered = out.join("\n");
+    rendered.push('\n');
+    rendered
+}
+
+/// A `[table]` header's dotted path, tolerant of the legal spellings a
+/// hand-edited config may carry: inner whitespace (`[ profiles.work ]`),
+/// whitespace around the dots (`[profiles . work]`), a trailing comment
+/// (`[profiles.work] # note`), and trailing whitespace. Array-of-tables
+/// (`[[x]]`), an empty inner, and unterminated lines are not headers: they
+/// still close an open section but never match one.
+///
+/// The scanner reads from `[` to the first `]` and ignores the rest of the
+/// line. This leans on a premise this tool's headers always satisfy: no
+/// string literal can appear inside the bracket span (bare dotted keys
+/// only), so a `#` after `]` is always a comment. A `#` inside a key
+/// line's value is untouched — only header lines are inspected here.
+pub(crate) fn table_header(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix('[')?;
+    let close = rest.find(']')?;
+    let inner = &rest[..close];
+    if inner.starts_with('[') {
+        return None;
+    }
+    let name = inner
+        .split('.')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(".");
+    if name.is_empty() {
+        return None;
+    }
+    Some(name)
+}
+
+/// Whether `line` starts a table named `path` under a lenient reading:
+/// whitespace anywhere inside the brackets or around the dots, and the
+/// array-of-tables `[[path]]` form. Only the append guard uses this — an
+/// exact `table_header` match always routes through in-section
+/// replacement, so a line reaching the guard is a header spelling the
+/// matcher cannot align. Quoting deliberately does not normalize
+/// (`["a.b"]` is a quoted root key, a different table from `[a.b]`).
+fn starts_same_named_table(line: &str, path: &str) -> bool {
+    let Some(rest) = line.trim_start().strip_prefix('[') else {
+        return false;
+    };
+    let rest = rest.strip_prefix('[').unwrap_or(rest);
+    let Some(close) = rest.find(']') else {
+        return false;
+    };
+    let name = rest[..close]
+        .split('.')
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(".");
+    name == path
+}
+
+/// Whether a trimmed line sets `key` (`key = ...`, any spacing). The
+/// key-match predicate every save path hands to `upsert_toml_line`.
+fn is_key_line(trimmed: &str, key: &str) -> bool {
+    trimmed.starts_with(key) && trimmed[key.len()..].trim_start().starts_with('=')
+}
+
+/// New file text with `default_harness` set. Line-based edit: everything else
+/// (comments, profiles, blank lines) is preserved verbatim — see
+/// `upsert_toml_line` for the shared contract.
+pub(crate) fn render_default_harness(existing: Option<&str>, harness: &str) -> String {
+    let line = format!("default_harness = \"{harness}\"");
+    upsert_toml_line(
+        existing,
+        format!("{CONFIG_HEADER}\n{line}\n"),
+        line,
+        |trimmed| is_key_line(trimmed, "default_harness"),
+        InsertStrategy::BeforeFirstTable,
+    )
+}
+
+/// New file text with top-level `language` set. Same line-preserving
+/// contract as `render_default_harness`: the guided TUI never wrote this
+/// key, but the Web GUI persists the header language toggle through it.
+pub(crate) fn render_language(existing: Option<&str>, language: &str) -> String {
+    let line = format!("language = \"{language}\"");
+    upsert_toml_line(
+        existing,
+        format!("{CONFIG_HEADER}\n{line}\n"),
+        line,
+        |trimmed| is_key_line(trimmed, "language"),
+        InsertStrategy::BeforeFirstTable,
+    )
+}
+
+/// New file text with `[profiles.<name>]` carrying `harness`. Same
+/// line-preserving contract as `render_default_harness`.
+pub(crate) fn render_profile(existing: Option<&str>, name: &str, harness: &str) -> String {
+    let line = format!("harness = \"{harness}\"");
+    upsert_toml_line(
+        existing,
+        format!("{CONFIG_HEADER}\n[profiles.{name}]\n{line}\n"),
+        line,
+        |trimmed| is_key_line(trimmed, "harness"),
+        InsertStrategy::SectionEnd {
+            path: format!("profiles.{name}"),
+        },
+    )
+}
+
+/// Atomically replace `path` with `text`: create parents, write to a
+/// pid-unique sibling temp file, then rename into place — so a mid-write
+/// kill leaves either the old or the new config, never a truncation.
+/// A crash leaves the unique `.toml.tmp` sibling behind (deliberate residue,
+/// self-evident on next run; unique names never collide across processes).
+/// Mirrors the guided TUI's save helper without its dialog snapshot check
+/// (the Web request is itself the fresh read).
+pub(crate) fn write_config_file_atomically(path: &Path, text: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sibling = format!("{}.{}.{}.toml.tmp", std::process::id(), nanos, seq);
+    let tmp = path.with_extension(sibling);
+    std::fs::write(&tmp, text)?;
+    // Unix rename replaces atomically, so no remove-first window exists in
+    // which a crash would leave no config at all. Windows rename cannot
+    // replace, so the remove stays there (documented platform gap).
+    #[cfg(windows)]
+    let _ = std::fs::remove_file(path);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 #[cfg(test)]
 fn load_str(content: &str) -> Result<FileConfig> {
     parse(content, "test")

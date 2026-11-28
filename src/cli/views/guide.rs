@@ -1,6 +1,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
+use crate::adapter::config_file::{profile_name_is_valid, render_default_harness, render_profile};
 use crate::adapter::harness::Harness;
 use crate::core::optimize::{AdvisorLanguage, RunMode};
 use crate::core::period::TimeRange;
@@ -12,7 +13,7 @@ use crate::session_env::{
 };
 use crate::store::Store;
 
-use super::super::report::{Format, Style};
+use super::super::report::Format;
 use super::super::window::{PeriodArgs, ReadArgs, WindowedDispatch};
 use super::super::{deliver, doctor, failures, run_analyze};
 use super::waste::waste;
@@ -128,15 +129,6 @@ pub(crate) enum ScopeChoice {
     Project,
 }
 
-/// Profile names are TOML bare keys and path-safe segments: ASCII
-/// alphanumerics plus `-` and `_` only.
-pub(crate) fn profile_name_is_valid(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-}
-
 /// The reproducible command line for a guided run: printed before the run
 /// and reprinted after it, so a guided run is always re-runnable by hand.
 /// This string is the guide's machine contract (no JSON golden: the guide
@@ -240,212 +232,6 @@ pub(crate) fn ask_choice<R: BufRead, W: Write>(
             _ => writeln!(output, "1-{} か q で答えてください", options.len())?,
         }
     }
-}
-
-/// The comment line a freshly created config starts with. Both save paths
-/// write it only when creating a new file; an existing config is never
-/// touched outside its target key line.
-const HEADER: &str = "# saniwalens defaults (written by the guided TUI).";
-
-/// Where `upsert_toml_line` looks for the key, and where it puts the line
-/// when the key is missing. The two guide save paths share one line-editing
-/// skeleton and differ only in these two decisions, kept explicit at the
-/// call site.
-enum InsertStrategy {
-    /// Top-level key (`default_harness`): the line matches only before the
-    /// first table header, and a missing line is inserted there — before
-    /// the first `[table]`, or at EOF for a table-less config.
-    BeforeFirstTable,
-    /// Section key (`harness` under `[profiles.<name>]`): the line matches
-    /// only inside the section whose header path equals `path`, and a
-    /// missing line is inserted at that section's end (before the next
-    /// table header, or at EOF). A section that never appears is appended
-    /// at EOF as `[{path}]` after one blank line (none on an empty config).
-    SectionEnd { path: String },
-}
-
-/// Line-based TOML upsert shared by both guide save paths: replace the
-/// first line matching `key_matches` inside the strategy's region with
-/// `line`, otherwise insert `line` at the strategy's position. Everything
-/// else — comments, blank lines, other sections, header spelling — is
-/// preserved verbatim, so re-saving an unchanged value leaves the file
-/// byte-identical. No Serialize round-trip: `FileConfig` is
-/// Deserialize-only, and a rewrite would eat the user's comments.
-fn upsert_toml_line(
-    existing: Option<&str>,
-    fresh_file: String,
-    line: String,
-    key_matches: impl Fn(&str) -> bool,
-    strategy: InsertStrategy,
-) -> String {
-    let Some(text) = existing else {
-        return fresh_file;
-    };
-    let mut out: Vec<String> = Vec::new();
-    let mut done = false;
-    // Whether the scan sits in the region the key may live in: outside
-    // every table (`BeforeFirstTable`) or inside the target section
-    // (`SectionEnd`).
-    let mut in_region = matches!(strategy, InsertStrategy::BeforeFirstTable);
-    // Where a `SectionEnd` insert lands once the target section closes;
-    // the `BeforeFirstTable` insert is resolved after the scan instead.
-    let mut insert_at: Option<usize> = None;
-    for raw in text.lines() {
-        let trimmed = raw.trim_start();
-        if trimmed.starts_with('[') {
-            // A table header closes the target section, so a missing key
-            // line belongs right before it.
-            if in_region && !done && matches!(strategy, InsertStrategy::SectionEnd { .. }) {
-                insert_at = Some(out.len());
-                done = true;
-            }
-            in_region = match &strategy {
-                InsertStrategy::BeforeFirstTable => false,
-                InsertStrategy::SectionEnd { path } => {
-                    table_header(raw).is_some_and(|table| table == path.as_str())
-                }
-            };
-        }
-        let is_target = !done && in_region && key_matches(trimmed);
-        out.push(if is_target {
-            line.clone()
-        } else {
-            raw.to_string()
-        });
-        done = done || is_target;
-    }
-    // The target section running to EOF closes there: the same "end of
-    // section" insert as the header-closed case in the loop.
-    if in_region && !done && matches!(strategy, InsertStrategy::SectionEnd { .. }) {
-        insert_at = Some(out.len());
-        done = true;
-    }
-    if !done {
-        match strategy {
-            InsertStrategy::BeforeFirstTable => {
-                let pos = out
-                    .iter()
-                    .position(|l| l.trim_start().starts_with('['))
-                    .unwrap_or(out.len());
-                out.insert(pos, line);
-            }
-            InsertStrategy::SectionEnd { path } => {
-                if out.iter().any(|l| starts_same_named_table(l, &path)) {
-                    // A same-named table starts somewhere the section
-                    // matcher could not align (array-of-tables form,
-                    // exotic spellings). Appending `[{path}]` would define
-                    // the table twice — invalid TOML that breaks every
-                    // later startup's config parse — so refuse the append
-                    // and say so instead of corrupting the file.
-                    eprintln!(
-                        "{}",
-                        Style::stderr().warn(&format!(
-                            "config already defines [{path}]; not appending a duplicate — edit the section by hand"
-                        ))
-                    );
-                } else {
-                    if !out.is_empty() {
-                        out.push(String::new());
-                    }
-                    out.push(format!("[{path}]"));
-                    out.push(line);
-                }
-            }
-        }
-    } else if let Some(pos) = insert_at {
-        out.insert(pos, line);
-    }
-    let mut rendered = out.join("\n");
-    rendered.push('\n');
-    rendered
-}
-
-/// A `[table]` header's dotted path, tolerant of the legal spellings a
-/// hand-edited config may carry: inner whitespace (`[ profiles.work ]`),
-/// whitespace around the dots (`[profiles . work]`), a trailing comment
-/// (`[profiles.work] # note`), and trailing whitespace. Array-of-tables
-/// (`[[x]]`), an empty inner, and unterminated lines are not headers: they
-/// still close an open section but never match one.
-///
-/// The scanner reads from `[` to the first `]` and ignores the rest of the
-/// line. This leans on a premise this tool's headers always satisfy: no
-/// string literal can appear inside the bracket span (bare dotted keys
-/// only), so a `#` after `]` is always a comment. A `#` inside a key
-/// line's value is untouched — only header lines are inspected here.
-fn table_header(line: &str) -> Option<String> {
-    let rest = line.trim_start().strip_prefix('[')?;
-    let close = rest.find(']')?;
-    let inner = &rest[..close];
-    if inner.starts_with('[') {
-        return None;
-    }
-    let name = inner
-        .split('.')
-        .map(str::trim)
-        .collect::<Vec<_>>()
-        .join(".");
-    if name.is_empty() {
-        return None;
-    }
-    Some(name)
-}
-
-/// Whether `line` starts a table named `path` under a lenient reading:
-/// whitespace anywhere inside the brackets or around the dots, and the
-/// array-of-tables `[[path]]` form. Only the append guard uses this — an
-/// exact `table_header` match always routes through in-section
-/// replacement, so a line reaching the guard is a header spelling the
-/// matcher cannot align. Quoting deliberately does not normalize
-/// (`["a.b"]` is a quoted root key, a different table from `[a.b]`).
-fn starts_same_named_table(line: &str, path: &str) -> bool {
-    let Some(rest) = line.trim_start().strip_prefix('[') else {
-        return false;
-    };
-    let rest = rest.strip_prefix('[').unwrap_or(rest);
-    let Some(close) = rest.find(']') else {
-        return false;
-    };
-    let name = rest[..close]
-        .split('.')
-        .map(str::trim)
-        .collect::<Vec<_>>()
-        .join(".");
-    name == path
-}
-
-/// Whether a trimmed line sets `key` (`key = ...`, any spacing). The
-/// key-match predicate both save paths hand to `upsert_toml_line`.
-fn is_key_line(trimmed: &str, key: &str) -> bool {
-    trimmed.starts_with(key) && trimmed[key.len()..].trim_start().starts_with('=')
-}
-
-/// New file text with `default_harness` set. Line-based edit: everything else
-/// (comments, profiles, blank lines) is preserved verbatim — see
-/// `upsert_toml_line` for the shared contract.
-pub(crate) fn render_default_harness(existing: Option<&str>, harness: &str) -> String {
-    let line = format!("default_harness = \"{harness}\"");
-    upsert_toml_line(
-        existing,
-        format!("{HEADER}\n{line}\n"),
-        line,
-        |trimmed| is_key_line(trimmed, "default_harness"),
-        InsertStrategy::BeforeFirstTable,
-    )
-}
-
-/// New file text with `[profiles.<name>]` carrying `harness`. Same
-/// line-preserving contract as `render_default_harness`.
-pub(crate) fn render_profile(existing: Option<&str>, name: &str, harness: &str) -> String {
-    let line = format!("harness = \"{harness}\"");
-    upsert_toml_line(
-        existing,
-        format!("{HEADER}\n[profiles.{name}]\n{line}\n"),
-        line,
-        |trimmed| is_key_line(trimmed, "harness"),
-        InsertStrategy::SectionEnd {
-            path: format!("profiles.{name}"),
-        },
-    )
 }
 
 /// The post-run save conversation: 3-choice (skip / default / profile),
@@ -981,6 +767,7 @@ pub(crate) fn run_guide_entry(entry: Entry) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::config_file::table_header;
 
     #[test]
     fn bare_invocation_is_a_guide_with_no_preset() {

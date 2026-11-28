@@ -13,7 +13,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
-use saniwalens::adapter::harness::Harness;
+use saniwalens::adapter::harness::{AnalyzeStats, Harness};
 use saniwalens::core::optimize::AdvisorLanguage;
 use saniwalens::core::span::{SessionStart, Source, Span};
 use saniwalens::core::subagent::SubagentRun;
@@ -21,7 +21,10 @@ use saniwalens::core::surface::{LoadMode, Scope, Surface};
 use saniwalens::core::usage::UsageEvent;
 use saniwalens::session_env::{EnvRoots, LanguageSource};
 use saniwalens::store::{IngestBatch, OpenMode, SessionMeta, Store};
-use saniwalens::web::{CSP_HEADER_VALUE, MAX_BODY_BYTES, ServerHandle, WebStateConfig};
+use saniwalens::web::{
+    AnalyzeHook, CSP_HEADER_VALUE, MAX_BODY_BYTES, ServerHandle, WebStateConfig,
+    default_analyze_hook,
+};
 
 mod common;
 use common::ScratchDir;
@@ -321,6 +324,15 @@ fn seed_synthetic_store(db_path: &Path) {
 }
 
 fn synthetic_config(dir: &Path, explicit_db: Option<PathBuf>, frozen: bool) -> WebStateConfig {
+    synthetic_config_with_analyze(dir, explicit_db, frozen, default_analyze_hook())
+}
+
+fn synthetic_config_with_analyze(
+    dir: &Path,
+    explicit_db: Option<PathBuf>,
+    frozen: bool,
+    analyze: AnalyzeHook,
+) -> WebStateConfig {
     let state_home = dir.join("state");
     let config_home = dir.join("config");
     std::fs::create_dir_all(&state_home).unwrap();
@@ -338,6 +350,7 @@ fn synthetic_config(dir: &Path, explicit_db: Option<PathBuf>, frozen: bool) -> W
         initial_language: AdvisorLanguage::En,
         language_source: LanguageSource::Default,
         dev_assets_dir: None,
+        analyze,
         now: Instant::now,
     }
 }
@@ -1487,4 +1500,432 @@ fn integration_sql_schema_and_readonly_sql_safety_over_tcp() {
     assert_eq!(event_count, vec![vec!["7".to_string()]]);
 
     handle.shutdown();
+}
+
+// ---- Slice 3 Task 1: analyze job queue + bounded SSE progress ----
+
+fn post_analyze(addr: SocketAddr, token: &str, body: &[u8]) -> HttpResponse {
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    send_http(
+        addr,
+        "POST",
+        "/api/analyze",
+        &[
+            ("Origin", &origin),
+            ("X-Saniwalens-Token", token),
+            ("Content-Type", "application/json"),
+        ],
+        body,
+    )
+}
+
+fn gated_analyze_hook(
+    millis: u64,
+    stats: AnalyzeStats,
+) -> (AnalyzeHook, std::sync::mpsc::Receiver<()>) {
+    // A stub [`AnalyzeHook`] that signals when the worker actually starts,
+    // then sleeps. The signal removes the spawn race: once received, the job
+    // is guaranteed in-flight for the whole sleep window.
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let hook: AnalyzeHook = std::sync::Arc::new(move |_, _, _| {
+        let _ = started_tx.send(());
+        std::thread::sleep(Duration::from_millis(millis));
+        Ok(stats)
+    });
+    (hook, started_rx)
+}
+
+/// An open SSE stream: headers already consumed, body chunks read incrementally
+/// so the test can assert progress arrived before completion.
+struct OpenSse {
+    reader: BufReader<TcpStream>,
+    status: u16,
+    headers: BTreeMap<String, String>,
+}
+
+fn open_sse(addr: SocketAddr, token: &str, job_id: &str) -> OpenSse {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .unwrap_or_else(|err| panic!("connect to {addr} failed: {err}"));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("set read timeout");
+    let req = format!(
+        "GET /api/jobs/{job_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Saniwalens-Token: {token}\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    stream.write_all(req.as_bytes()).expect("write SSE request");
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).expect("SSE status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("invalid SSE status line: {status_line:?}"));
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("SSE header line");
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = trimmed.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_string());
+        }
+    }
+    OpenSse {
+        reader,
+        status,
+        headers,
+    }
+}
+
+fn sse_header<'a>(sse: &'a OpenSse, name: &str) -> Option<&'a str> {
+    sse.headers
+        .get(&name.to_ascii_lowercase())
+        .map(String::as_str)
+}
+
+/// Read exactly one chunked SSE data chunk (for tests that must observe a
+/// frame and then act while the stream is still open, e.g. shutdown).
+fn read_one_sse_chunk(sse: &mut OpenSse) -> Vec<u8> {
+    let mut size_line = String::new();
+    let n = sse
+        .reader
+        .read_line(&mut size_line)
+        .expect("SSE chunk size");
+    assert!(n > 0, "SSE stream ended before the first frame");
+    let size_str = size_line
+        .trim_end_matches(['\r', '\n'])
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let size = usize::from_str_radix(size_str, 16)
+        .unwrap_or_else(|err| panic!("bad SSE chunk size {size_str:?}: {err}"));
+    assert!(size > 0, "SSE stream ended before the first frame");
+    let mut chunk = vec![0u8; size];
+    sse.reader.read_exact(&mut chunk).expect("SSE chunk body");
+    let mut crlf = [0u8; 2];
+    sse.reader.read_exact(&mut crlf).expect("SSE chunk CRLF");
+    chunk
+}
+
+/// Read chunked SSE data chunks until the terminal `done`/`error` frame or
+/// EOF, whichever comes first. Returns the non-empty data chunks in order.
+fn read_sse_chunks(sse: &mut OpenSse) -> Vec<Vec<u8>> {
+    let mut chunks = Vec::new();
+    let mut accumulated = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if sse
+            .reader
+            .read_line(&mut size_line)
+            .expect("SSE chunk size")
+            == 0
+        {
+            break;
+        }
+        let size_str = size_line
+            .trim_end_matches(['\r', '\n'])
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .unwrap_or_else(|err| panic!("bad SSE chunk size {size_str:?}: {err}"));
+        if size == 0 {
+            break;
+        }
+        let mut chunk = vec![0u8; size];
+        sse.reader.read_exact(&mut chunk).expect("SSE chunk body");
+        let mut crlf = [0u8; 2];
+        sse.reader.read_exact(&mut crlf).expect("SSE chunk CRLF");
+        accumulated.extend_from_slice(&chunk);
+        if !chunk.is_empty() {
+            chunks.push(chunk);
+        }
+        let text = String::from_utf8_lossy(&accumulated);
+        if text.contains("\"status\":\"done\"") || text.contains("\"status\":\"error\"") {
+            break;
+        }
+        assert!(
+            chunks.len() < 64,
+            "SSE stream produced too many chunks without a terminal event"
+        );
+    }
+    chunks
+}
+
+#[test]
+fn integration_analyze_double_start_conflicts_then_releases_after_finish() {
+    let dir = ScratchDir::new("saniwalens-web-int", "analyze-exclusive");
+    let db = dir.join("store.db");
+    seed_synthetic_store(&db);
+
+    let stats = AnalyzeStats {
+        sessions: 1,
+        skipped: 2,
+        spans_total: 3,
+        surface_count: 4,
+        denials: 0,
+    };
+    let (hook, started) = gated_analyze_hook(2000, stats);
+    let config = synthetic_config_with_analyze(&dir, Some(db), false, hook);
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let first = post_analyze(addr, &token, b"{}");
+    assert_eq!(first.status, 202);
+    let job_id = first.json()["job_id"].as_str().expect("job_id").to_string();
+    assert_eq!(job_id.len(), 32);
+    started
+        .recv_timeout(Duration::from_secs(10))
+        .expect("analyze worker started");
+
+    // Same harness while the first job runs: 409 already_running.
+    let second = post_analyze(addr, &token, b"{}");
+    assert_eq!(second.status, 409);
+    assert_eq!(second.json()["error"]["code"], "already_running");
+
+    // After the worker finishes, the guard is released and a new run starts.
+    std::thread::sleep(Duration::from_millis(2500));
+    let third = post_analyze(addr, &token, b"{}");
+    assert_eq!(third.status, 202);
+
+    handle.shutdown();
+}
+
+#[test]
+fn integration_analyze_frozen_and_db_lock_reject_with_409() {
+    let dir = ScratchDir::new("saniwalens-web-int", "analyze-guards");
+    let db = dir.join("store.db");
+    seed_synthetic_store(&db);
+
+    let frozen = ServerHandle::spawn(synthetic_config(&dir, Some(db.clone()), true), 0).unwrap();
+    let frozen_url = frozen.issue_launch_url().unwrap();
+    let frozen_token = exchange_token(frozen.addr(), &frozen_url);
+    let frozen_resp = post_analyze(frozen.addr(), &frozen_token, b"{}");
+    assert_eq!(frozen_resp.status, 409);
+    assert_eq!(frozen_resp.json()["error"]["code"], "frozen_mode");
+    frozen.shutdown();
+
+    let locked = ServerHandle::spawn(synthetic_config(&dir, Some(db), false), 0).unwrap();
+    let locked_url = locked.issue_launch_url().unwrap();
+    let locked_token = exchange_token(locked.addr(), &locked_url);
+    let other_body = serde_json::to_vec(&serde_json::json!({"harness": "opencode"})).unwrap();
+    let locked_resp = post_analyze(locked.addr(), &locked_token, &other_body);
+    assert_eq!(locked_resp.status, 409);
+    assert_eq!(locked_resp.json()["error"]["code"], "harness_locked");
+    locked.shutdown();
+}
+
+#[test]
+fn integration_analyze_sse_streams_progress_without_blocking_reads() {
+    let dir = ScratchDir::new("saniwalens-web-int", "analyze-sse");
+    let db = dir.join("store.db");
+    seed_synthetic_store(&db);
+
+    let stats = AnalyzeStats {
+        sessions: 5,
+        skipped: 0,
+        spans_total: 1,
+        surface_count: 2,
+        denials: 0,
+    };
+    // The worker sleeps well past every assertion below, so the in-flight
+    // checks are deterministic rather than a <1s race.
+    let (hook, started) = gated_analyze_hook(8000, stats);
+    let config = synthetic_config_with_analyze(&dir, Some(db), false, hook);
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let accepted = post_analyze(addr, &token, b"{}");
+    assert_eq!(accepted.status, 202);
+    let job_id = accepted.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+
+    // The worker announced itself: the job is now deterministically in-flight
+    // (and its `started` event already in the replay history).
+    started
+        .recv_timeout(Duration::from_secs(10))
+        .expect("analyze worker started");
+
+    // The stream opens on its own bounded threads: headers arrive at once,
+    // before the job completes.
+    let mut sse = open_sse(addr, &token, &job_id);
+    assert_eq!(sse.status, 200);
+    assert_eq!(sse_header(&sse, "Content-Type"), Some("text/event-stream"));
+    assert_eq!(sse_header(&sse, "Cache-Control"), Some("no-store"));
+    assert_eq!(sse_header(&sse, "X-Accel-Buffering"), Some("no"));
+
+    // Normal reads are never blocked by the open stream or the running job.
+    let meta_started = Instant::now();
+    let meta = send_http(
+        addr,
+        "GET",
+        "/api/meta",
+        &[("X-Saniwalens-Token", &token)],
+        &[],
+    );
+    assert_eq!(meta.status, 200);
+    assert!(meta_started.elapsed() < Duration::from_secs(10));
+    assert!(handle.state().jobs.is_in_flight(Harness::Claude));
+
+    let barrier = Arc::new(Barrier::new(5));
+    let mut joins = Vec::new();
+    for _ in 0..4 {
+        let barrier = Arc::clone(&barrier);
+        let token = token.clone();
+        joins.push(std::thread::spawn(move || {
+            barrier.wait();
+            let resp = send_http(
+                addr,
+                "GET",
+                "/api/views/doctor",
+                &[("X-Saniwalens-Token", &token)],
+                &[],
+            );
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.json()["session_count"], 2);
+        }));
+    }
+    barrier.wait();
+    for join in joins {
+        join.join().expect("concurrent read panicked");
+    }
+
+    // Progress streams before completion, one event per chunk, then EOF.
+    let chunks = read_sse_chunks(&mut sse);
+    assert!(chunks.len() >= 2, "expected started + done frames");
+    let first = String::from_utf8_lossy(&chunks[0]);
+    assert!(first.contains("event: started"), "{first}");
+    let last = String::from_utf8_lossy(&chunks[chunks.len() - 1]);
+    assert!(last.contains("event: done"), "{last}");
+    assert!(last.contains("\"sessions\":5"), "{last}");
+
+    let started = Instant::now();
+    handle.shutdown();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "shutdown took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn integration_analyze_open_sse_exits_cleanly_on_shutdown() {
+    let dir = ScratchDir::new("saniwalens-web-int", "analyze-sse-down");
+    let db = dir.join("store.db");
+    seed_synthetic_store(&db);
+
+    let stats = AnalyzeStats {
+        sessions: 0,
+        skipped: 0,
+        spans_total: 0,
+        surface_count: 0,
+        denials: 0,
+    };
+    // A job that outlives the test: shutdown must still end its open stream.
+    let (hook, started) = gated_analyze_hook(30_000, stats);
+    let config = synthetic_config_with_analyze(&dir, Some(db), false, hook);
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let accepted = post_analyze(addr, &token, b"{}");
+    assert_eq!(accepted.status, 202);
+    let job_id = accepted.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+
+    started
+        .recv_timeout(Duration::from_secs(10))
+        .expect("analyze worker started");
+
+    let mut sse = open_sse(addr, &token, &job_id);
+    assert_eq!(sse.status, 200);
+    // The first frame arrives while the job still sleeps: true streaming,
+    // not a buffered-at-completion response.
+    let first = read_one_sse_chunk(&mut sse);
+    let first_text = String::from_utf8_lossy(&first);
+    assert!(first_text.contains("event: started"), "{first_text}");
+
+    let started = Instant::now();
+    handle.shutdown();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "shutdown with an open SSE stream took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn e2e_analyze_post_sse_completion_reflects_doctor() {
+    let dir = ScratchDir::new("saniwalens-web-e2e", "analyze-loop");
+    std::fs::create_dir_all(dir.join(".claude").join("projects")).unwrap();
+
+    let (guard, rx) = spawn_web_child(&dir, &["--language", "en"]);
+    let url = wait_for_launch_url(&rx);
+    let addr = addr_from_url(&url);
+    let token = exchange_token(addr, &url);
+
+    let meta = send_http(
+        addr,
+        "GET",
+        "/api/meta",
+        &[("X-Saniwalens-Token", &token)],
+        &[],
+    );
+    assert_eq!(meta.status, 200);
+    assert_eq!(meta.json()["session_count"], 0);
+
+    // A brand-new synthetic transcript lands after startup: only the explicit
+    // POST /api/analyze may ingest it (startup already refreshed on empty input).
+    let transcript_dir = dir.join(".claude").join("projects").join("my-app");
+    std::fs::create_dir_all(&transcript_dir).unwrap();
+    std::fs::write(
+        transcript_dir.join("e2e-session-1.jsonl"),
+        "{\"type\":\"user\",\"timestamp\":\"2026-10-03T01:00:00.000Z\",\"message\":{\"content\":\"fix typo in main.rs\"}}\n",
+    )
+    .unwrap();
+
+    let accepted = post_analyze(addr, &token, b"{}");
+    assert_eq!(accepted.status, 202);
+    let job_id = accepted.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+
+    let mut sse = open_sse(addr, &token, &job_id);
+    assert_eq!(sse.status, 200);
+    let chunks = read_sse_chunks(&mut sse);
+    let all = chunks
+        .iter()
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect::<String>();
+    assert!(all.contains("event: started"), "{all}");
+    assert!(all.contains("event: done"), "{all}");
+    assert!(all.contains("\"sessions\":1"), "{all}");
+
+    let doctor = send_http(
+        addr,
+        "GET",
+        "/api/views/doctor",
+        &[("X-Saniwalens-Token", &token)],
+        &[],
+    );
+    assert_eq!(doctor.status, 200);
+    assert_eq!(doctor.json()["session_count"], 1);
+
+    terminate_web_child(guard);
 }

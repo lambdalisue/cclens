@@ -267,11 +267,13 @@ contract this spec protects.
 
 The full touchpoint set for a new variant, measured in `adapter/harness.rs`
 and enforced by exhaustive matches (a forgotten arm fails to compile): the
-`HarnessFacts` aggregate (`facts()` — label, help, analyzer version key,
-config surface catalog entry, static-copy facts) covers eleven one-arm
-methods, so adding a variant is one `facts()` arm plus the data it carries.
-Five methods intentionally stay as per-harness matches because they carry
-behavior or paths rather than static facts: `launch_command`,
+`HarnessFacts` aggregate (`facts()` — label, display copy, config references,
+and input-unit strings) covers eleven one-arm static-copy methods, so adding a
+variant is one `facts()` arm plus the data it carries. Six methods
+intentionally stay as per-harness matches because they carry behavior, paths,
+or structured capability flags rather than static copy: `capabilities`
+(returning `HarnessCapabilities` — measured v1 telemetry support and
+`gap_notes` surfaced by `GET /api/meta`), `launch_command`,
 `interactive_launch_command`, `run_line_renderer`, `inventory_preamble`, and
 `db_file_name` (plus `analyze`, `catalog_surfaces`, and `copy`, which are
 data/dispatch arms). `HarnessFacts` is adapter-local: the shell consumes the

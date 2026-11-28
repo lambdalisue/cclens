@@ -85,65 +85,65 @@ fn direction_between<T: PartialOrd>(previous: T, current: T) -> Direction {
 /// (the JSON machine contract and the table's cells) reads this one judged
 /// form; the delta is `None` exactly when the comparison cannot be made, and
 /// `reason` is `Some` exactly then.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct Metric<T> {
-    previous: T,
-    current: T,
-    delta: Option<T>,
-    direction: Direction,
-    reason: Option<UnavailableReason>,
+    pub previous: T,
+    pub current: T,
+    pub delta: Option<T>,
+    pub direction: Direction,
+    pub reason: Option<UnavailableReason>,
 }
 
 /// One kind's payload: its name and its three metrics — every kind × three
 /// metrics, the machine contract's full shape even for a point kind whose
 /// output tokens / duration ingest writes as constant zeros (only the table
 /// omits what cannot apply, never the JSON).
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct KindPayload {
-    kind: String,
-    events: Metric<i64>,
-    out_tokens: Metric<i64>,
-    duration_sec: Metric<f64>,
+    pub kind: String,
+    pub events: Metric<i64>,
+    pub out_tokens: Metric<i64>,
+    pub duration_sec: Metric<f64>,
 }
 
 /// One surface's payload: the usage events in each window with the delta and
 /// the direction — the largest-movement-first order the aggregation gives.
 /// The row names `kind/id`: usage is joined on that pair everywhere else.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct SurfacePayload {
-    kind: String,
-    id: String,
+    pub kind: String,
+    pub id: String,
     #[serde(flatten)]
-    events: Metric<i64>,
+    pub events: Metric<i64>,
 }
 
 /// One skill's payload: the invocations in each window with the delta and the
 /// direction — the largest-movement-first order the aggregation gives.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct SkillPayload {
-    skill: String,
+    pub skill: String,
     #[serde(flatten)]
-    invocations: Metric<i64>,
+    pub invocations: Metric<i64>,
 }
 
 /// One window's resolved bounds as the JSON carries them — the Period
 /// section's `since` / `until` display strings, the Option the bounds
 /// function hands over (a resolved trend pair is always bounded, so both are
 /// present; a null would say the end is open).
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct WindowBounds {
-    since: Option<String>,
-    until: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
 }
 
 /// The payload's `window` object: both windows' resolved bounds, so the
 /// machine contract names the windows it compares. Built here, by the payload
 /// function itself — the window attachment is never delegated to the
 /// single-window views' `with_window`.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct PayloadWindows {
-    current: WindowBounds,
-    previous: WindowBounds,
+    pub current: WindowBounds,
+    pub previous: WindowBounds,
 }
 
 /// The trend's typed payload: both windows' ranges under `window`, the
@@ -151,18 +151,23 @@ pub(crate) struct PayloadWindows {
 /// table's cells and the JSON machine contract both derive from this one
 /// structure, so a metric's delta and direction are judged once and the two
 /// forms state the same comparison.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct TrendPayload {
-    window: PayloadWindows,
-    kinds: Vec<KindPayload>,
-    skills: Vec<SkillPayload>,
-    surfaces: Vec<SurfacePayload>,
-    sessions: Metric<i64>,
-    subagent_runs: Metric<i64>,
-    sub_tokens: Metric<i64>,
+    pub window: PayloadWindows,
+    pub kinds: Vec<KindPayload>,
+    pub skills: Vec<SkillPayload>,
+    pub surfaces: Vec<SurfacePayload>,
+    pub sessions: Metric<i64>,
+    pub subagent_runs: Metric<i64>,
+    pub sub_tokens: Metric<i64>,
 }
 
 impl TrendPayload {
+    /// Whether neither comparison window holds any event or session.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.kinds.is_empty() && self.sessions.previous == 0 && self.sessions.current == 0
+    }
+
     /// The machine contract: the payload serialized to the Value `emit_json`
     /// pretty-prints — the same shape the hand-built `json!` form produced
     /// (the Value map sorts the keys, integers stay integers, reals stay
@@ -655,6 +660,31 @@ fn trend_section(label: &str) {
     println!("\n{label}");
 }
 
+/// Assemble the two-window comparison payload from the store.
+pub(crate) fn build_trend_payload(store: &Store, pair: WindowPair) -> Result<TrendPayload> {
+    let agg = store.trend_aggregates(pair)?;
+    Ok(trend_payload(pair, &agg))
+}
+
+/// Construct an empty [`TrendPayload`] for an unanalyzed switchable store.
+pub(crate) fn empty_trend_payload(pair: WindowPair) -> TrendPayload {
+    let empty = || TrendWindowAggregates {
+        by_kind: Vec::new(),
+        skills: Vec::new(),
+        surfaces: Vec::new(),
+        sessions: 0,
+        sub_tokens: 0,
+        subagent_runs: 0,
+    };
+    trend_payload(
+        pair,
+        &TwoWindow {
+            current: empty(),
+            previous: empty(),
+        },
+    )
+}
+
 /// The usage trend: what each kind of event, each skill, and the session and
 /// subagent totals did this window against the equal-length window right
 /// before it. The pair is resolved before the store opens (`parse_window`), so
@@ -668,14 +698,12 @@ pub(crate) fn trend(
     format: Format,
 ) -> Result<()> {
     eprint_trend_windows(pair);
-    let agg = store.trend_aggregates(pair)?;
-    let payload = trend_payload(pair, &agg);
+    let payload = build_trend_payload(store, pair)?;
     // Nothing in either window *and* no session on either axis: the store
     // holds nothing to compare — unlike an empty previous window, this is
     // the analyze hint's case. The payload carries both facts.
-    let empty_msg = (payload.kinds.is_empty()
-        && payload.sessions.previous == 0
-        && payload.sessions.current == 0)
+    let empty_msg = payload
+        .is_empty()
         .then_some("no usage in either comparison window — run `saniwalens analyze` first");
     // The reason text's condition: some rendered metric has no baseline.
     // `has_no_baseline` is the payload's own judgment of the n/a rows, so the
@@ -1747,5 +1775,27 @@ mod tests {
             serde_json::to_value(unavailable(0, 0, UnavailableReason::NotApplicable)).unwrap();
         assert_eq!(not_applicable["reason"], "not_applicable");
         assert_eq!(not_applicable["direction"], "unavailable");
+    }
+
+    #[test]
+    fn build_trend_payload_matches_trend_payload_and_empty_state() {
+        let pair = trend_pair();
+        let empty_store = Store::in_memory().unwrap();
+        let built_empty = build_trend_payload(&empty_store, pair).unwrap();
+        assert!(built_empty.is_empty());
+        let direct_empty = trend_payload(pair, &empty_store.trend_aggregates(pair).unwrap());
+        assert_eq!(
+            serde_json::to_value(&built_empty).unwrap(),
+            serde_json::to_value(&direct_empty).unwrap()
+        );
+
+        let populated = two_window_store();
+        let built = build_trend_payload(&populated, pair).unwrap();
+        assert!(!built.is_empty());
+        let direct = trend_payload(pair, &populated.trend_aggregates(pair).unwrap());
+        assert_eq!(
+            serde_json::to_value(&built).unwrap(),
+            serde_json::to_value(&direct).unwrap()
+        );
     }
 }

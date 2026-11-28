@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 
 use crate::adapter::harness::Harness;
-use crate::core::bucket::JST_OFFSET_SECS;
-use crate::core::period::{self, TimeRange};
+use crate::cli::views::sessions::{SessionSort, parse_sort};
+use crate::core::bucket::{Bucket, JST_OFFSET_SECS};
+use crate::core::period::{self, TimeRange, WindowPair};
 use crate::core::scope::ScopeFilter;
 
 use super::auth::hex_nibble;
@@ -133,6 +134,46 @@ pub fn parse_window_params(params: &BTreeMap<String, String>) -> Result<TimeRang
     parse_window_params_at(params, crate::time::now_epoch_secs())
 }
 
+/// Parse `?last=` / `?since=` / `?until=` into a `trend` comparison pair at an
+/// explicit `now_epoch` clock value (`core::period::resolve_pair`).
+pub fn parse_pair_window(
+    params: &BTreeMap<String, String>,
+    now_epoch: i64,
+) -> Result<WindowPair, WebError> {
+    let since = non_empty_param(params, "since");
+    let until = non_empty_param(params, "until");
+    let last = non_empty_param(params, "last");
+    period::resolve_pair(since, until, last, now_epoch, JST_OFFSET_SECS).map_err(|message| {
+        WebError::BadRequest {
+            code: "invalid_window",
+            message,
+        }
+    })
+}
+
+/// Parse optional `?by=` granularity (`year|month|week|day|hour`).
+pub fn parse_bucket(params: &BTreeMap<String, String>) -> Result<Option<Bucket>, WebError> {
+    match non_empty_param(params, "by") {
+        None => Ok(None),
+        Some(value) => Bucket::parse(value)
+            .map(Some)
+            .ok_or_else(|| WebError::BadRequest {
+                code: "invalid_bucket",
+                message: format!("unknown --by value '{value}' (year|month|week|day|hour)"),
+            }),
+    }
+}
+
+/// Parse optional `?sort=` for sessions (`tokens|duration|friction`, default `tokens`).
+pub(crate) fn parse_session_sort(
+    params: &BTreeMap<String, String>,
+) -> Result<SessionSort, WebError> {
+    parse_sort(non_empty_param(params, "sort")).map_err(|err| WebError::BadRequest {
+        code: "invalid_sort",
+        message: err.to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +296,98 @@ mod tests {
                 "expected 400 for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn parse_pair_window_mirrors_cli_trend_pair_rules() {
+        let now = 1_700_000_000_i64;
+        // Default (no params) -> 7d rolling pair
+        let default_pair = parse_pair_window(&BTreeMap::new(), now).unwrap();
+        assert_eq!(
+            default_pair,
+            period::resolve_pair(None, None, None, now, JST_OFFSET_SECS).unwrap()
+        );
+
+        // Explicit --since + --until
+        let dated = parse_pair_window(
+            &parse_query("since=2026-10-01&until=2026-10-07").unwrap(),
+            1_800_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            dated,
+            period::resolve_pair(
+                Some("2026-10-01"),
+                Some("2026-10-07"),
+                None,
+                1_800_000_000,
+                JST_OFFSET_SECS
+            )
+            .unwrap()
+        );
+
+        // until without since, last combined with dates, invalid span/date -> 400
+        for bad in [
+            "until=2026-10-07",
+            "last=7d&since=2026-10-01",
+            "last=7d&until=2026-10-07",
+            "since=2026/10/01",
+            "last=bad",
+        ] {
+            let params = parse_query(bad).unwrap();
+            assert_eq!(
+                parse_pair_window(&params, 1_800_000_000)
+                    .unwrap_err()
+                    .status_code(),
+                400,
+                "expected 400 for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_bucket_and_session_sort_match_cli_vocabularies() {
+        use crate::cli::views::sessions::SessionSort;
+        use crate::core::bucket::Bucket;
+
+        assert_eq!(parse_bucket(&BTreeMap::new()).unwrap(), None);
+        assert_eq!(parse_bucket(&parse_query("by=").unwrap()).unwrap(), None);
+        assert_eq!(
+            parse_bucket(&parse_query("by=day").unwrap()).unwrap(),
+            Some(Bucket::Day)
+        );
+        assert_eq!(
+            parse_bucket(&parse_query("by=week").unwrap()).unwrap(),
+            Some(Bucket::Week)
+        );
+        assert_eq!(
+            parse_bucket(&parse_query("by=fortnight").unwrap())
+                .unwrap_err()
+                .status_code(),
+            400
+        );
+
+        assert_eq!(
+            parse_session_sort(&BTreeMap::new()).unwrap(),
+            SessionSort::Tokens
+        );
+        assert_eq!(
+            parse_session_sort(&parse_query("sort=").unwrap()).unwrap(),
+            SessionSort::Tokens
+        );
+        assert_eq!(
+            parse_session_sort(&parse_query("sort=duration").unwrap()).unwrap(),
+            SessionSort::Duration
+        );
+        assert_eq!(
+            parse_session_sort(&parse_query("sort=friction").unwrap()).unwrap(),
+            SessionSort::Friction
+        );
+        assert_eq!(
+            parse_session_sort(&parse_query("sort=cost").unwrap())
+                .unwrap_err()
+                .status_code(),
+            400
+        );
     }
 }

@@ -6,6 +6,7 @@
  */
 
 import { renderConfigUsageMap, renderOverheadChart } from "/assets/charts.js";
+import { renderExtraTab } from "/assets/views_extra.js";
 import {
   formatTokens,
   glossaryEntry,
@@ -370,6 +371,19 @@ function renderTopBar(state, actions) {
     controls.append(btn);
   }
 
+  // Single-file HTML snapshot export
+  {
+    const btn = el(
+      "button",
+      "btn-secondary export-btn",
+      state.exporting ? t(lang, "export.preparing") : t(lang, "export.button"),
+    );
+    btn.type = "button";
+    btn.disabled = Boolean(state.exporting) || !meta || !meta.store_exists;
+    btn.addEventListener("click", () => actions.onExport());
+    controls.append(btn);
+  }
+
   // EN / JA Toggle
   {
     const group = el("div", "lang-toggle");
@@ -400,6 +414,45 @@ function formatAnalyzedTime(iso) {
   return trimmed.replace("T", " ");
 }
 
+/* ---- Primary navigation (ARIA tablist) ---- */
+
+export const NAV_TABS = ["overview", "trend", "friction", "usage", "prompts", "sql"];
+
+function renderNav(state, actions) {
+  const { lang } = state;
+  const active = state.tab || "overview";
+  const nav = el("nav", "primary-nav");
+  const list = el("div", "nav-tablist");
+  list.setAttribute("role", "tablist");
+  list.setAttribute("aria-label", t(lang, "nav.label"));
+  NAV_TABS.forEach((tab, idx) => {
+    const btn = el("button", "nav-tab", t(lang, `nav.${tab}`));
+    btn.type = "button";
+    btn.id = `nav-tab-${tab}`;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", String(tab === active));
+    btn.tabIndex = tab === active ? 0 : -1;
+    btn.addEventListener("click", () => actions.onNavChange(tab));
+    btn.addEventListener("keydown", (ev) => {
+      let next = null;
+      if (ev.key === "ArrowRight") next = NAV_TABS[(idx + 1) % NAV_TABS.length];
+      else if (ev.key === "ArrowLeft") next = NAV_TABS[(idx - 1 + NAV_TABS.length) % NAV_TABS.length];
+      else if (ev.key === "Home") next = NAV_TABS[0];
+      else if (ev.key === "End") next = NAV_TABS[NAV_TABS.length - 1];
+      if (next) {
+        ev.preventDefault();
+        actions.onNavChange(next, { focus: true });
+      }
+    });
+    if (state.navFocus === tab) {
+      setTimeout(() => btn.focus(), 0);
+    }
+    list.append(btn);
+  });
+  nav.append(list);
+  return nav;
+}
+
 /* ---- Main Dashboard Renderer ---- */
 
 export function renderDashboard(root, state, actions) {
@@ -407,6 +460,7 @@ export function renderDashboard(root, state, actions) {
   root.replaceChildren();
 
   root.append(renderTopBar(state, actions));
+  root.append(renderNav(state, actions));
 
   const main = el("main", "dashboard-main");
   const { meta, doctor, overhead, waste, inventory, lang, loading, errorMsg } = state;
@@ -464,11 +518,15 @@ export function renderDashboard(root, state, actions) {
     sec.append(box);
     main.append(sec);
   } else {
-    main.append(
-      renderHealthSection({ meta, doctor, overhead, waste, state, actions }),
-      renderOverheadSection({ overhead, state }),
-      renderConfigUsageSection({ waste, inventory, state, actions }),
-    );
+    if (!state.tab || state.tab === "overview") {
+      main.append(
+        renderHealthSection({ meta, doctor, overhead, waste, state, actions }),
+        renderOverheadSection({ overhead, state }),
+        renderConfigUsageSection({ waste, inventory, state, actions }),
+      );
+    } else {
+      main.append(renderExtraTab(state.tab, state, actions));
+    }
   }
 
   root.append(main);

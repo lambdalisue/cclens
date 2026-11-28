@@ -29,6 +29,17 @@ impl Bucket {
             _ => None,
         }
     }
+
+    /// Canonical lowercase string label for this granularity.
+    pub fn label(self) -> &'static str {
+        match self {
+            Bucket::Year => "year",
+            Bucket::Month => "month",
+            Bucket::Week => "week",
+            Bucket::Day => "day",
+            Bucket::Hour => "hour",
+        }
+    }
 }
 
 /// The bucket label for a UTC `epoch_secs`, evaluated in the given timezone

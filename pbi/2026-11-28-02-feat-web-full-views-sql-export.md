@@ -53,7 +53,7 @@ Scenario: 閲覧中のダッシュボードを自己完結 HTML スナップシ�
 ## 受け入れ基準
 
 ### バックエンド API・型付きペイロード
-- [ ] 残り 7 ビューの型付き `Serialize` ペイロードを CLI 出力から分離し、CLI `--format json` と以下 7 エンドポイントの単一ソースにする:
+- [x] 残り 7 ビューの型付き `Serialize` ペイロードを CLI 出力から分離し、CLI `--format json` と以下 7 エンドポイントの単一ソースにする:
   - `GET /api/views/failures?harness=&scope=&last=&since=&until=`
   - `GET /api/views/stuck?harness=&last=&since=&until=`
   - `GET /api/views/trend?harness=&last=&since=&until=`
@@ -61,30 +61,30 @@ Scenario: 閲覧中のダッシュボードを自己完結 HTML スナップシ�
   - `GET /api/views/models?harness=&last=&since=&until=`
   - `GET /api/views/sessions?harness=&last=&since=&until=`
   - `GET /api/views/prompts?harness=&last=&since=&until=`
-- [ ] ハーネス制約（例: opencode で `prompts` 未対応、opencode/kilocode で subagent 分割なし）を `capabilities` または構造化ギャップ情報として正直に返し、推測値で埋めない
-- [ ] `POST /api/sql` が以下を満たす:
+- [x] ハーネス制約（例: opencode で `prompts` 未対応、opencode/kilocode で subagent 分割なし）を `capabilities` または構造化ギャップ情報として正直に返し、推測値で埋めない
+- [x] `POST /api/sql` が以下を満たす:
   - 必ず `OpenMode::ReadOnly` で開いた接続で実行する（`INSERT`/`UPDATE`/`DELETE`/`DROP`/`ATTACH`/`PRAGMA` 書き込みを構造的に防止）
   - 既存 `saniwalens sql` と同じ行数上限・タイムアウト境界（クエリ中断または制限）と `64 KiB` ボディ上限を守る
   - クエリ結果（`columns`, `rows`, `truncated`, `row_count`, `elapsed_ms`）を構造化 JSON で返す
   - `Origin` 検証および `X-Saniwalens-Token` 検証を必須とする
 
 ### フロントエンド可視化・UX
-- [ ] 以下の Inline SVG 図解と `en`/`ja` 解説を提供する（外部ライブラリ・CDN ゼロ）:
+- [x] 以下の Inline SVG 図解と `en`/`ja` 解説を提供する（外部ライブラリ・CDN ゼロ）:
   - **トレンド（`trend`）**: 前期間 vs 今期間のデルタ棒グラフ・増減ハイライトカード（改善＝緑、悪化＝赤、用語 `?` 解説）
   - **摩擦・スタック（`failures` / `stuck`）**: ツール×エラー種別の横積み上げバー、プロジェクト別集中度、繰り返し編集ファイル（thrash）のバースト一覧と改善ヒント
   - **利用・モデル・セッション（`usage` / `models` / `sessions`）**: 時間バケット切替（`year`/`month`/`week`/`day`/`hour`）対応の時系列棒/折れ線グラフ、モデル別メイン/サブエージェント内訳、高コストセッションの散布/ランキング一覧
   - **プロンプト（`prompts`）**: `steer` / `correct` / `question` / `instruct` の構成比バーと反復テンプレート候補（スキル化候補）の展開カード
-- [ ] **SQL エクスプローラ画面**:
+- [x] **SQL エクスプローラ画面**:
   - スキーマ参照（`sqlite_master` 相当の読み取り専用一覧）と初心者向けプリセットクエリ集（`en`/`ja` 説明付き）
   - ソート可能な結果テーブル、CSV（RFC 4180 エスケープ + CSV インジェクション対策）・JSON ダウンロード
-- [ ] **単一 HTML スナップショット書き出し**:
+- [x] **単一 HTML スナップショット書き出し**:
   - 現在の表示データ・スタイル・SVG 描画ロジックを単一 HTML にバンドルしてクライアント側ダウンロード（外部 URL ゼロ）
   - 認証トークン・引き換えコード・ローカルサーバー URL を出力 HTML に一切含めない
 
 ### 品質・ゲート
-- [ ] 既存 11 ビューの CLI `--help` および `--format json` ゴールデンテストがバイト同一を維持する
-- [ ] `docs/specs/web.md`（Slice 2 完了状態の同期）を更新し、`tests/prose_reference_gate.rs` を通す
-- [ ] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
+- [x] 既存 11 ビューの CLI `--help` および `--format json` ゴールデンテストがバイト同一を維持する
+- [x] `docs/specs/web.md`（Slice 2 完了状態の同期）を更新し、`tests/prose_reference_gate.rs` を通す
+- [x] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
 
 ## テスト戦略（t_wada スタイル Outside-In）
 
@@ -135,8 +135,8 @@ cat tests/sql_row_limit.rs | head -n 60
 - **既存 `trend` の `PairArgs` 契約**: `trend` は `--until` 単独指定を禁止している（`docs/specs/cli.md`）。Web API のクエリ解析でも同じエラー契約を保つこと。
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 全 11 ビューで CLI `--format json` と Web API のパリティが取れている
-- [ ] `POST /api/sql` の読み取り専用保証（更新系拒否＋DB無改変）がテストで証明されている
-- [ ] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
-- [ ] コードレビュー完了・ドキュメント更新済み
+- [x] 全 BDD シナリオが自動テストとして実装されパスする
+- [x] 全 11 ビューで CLI `--format json` と Web API のパリティが取れている
+- [x] `POST /api/sql` の読み取り専用保証（更新系拒否＋DB無改変）がテストで証明されている
+- [x] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
+- [x] コードレビュー完了・ドキュメント更新済み

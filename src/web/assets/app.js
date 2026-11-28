@@ -7,14 +7,25 @@ import {
   exchangeCode,
   extractAndScrubExchangeCode,
   fetchDoctor,
+  fetchFailures,
   fetchInventory,
   fetchMeta,
+  fetchModels,
   fetchOverhead,
+  fetchPrompts,
+  fetchSessions,
+  fetchSqlSchema,
+  fetchStuck,
+  fetchTrend,
+  fetchUsage,
   fetchWaste,
   hasSessionToken,
   parseExchangeInput,
+  runSqlQuery,
 } from "/assets/api.js";
+import { buildCsv, buildHtmlSnapshot, buildJson, downloadText, snapshotFileName } from "/assets/export.js";
 import { t } from "/assets/i18n.js";
+import { SQL_PRESETS } from "/assets/views_extra.js";
 import {
   closeGlossaryPopover,
   renderAuthGate,
@@ -30,6 +41,24 @@ const state = {
   overhead: null,
   waste: null,
   inventory: null,
+  tab: "overview",
+  tabData: {},
+  usageMode: "skills",
+  usageBy: "day",
+  usageMetric: "count",
+  sessionSort: "tokens",
+  navFocus: null,
+  exporting: false,
+  sql: {
+    query: "",
+    limit: 200,
+    running: false,
+    result: null,
+    error: null,
+    schemaOpen: true,
+    sortCol: null,
+    sortDir: "desc",
+  },
   loading: false,
   errorMsg: null,
   authError: null,
@@ -135,6 +164,12 @@ async function loadAllViews() {
     state.overhead = overhead;
     state.waste = waste;
     state.inventory = inventory;
+    // Tab data is bound to harness / scope / window: never serve a stale cache.
+    state.tabData = {};
+    if (state.tab !== "overview") {
+      await ensureTabData(state.tab, controller.signal);
+      if (seq !== requestSeq) return;
+    }
     state.loading = false;
     state.errorMsg = null;
 
@@ -147,6 +182,167 @@ async function loadAllViews() {
     if (seq !== requestSeq) return;
     handleError(err);
   }
+}
+
+/** Which tabData keys each tab needs, and how to fetch each one. */
+const TAB_KEYS = {
+  trend: ["trend"],
+  friction: ["failures", "stuck"],
+  usage: ["usage", "models", "sessions"],
+  prompts: ["prompts"],
+  sql: ["sqlSchema"],
+};
+const SNAPSHOT_KEYS = ["trend", "failures", "stuck", "usage", "models", "sessions", "prompts"];
+
+function fetchTabKey(key, signal) {
+  const f = state.filter;
+  switch (key) {
+    case "trend":
+      // The server rejects an end date without a start date; the view warns instead.
+      if (f.windowPreset === "custom" && f.until && !f.since) return Promise.resolve(null);
+      return fetchTrend(f, signal);
+    case "failures":
+      return fetchFailures(f, signal);
+    case "stuck":
+      return fetchStuck(f, signal);
+    case "usage":
+      return fetchUsage(f, state.usageMode === "time" ? state.usageBy : "", signal);
+    case "models":
+      return fetchModels(f, signal);
+    case "sessions":
+      return fetchSessions(f, state.sessionSort, signal);
+    case "prompts":
+      return fetchPrompts(f, signal);
+    case "sqlSchema":
+      return fetchSqlSchema(f.harness || undefined, signal);
+    default:
+      return Promise.resolve(null);
+  }
+}
+
+async function ensureKeys(keys, signal) {
+  const missing = keys.filter((k) => state.tabData[k] === undefined);
+  const results = await Promise.all(missing.map((k) => fetchTabKey(k, signal)));
+  missing.forEach((k, i) => {
+    state.tabData[k] = results[i];
+  });
+}
+
+function ensureTabData(tab, signal) {
+  return ensureKeys(TAB_KEYS[tab] || [], signal);
+}
+
+async function loadTab(tab) {
+  const needed = TAB_KEYS[tab] || [];
+  if (needed.every((k) => state.tabData[k] !== undefined)) {
+    rerender();
+    return;
+  }
+  if (activeController) activeController.abort();
+  const controller = new AbortController();
+  activeController = controller;
+  const seq = ++requestSeq;
+  state.loading = true;
+  rerender();
+  try {
+    await ensureTabData(tab, controller.signal);
+    if (seq !== requestSeq) return;
+    state.loading = false;
+    state.errorMsg = null;
+    rerender();
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
+    if (seq !== requestSeq) return;
+    handleError(err);
+  }
+}
+
+function invalidateAndReload(keys) {
+  for (const k of keys) delete state.tabData[k];
+  loadTab(state.tab);
+}
+
+function todayStamp() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+async function exportSnapshot() {
+  const seq = requestSeq;
+  const snapMeta = state.meta;
+  const snapFilter = { ...state.filter };
+  const snapLang = state.lang;
+  const snapshotViews = {
+    doctor: state.doctor,
+    overhead: state.overhead,
+    waste: state.waste,
+    inventory: state.inventory,
+  };
+  const missing = [];
+  for (const k of SNAPSHOT_KEYS) {
+    if (state.tabData[k] !== undefined) {
+      snapshotViews[k] = state.tabData[k];
+    } else {
+      missing.push(k);
+    }
+  }
+  state.exporting = true;
+  rerender();
+  try {
+    const settled = await Promise.all(
+      missing.map((k) =>
+        fetchTabKey(k, undefined).then(
+          (data) => ({ key: k, ok: true, data }),
+          () => ({ key: k, ok: false, data: null }),
+        ),
+      ),
+    );
+    for (const { key, ok, data } of settled) {
+      if (ok && data !== null && data !== undefined) {
+        snapshotViews[key] = data;
+        if (seq === requestSeq) {
+          state.tabData[key] = data;
+        }
+      }
+    }
+    const html = buildHtmlSnapshot({
+      meta: snapMeta,
+      views: snapshotViews,
+      filter: snapFilter,
+      lang: snapLang,
+    });
+    downloadText(snapshotFileName(snapFilter.harness), html, "text/html;charset=utf-8");
+  } catch (err) {
+    state.errorMsg = err && err.message ? err.message : String(err);
+  }
+  state.exporting = false;
+  rerender();
+}
+
+async function runSql(text) {
+  const sql = state.sql;
+  sql.query = text;
+  if (!text.trim() || sql.running) return;
+  sql.running = true;
+  sql.error = null;
+  rerender();
+  try {
+    sql.result = await runSqlQuery({
+      query: text,
+      harness: state.filter.harness || undefined,
+      limit: sql.limit,
+    });
+    sql.sortCol = null;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      sql.running = false;
+      handleError(err);
+      return;
+    }
+    sql.result = null;
+    sql.error = err && err.message ? err.message : String(err);
+  }
+  sql.running = false;
+  rerender();
 }
 
 function handleError(err) {
@@ -170,6 +366,8 @@ const actions = {
     state.filter.scope = "";
     state.tableFilter.kind = "";
     state.selectedKey = null;
+    state.sql.result = null;
+    state.sql.error = null;
     loadAllViews();
   },
   onScopeChange(scope) {
@@ -204,6 +402,78 @@ const actions = {
   },
   onReload() {
     loadAllViews();
+  },
+  onNavChange(tab, opts = {}) {
+    state.navFocus = opts.focus ? tab : null;
+    if (state.tab === tab) {
+      rerender();
+      state.navFocus = null;
+      return;
+    }
+    state.tab = tab;
+    state.errorMsg = null;
+    loadTab(tab);
+    state.navFocus = null;
+  },
+  onUsageModeChange(mode) {
+    state.usageMode = mode;
+    invalidateAndReload(["usage"]);
+  },
+  onUsageByChange(by) {
+    state.usageBy = by;
+    invalidateAndReload(["usage"]);
+  },
+  onUsageMetricChange(metric) {
+    state.usageMetric = metric;
+    rerender();
+  },
+  onSessionSortChange(sort) {
+    state.sessionSort = sort;
+    invalidateAndReload(["sessions"]);
+  },
+  onSqlQueryInput(text) {
+    state.sql.query = text;
+  },
+  onSqlLimitChange(limit) {
+    state.sql.limit = limit;
+    rerender();
+  },
+  onSqlPreset(id) {
+    const preset = SQL_PRESETS.find((p) => p.id === id);
+    if (preset) {
+      state.sql.query = preset.query;
+      rerender();
+    }
+  },
+  onSqlSchemaToggle() {
+    state.sql.schemaOpen = !state.sql.schemaOpen;
+    rerender();
+  },
+  onSqlSort(col) {
+    const sql = state.sql;
+    if (sql.sortCol === col) {
+      sql.sortDir = sql.sortDir === "asc" ? "desc" : "asc";
+    } else {
+      sql.sortCol = col;
+      sql.sortDir = "asc";
+    }
+    rerender();
+  },
+  onSqlRun(text) {
+    runSql(text);
+  },
+  onSqlDownload(fmt) {
+    const res = state.sql.result;
+    if (!res) return;
+    const stamp = `saniwalens-query-${todayStamp()}`;
+    if (fmt === "csv") {
+      downloadText(`${stamp}.csv`, buildCsv(res.columns, res.rows), "text/csv;charset=utf-8");
+    } else {
+      downloadText(`${stamp}.json`, buildJson(res.columns, res.rows), "application/json;charset=utf-8");
+    }
+  },
+  onExport() {
+    exportSnapshot();
   },
 };
 

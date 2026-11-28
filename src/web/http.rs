@@ -84,6 +84,8 @@ pub enum WebError {
     Unauthorized,
     Forbidden(&'static str),
     NotFound,
+    ResourceNotFound { code: &'static str, message: String },
+    RequestTimeout { code: &'static str, message: String },
     Conflict { code: &'static str, message: String },
     PayloadTooLarge,
     MethodNotAllowed,
@@ -97,8 +99,9 @@ impl WebError {
             Self::BadRequest { .. } => 400,
             Self::Unauthorized => 401,
             Self::Forbidden(_) => 403,
-            Self::NotFound => 404,
+            Self::NotFound | Self::ResourceNotFound { .. } => 404,
             Self::MethodNotAllowed => 405,
+            Self::RequestTimeout { .. } => 408,
             Self::Conflict { .. } => 409,
             Self::PayloadTooLarge => 413,
             Self::Internal(_) => 500,
@@ -108,7 +111,10 @@ impl WebError {
     /// Stable machine-readable error code emitted in JSON error responses.
     pub fn error_code(&self) -> &'static str {
         match self {
-            Self::BadRequest { code, .. } | Self::Conflict { code, .. } => code,
+            Self::BadRequest { code, .. }
+            | Self::ResourceNotFound { code, .. }
+            | Self::RequestTimeout { code, .. }
+            | Self::Conflict { code, .. } => code,
             Self::Unauthorized => "unauthorized",
             Self::Forbidden(_) => "forbidden",
             Self::NotFound => "not_found",
@@ -134,7 +140,10 @@ impl WebError {
         let status = self.status_code();
         let code = self.error_code();
         let message: String = match &self {
-            Self::BadRequest { message, .. } | Self::Conflict { message, .. } => message.clone(),
+            Self::BadRequest { message, .. }
+            | Self::ResourceNotFound { message, .. }
+            | Self::RequestTimeout { message, .. }
+            | Self::Conflict { message, .. } => message.clone(),
             Self::Unauthorized => "unauthorized".to_string(),
             Self::Forbidden(reason) => (*reason).to_string(),
             Self::NotFound => "not found".to_string(),
@@ -163,7 +172,10 @@ impl WebError {
 impl fmt::Display for WebError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BadRequest { code, message } | Self::Conflict { code, message } => {
+            Self::BadRequest { code, message }
+            | Self::ResourceNotFound { code, message }
+            | Self::RequestTimeout { code, message }
+            | Self::Conflict { code, message } => {
                 write!(f, "{code}: {message}")
             }
             Self::Unauthorized => f.write_str("unauthorized"),
@@ -257,6 +269,22 @@ mod tests {
                 },
                 409,
                 "harness_locked",
+            ),
+            (
+                WebError::ResourceNotFound {
+                    code: "store_not_found",
+                    message: "missing".to_string(),
+                },
+                404,
+                "store_not_found",
+            ),
+            (
+                WebError::RequestTimeout {
+                    code: "query_timeout",
+                    message: "timed out".to_string(),
+                },
+                408,
+                "query_timeout",
             ),
             (WebError::PayloadTooLarge, 413, "payload_too_large"),
             (

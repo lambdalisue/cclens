@@ -437,6 +437,20 @@ where
     })
 }
 
+/// Measured v1 capability boundaries for a harness (`docs/specs/harness.md`).
+///
+/// Surfaces structural telemetry gaps honestly to API/Web consumers so absent
+/// signals (such as unharvested prompt texts or subagent splits) are never
+/// presented as measured zeros.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct HarnessCapabilities {
+    pub supports_prompts: bool,
+    pub supports_subagent_split: bool,
+    pub supports_skill_usage: bool,
+    pub supports_denials: bool,
+    pub gap_notes: &'static [&'static str],
+}
+
 /// The static per-harness copy as one dataset — the strings every report,
 /// prompt, and hint renders from. One exhaustive match in [`Harness::facts`]
 /// fills it, so a new harness's static copy is one arm there and the
@@ -623,6 +637,38 @@ impl Harness {
     /// The unit a refresh re-analyzes ("transcript(s)", "session(s)").
     pub fn input_unit(&self) -> &'static str {
         self.facts().input_unit
+    }
+
+    /// Measured v1 ingestion capabilities and honest telemetry gaps for this harness.
+    pub fn capabilities(&self) -> HarnessCapabilities {
+        match self {
+            Harness::Claude => HarnessCapabilities {
+                supports_prompts: true,
+                supports_subagent_split: true,
+                supports_skill_usage: true,
+                supports_denials: true,
+                gap_notes: &[],
+            },
+            Harness::Opencode => HarnessCapabilities {
+                supports_prompts: false,
+                supports_subagent_split: true,
+                supports_skill_usage: true,
+                supports_denials: false,
+                gap_notes: &["prompts_not_ingested", "permission_denials_not_observed"],
+            },
+            Harness::Kilocode => HarnessCapabilities {
+                supports_prompts: false,
+                supports_subagent_split: false,
+                supports_skill_usage: false,
+                supports_denials: false,
+                gap_notes: &[
+                    "prompts_not_ingested",
+                    "subagent_split_not_ingested",
+                    "skill_usage_not_observed",
+                    "permission_denials_not_observed",
+                ],
+            },
+        }
     }
 
     /// The launch shape for an optimize delivery: the binary plus any leading
@@ -1367,5 +1413,30 @@ mod tests {
             Harness::Opencode.interactive_launch_command(),
             ("opencode", &["--prompt"] as &[&str])
         );
+    }
+
+    #[test]
+    fn capabilities_reflect_measured_per_harness_boundaries() {
+        let claude = Harness::Claude.capabilities();
+        assert!(claude.supports_prompts);
+        assert!(claude.supports_subagent_split);
+        assert!(claude.supports_skill_usage);
+        assert!(claude.supports_denials);
+        assert!(claude.gap_notes.is_empty());
+
+        let opencode = Harness::Opencode.capabilities();
+        assert!(!opencode.supports_prompts);
+        assert!(opencode.supports_subagent_split);
+        assert!(opencode.supports_skill_usage);
+        assert!(!opencode.supports_denials);
+        assert!(opencode.gap_notes.contains(&"prompts_not_ingested"));
+
+        let kilocode = Harness::Kilocode.capabilities();
+        assert!(!kilocode.supports_prompts);
+        assert!(!kilocode.supports_subagent_split);
+        assert!(!kilocode.supports_skill_usage);
+        assert!(!kilocode.supports_denials);
+        assert!(kilocode.gap_notes.contains(&"prompts_not_ingested"));
+        assert!(kilocode.gap_notes.contains(&"subagent_split_not_ingested"));
     }
 }

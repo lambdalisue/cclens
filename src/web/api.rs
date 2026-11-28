@@ -1,23 +1,42 @@
-//! Typed Slice 1 API handlers (`/api/auth/exchange`, `/api/meta`, `/api/views/*`).
+//! Typed API handlers (`/api/auth/exchange`, `/api/meta`, `/api/views/*`, `/api/sql*`).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 
-use crate::adapter::harness::Harness;
+use crate::adapter::harness::{Harness, HarnessCapabilities};
 use crate::cli::views::doctor::{DoctorPayload, GlobalFindingsPayload, build_doctor_payload};
+use crate::cli::views::failures::{FailuresPayload, UnknownLabelsPayload, build_failures_payload};
 use crate::cli::views::inventory::{InventoryPayload, build_inventory_payload};
+use crate::cli::views::models::{ModelsPayload, build_models_payload};
 use crate::cli::views::overhead::{OverheadPayload, build_overhead_payload};
+use crate::cli::views::prompts::{PromptsPayload, build_prompts_payload};
+use crate::cli::views::sessions::{SessionsPayload, build_sessions_payload};
+use crate::cli::views::stuck::{StuckPayload, build_stuck_payload};
+use crate::cli::views::trend::{TrendPayload, build_trend_payload, empty_trend_payload};
+use crate::cli::views::usage::{
+    UsageByTimePayload, UsagePayload, UsageTokensPayload, build_usage_by_time_payload,
+    build_usage_payload,
+};
 use crate::cli::views::waste::{UnknownLoadModesPayload, WastePayload, build_waste_payload};
 use crate::cli::window::window_meta;
 use crate::core::period::TimeRange;
 use crate::core::scope::ScopeFilter;
-use crate::store::{OpenMode, Store};
+use crate::core::subagent::SplitCoverage;
+use crate::store::{OpenMode, SchemaObject, SqlQueryError, Store};
 
 use super::WebState;
 use super::http::{RawRequest, RawResponse, WebError};
-use super::query::{parse_harness_param, parse_query, parse_scope_param, parse_window_params_at};
+use super::query::{
+    parse_bucket, parse_harness_param, parse_pair_window, parse_query, parse_scope_param,
+    parse_session_sort, parse_window_params_at,
+};
+
+const DEFAULT_SQL_LIMIT: usize = 200;
+const MAX_SQL_LIMIT: usize = 5_000;
+const SQL_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One harness choice exposed by `GET /api/meta`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -32,6 +51,7 @@ pub struct MetaResponse {
     pub harness: &'static str,
     pub available_harnesses: Vec<HarnessOption>,
     pub harness_switchable: bool,
+    pub capabilities: HarnessCapabilities,
     pub profiles: Vec<String>,
     pub language: &'static str,
     pub language_source: &'static str,
@@ -86,6 +106,114 @@ pub(crate) struct InventoryViewResponse {
     pub empty: bool,
     #[serde(flatten)]
     pub payload: InventoryPayload,
+}
+
+/// Typed response returned by `GET /api/views/failures`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct FailuresViewResponse {
+    pub harness: &'static str,
+    pub store_exists: bool,
+    pub empty: bool,
+    #[serde(flatten)]
+    pub payload: FailuresPayload,
+}
+
+/// Typed response returned by `GET /api/views/stuck`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct StuckViewResponse {
+    pub harness: &'static str,
+    pub store_exists: bool,
+    pub empty: bool,
+    #[serde(flatten)]
+    pub payload: StuckPayload,
+}
+
+/// Typed response returned by `GET /api/views/trend`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct TrendViewResponse {
+    pub harness: &'static str,
+    pub store_exists: bool,
+    pub empty: bool,
+    #[serde(flatten)]
+    pub payload: TrendPayload,
+}
+
+/// Typed response returned by `GET /api/views/usage` (per-skill mode).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct UsageSkillsViewResponse {
+    pub harness: &'static str,
+    pub store_exists: bool,
+    pub empty: bool,
+    pub mode: &'static str,
+    #[serde(flatten)]
+    pub payload: UsagePayload,
+}
+
+/// Typed response returned by `GET /api/views/usage?by=<bucket>`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct UsageByTimeViewResponse {
+    pub harness: &'static str,
+    pub store_exists: bool,
+    pub empty: bool,
+    pub mode: &'static str,
+    pub bucket: &'static str,
+    #[serde(flatten)]
+    pub payload: UsageByTimePayload,
+}
+
+/// Typed response returned by `GET /api/views/models`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ModelsViewResponse {
+    pub harness: &'static str,
+    pub store_exists: bool,
+    pub empty: bool,
+    #[serde(flatten)]
+    pub payload: ModelsPayload,
+}
+
+/// Typed response returned by `GET /api/views/sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SessionsViewResponse {
+    pub harness: &'static str,
+    pub store_exists: bool,
+    pub empty: bool,
+    pub sort: &'static str,
+    #[serde(flatten)]
+    pub payload: SessionsPayload,
+}
+
+/// Typed response returned by `GET /api/views/prompts`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct PromptsViewResponse {
+    pub harness: &'static str,
+    pub store_exists: bool,
+    pub empty: bool,
+    pub supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<&'static str>,
+    pub session_count: i64,
+    #[serde(flatten)]
+    pub payload: PromptsPayload,
+}
+
+/// Typed response returned by `GET /api/sql/schema`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct SqlSchemaResponse {
+    pub harness: &'static str,
+    pub store_exists: bool,
+    pub objects: Vec<SchemaObject>,
+}
+
+/// Typed response returned by `POST /api/sql`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct SqlResponse {
+    pub harness: &'static str,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    pub row_count: usize,
+    pub truncated: bool,
+    pub limit: usize,
+    pub elapsed_ms: u64,
 }
 
 fn resolve_target_harness(
@@ -157,6 +285,16 @@ struct ViewContext {
     store: Option<Store>,
 }
 
+fn resolve_harness_store(
+    state: &WebState,
+    params: &BTreeMap<String, String>,
+) -> Result<(Harness, PathBuf, Option<Store>), WebError> {
+    let requested = parse_harness_param(params)?;
+    let harness = resolve_target_harness(state, requested)?;
+    let (db_path, store) = open_store_for_harness(state, harness)?;
+    Ok((harness, db_path, store))
+}
+
 fn prepare_view(
     state: &WebState,
     req: &RawRequest<'_>,
@@ -169,10 +307,8 @@ fn prepare_view(
     } else {
         ScopeFilter::All
     };
-    let requested_harness = parse_harness_param(&params)?;
     let window = parse_window_params_at(&params, now_epoch_secs)?;
-    let harness = resolve_target_harness(state, requested_harness)?;
-    let (_path, store) = open_store_for_harness(state, harness)?;
+    let (harness, _path, store) = resolve_harness_store(state, &params)?;
     Ok(ViewContext {
         harness,
         scope,
@@ -212,9 +348,7 @@ pub(crate) fn handle_exchange(
 /// Return active harness metadata, available harnesses, profiles, language, and store stats.
 pub(crate) fn handle_meta(state: &WebState, req: &RawRequest<'_>) -> Result<RawResponse, WebError> {
     let params = parse_query(req.query)?;
-    let requested = parse_harness_param(&params)?;
-    let harness = resolve_target_harness(state, requested)?;
-    let (db_path, store) = open_store_for_harness(state, harness)?;
+    let (harness, db_path, store) = resolve_harness_store(state, &params)?;
 
     let (store_exists, analyzed_at, session_count, project_count, projects) = match store {
         Some(store) => {
@@ -238,6 +372,7 @@ pub(crate) fn handle_meta(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
         harness: harness.label(),
         available_harnesses,
         harness_switchable: state.explicit_db.is_none(),
+        capabilities: harness.capabilities(),
         profiles: read_profiles_best_effort(state),
         language: state.initial_language.label(),
         language_source: state.language_source.label(),
@@ -391,6 +526,412 @@ pub(crate) fn handle_inventory(
         },
     };
     RawResponse::json(&response)
+}
+
+/// Return the scope- and window-filtered failures payload.
+pub(crate) fn handle_failures(
+    state: &WebState,
+    req: &RawRequest<'_>,
+    now_epoch_secs: i64,
+) -> Result<RawResponse, WebError> {
+    let ctx = prepare_view(state, req, now_epoch_secs, true)?;
+    let response = match ctx.store {
+        Some(store) => {
+            let payload = build_failures_payload(&store, &ctx.harness, &ctx.scope, ctx.window)?;
+            FailuresViewResponse {
+                harness: ctx.harness.label(),
+                store_exists: true,
+                empty: payload.total == 0,
+                payload,
+            }
+        }
+        None => FailuresViewResponse {
+            harness: ctx.harness.label(),
+            store_exists: false,
+            empty: true,
+            payload: FailuresPayload {
+                total: 0,
+                failures: Vec::new(),
+                unknown_labels: UnknownLabelsPayload {
+                    count: 0,
+                    labels: Vec::new(),
+                },
+                window: window_meta(ctx.window),
+            },
+        },
+    };
+    RawResponse::json(&response)
+}
+
+/// Return the window-filtered stuck thrash-episodes payload.
+pub(crate) fn handle_stuck(
+    state: &WebState,
+    req: &RawRequest<'_>,
+    now_epoch_secs: i64,
+) -> Result<RawResponse, WebError> {
+    let ctx = prepare_view(state, req, now_epoch_secs, false)?;
+    let response = match ctx.store {
+        Some(store) => {
+            let payload = build_stuck_payload(&store, ctx.window)?;
+            StuckViewResponse {
+                harness: ctx.harness.label(),
+                store_exists: true,
+                empty: payload.episodes.is_empty(),
+                payload,
+            }
+        }
+        None => StuckViewResponse {
+            harness: ctx.harness.label(),
+            store_exists: false,
+            empty: true,
+            payload: StuckPayload {
+                episodes: Vec::new(),
+                window: window_meta(ctx.window),
+            },
+        },
+    };
+    RawResponse::json(&response)
+}
+
+/// Return the two-window comparison trend payload.
+pub(crate) fn handle_trend(
+    state: &WebState,
+    req: &RawRequest<'_>,
+    now_epoch_secs: i64,
+) -> Result<RawResponse, WebError> {
+    let params = parse_query(req.query)?;
+    let pair = parse_pair_window(&params, now_epoch_secs)?;
+    let (harness, _path, store) = resolve_harness_store(state, &params)?;
+    let response = match store {
+        Some(store) => {
+            let payload = build_trend_payload(&store, pair)?;
+            TrendViewResponse {
+                harness: harness.label(),
+                store_exists: true,
+                empty: payload.is_empty(),
+                payload,
+            }
+        }
+        None => TrendViewResponse {
+            harness: harness.label(),
+            store_exists: false,
+            empty: true,
+            payload: empty_trend_payload(pair),
+        },
+    };
+    RawResponse::json(&response)
+}
+
+/// Return per-skill/per-agent usage or time-bucketed usage when `?by=` is set.
+pub(crate) fn handle_usage(
+    state: &WebState,
+    req: &RawRequest<'_>,
+    now_epoch_secs: i64,
+) -> Result<RawResponse, WebError> {
+    let params = parse_query(req.query)?;
+    let bucket = parse_bucket(&params)?;
+    let window = parse_window_params_at(&params, now_epoch_secs)?;
+    let (harness, _path, store) = resolve_harness_store(state, &params)?;
+
+    if let Some(bucket) = bucket {
+        let response = match store {
+            Some(store) => {
+                let payload = build_usage_by_time_payload(&store, bucket, window)?;
+                UsageByTimeViewResponse {
+                    harness: harness.label(),
+                    store_exists: true,
+                    empty: payload.buckets.is_empty(),
+                    mode: "by_time",
+                    bucket: bucket.label(),
+                    payload,
+                }
+            }
+            None => UsageByTimeViewResponse {
+                harness: harness.label(),
+                store_exists: false,
+                empty: true,
+                mode: "by_time",
+                bucket: bucket.label(),
+                payload: UsageByTimePayload {
+                    buckets: Vec::new(),
+                    window: window_meta(window),
+                },
+            },
+        };
+        return RawResponse::json(&response);
+    }
+
+    let response = match store {
+        Some(store) => {
+            let payload = build_usage_payload(&store, window)?;
+            let empty = payload.skills.is_empty()
+                && payload.agents.is_empty()
+                && payload.tokens.sub_tokens == 0;
+            UsageSkillsViewResponse {
+                harness: harness.label(),
+                store_exists: true,
+                empty,
+                mode: "skills",
+                payload,
+            }
+        }
+        None => UsageSkillsViewResponse {
+            harness: harness.label(),
+            store_exists: false,
+            empty: true,
+            mode: "skills",
+            payload: UsagePayload {
+                tokens: UsageTokensPayload {
+                    main_out: 0,
+                    sub_tokens: 0,
+                    sub_agents: 0,
+                },
+                agent_split: SplitCoverage::default(),
+                agents: Vec::new(),
+                skills: Vec::new(),
+                window: window_meta(window),
+            },
+        },
+    };
+    RawResponse::json(&response)
+}
+
+/// Return the window-filtered main-thread vs subagent model breakdown payload.
+pub(crate) fn handle_models(
+    state: &WebState,
+    req: &RawRequest<'_>,
+    now_epoch_secs: i64,
+) -> Result<RawResponse, WebError> {
+    let ctx = prepare_view(state, req, now_epoch_secs, false)?;
+    let response = match ctx.store {
+        Some(store) => {
+            let payload = build_models_payload(&store, ctx.window)?;
+            ModelsViewResponse {
+                harness: ctx.harness.label(),
+                store_exists: true,
+                empty: payload.main.is_empty() && payload.subagents.is_empty(),
+                payload,
+            }
+        }
+        None => ModelsViewResponse {
+            harness: ctx.harness.label(),
+            store_exists: false,
+            empty: true,
+            payload: ModelsPayload {
+                main: Vec::new(),
+                subagents: Vec::new(),
+                window: window_meta(ctx.window),
+            },
+        },
+    };
+    RawResponse::json(&response)
+}
+
+/// Return the sorted, window-filtered sessions breakdown payload.
+pub(crate) fn handle_sessions(
+    state: &WebState,
+    req: &RawRequest<'_>,
+    now_epoch_secs: i64,
+) -> Result<RawResponse, WebError> {
+    let params = parse_query(req.query)?;
+    let sort = parse_session_sort(&params)?;
+    let window = parse_window_params_at(&params, now_epoch_secs)?;
+    let (harness, _path, store) = resolve_harness_store(state, &params)?;
+
+    let response = match store {
+        Some(store) => {
+            let payload = build_sessions_payload(&store, sort, window)?;
+            SessionsViewResponse {
+                harness: harness.label(),
+                store_exists: true,
+                empty: payload.sessions.is_empty(),
+                sort: sort.label(),
+                payload,
+            }
+        }
+        None => SessionsViewResponse {
+            harness: harness.label(),
+            store_exists: false,
+            empty: true,
+            sort: sort.label(),
+            payload: SessionsPayload {
+                sessions: Vec::new(),
+                window: window_meta(window),
+            },
+        },
+    };
+    RawResponse::json(&response)
+}
+
+/// Return the window-filtered prompt behavior and candidate payload with honest
+/// harness capability flags.
+pub(crate) fn handle_prompts(
+    state: &WebState,
+    req: &RawRequest<'_>,
+    now_epoch_secs: i64,
+) -> Result<RawResponse, WebError> {
+    let ctx = prepare_view(state, req, now_epoch_secs, false)?;
+    let supported = ctx.harness.capabilities().supports_prompts;
+    let unsupported_reason = (!supported).then_some("prompts_not_ingested");
+    let response = match ctx.store {
+        Some(store) => {
+            let (session_count, _) = store.session_stats(ctx.window)?;
+            let payload = build_prompts_payload(&store, ctx.window)?;
+            PromptsViewResponse {
+                harness: ctx.harness.label(),
+                store_exists: true,
+                empty: !supported || payload.total == 0,
+                supported,
+                unsupported_reason,
+                session_count,
+                payload,
+            }
+        }
+        None => PromptsViewResponse {
+            harness: ctx.harness.label(),
+            store_exists: false,
+            empty: true,
+            supported,
+            unsupported_reason,
+            session_count: 0,
+            payload: PromptsPayload {
+                total: 0,
+                behaviors: Vec::new(),
+                candidates: Vec::new(),
+                pruned_prompts: 0,
+                window: window_meta(ctx.window),
+            },
+        },
+    };
+    RawResponse::json(&response)
+}
+
+/// Return user tables and views from `sqlite_master` for the SQL Explorer.
+pub(crate) fn handle_sql_schema(
+    state: &WebState,
+    req: &RawRequest<'_>,
+) -> Result<RawResponse, WebError> {
+    let params = parse_query(req.query)?;
+    let (harness, _path, store) = resolve_harness_store(state, &params)?;
+    let response = match store {
+        Some(store) => SqlSchemaResponse {
+            harness: harness.label(),
+            store_exists: true,
+            objects: store.schema_objects()?,
+        },
+        None => SqlSchemaResponse {
+            harness: harness.label(),
+            store_exists: false,
+            objects: Vec::new(),
+        },
+    };
+    RawResponse::json(&response)
+}
+
+/// Execute one bounded read-only SQL query against the selected harness store.
+pub(crate) fn handle_sql(state: &WebState, req: &RawRequest<'_>) -> Result<RawResponse, WebError> {
+    handle_sql_with_timeout(state, req, SQL_QUERY_TIMEOUT)
+}
+
+pub(crate) fn handle_sql_with_timeout(
+    state: &WebState,
+    req: &RawRequest<'_>,
+    timeout: Duration,
+) -> Result<RawResponse, WebError> {
+    #[derive(serde::Deserialize)]
+    struct SqlRequest {
+        query: String,
+        harness: Option<String>,
+        limit: Option<usize>,
+    }
+
+    let body: SqlRequest = serde_json::from_slice(req.body).map_err(|_| WebError::BadRequest {
+        code: "invalid_json",
+        message: "expected JSON body with 'query' field".to_string(),
+    })?;
+
+    let trimmed = body.query.trim();
+    if trimmed.is_empty() {
+        return Err(WebError::BadRequest {
+            code: "empty_query",
+            message: "SQL query must not be empty".to_string(),
+        });
+    }
+
+    let limit = body.limit.unwrap_or(DEFAULT_SQL_LIMIT);
+    if limit == 0 || limit > MAX_SQL_LIMIT {
+        return Err(WebError::BadRequest {
+            code: "invalid_limit",
+            message: format!("limit must be between 1 and {MAX_SQL_LIMIT}"),
+        });
+    }
+
+    let requested_harness = match body.harness.as_deref().filter(|s| !s.is_empty()) {
+        None => None,
+        Some(value) => Some(Harness::parse(value).ok_or_else(|| WebError::BadRequest {
+            code: "invalid_harness",
+            message: format!("unknown harness '{value}' ({})", Harness::label_list()),
+        })?),
+    };
+    let harness = resolve_target_harness(state, requested_harness)?;
+    let (_db_path, store) = open_store_for_harness(state, harness)?;
+    let Some(store) = store else {
+        return Err(WebError::ResourceNotFound {
+            code: "store_not_found",
+            message: format!("no analyzed store found for harness '{}'", harness.label()),
+        });
+    };
+
+    let started = Instant::now();
+    match store.query_json_readonly_bounded(trimmed, limit, timeout) {
+        Ok((columns, rows, truncated)) => {
+            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+            let row_count = rows.len();
+            RawResponse::json(&SqlResponse {
+                harness: harness.label(),
+                columns,
+                rows,
+                row_count,
+                truncated,
+                limit,
+                elapsed_ms,
+            })
+        }
+        Err(SqlQueryError::Timeout) => Err(WebError::RequestTimeout {
+            code: "query_timeout",
+            message: format!("SQL query exceeded {}s timeout", timeout.as_secs()),
+        }),
+        Err(SqlQueryError::ReadOnlyViolation(msg) | SqlQueryError::InvalidOrFailed(msg)) => {
+            Err(WebError::BadRequest {
+                code: "sql_error",
+                message: sanitize_sql_error(&msg),
+            })
+        }
+    }
+}
+
+fn sanitize_sql_error(raw: &str) -> String {
+    if raw.contains("CANTOPEN") || raw.contains("unable to open database") {
+        return "unable to open database".to_string();
+    }
+    let scrubbed: Vec<&str> = raw
+        .split_whitespace()
+        .map(|tok| {
+            let unquoted =
+                tok.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';' | '(' | ')' | ':'));
+            let looks_unix_path = unquoted.starts_with('/') && unquoted.len() > 1;
+            let looks_win_path = unquoted.len() >= 3
+                && unquoted.as_bytes()[0].is_ascii_alphabetic()
+                && unquoted.as_bytes()[1] == b':'
+                && (unquoted.as_bytes()[2] == b'\\' || unquoted.as_bytes()[2] == b'/');
+            if looks_unix_path || looks_win_path || unquoted.contains('\\') {
+                "[path]"
+            } else {
+                tok
+            }
+        })
+        .collect();
+    scrubbed.join(" ")
 }
 
 #[cfg(test)]
@@ -1098,5 +1639,821 @@ mod tests {
             let resp = handle_request_at(&state, &get_req(traversal, "", None), t0);
             assert_eq!(resp.status, 404, "expected 404 for {traversal}");
         }
+    }
+
+    fn post_sql_req<'a>(
+        body: &'a [u8],
+        origin: Option<&'a str>,
+        token: Option<&'a str>,
+    ) -> RawRequest<'a> {
+        RawRequest {
+            method: Method::Post,
+            path: "/api/sql",
+            query: "",
+            host: Some("127.0.0.1:4567"),
+            origin,
+            token,
+            body,
+            body_too_large: false,
+        }
+    }
+
+    fn seed_slice2_store(dir: &Path, db_path: &Path) {
+        use crate::cli::views::prompts::build_prompts_payload;
+        let _ = build_prompts_payload;
+        let transcript_path = dir.join("s1.jsonl");
+        let lines: Vec<String> = (0..3)
+            .map(|i| {
+                format!(
+                    "{{\"type\":\"user\",\"timestamp\":\"2026-10-03T01:00:0{i}.000Z\",\"message\":{{\"content\":\"fix typo in file{i}.rs\"}}}}"
+                )
+            })
+            .collect();
+        std::fs::write(&transcript_path, lines.join("\n")).unwrap();
+
+        let mut store = Store::open(db_path, OpenMode::ReadWrite).unwrap();
+        // Current window: 2026-10-01..2026-10-07 JST (1_790_780_400 ..= 1_791_385_199)
+        // Previous window: 2026-09-24..2026-09-30 JST (1_790_175_600 ..= 1_790_780_399)
+        let cur_ms = 1_790_900_000_000_i64;
+        let prev_ms = 1_790_300_000_000_i64;
+
+        let s_cur = SessionMeta {
+            id: "s-cur".to_string(),
+            project: "my-app".to_string(),
+            slug: "my-app".to_string(),
+            root: String::new(),
+            source_path: transcript_path.display().to_string(),
+            sub_tokens: 300,
+            sub_agent_count: 1,
+            start: Some(SessionStart {
+                timestamp_ms: cur_ms,
+                ctx: 3_000,
+            }),
+        };
+        let s_cur_spans = [
+            Span {
+                skill: "used-skill".to_string(),
+                source: Source::Slash,
+                started_epoch_ms: cur_ms + 5_000,
+                duration_sec: 4.5,
+                out_tokens: 250,
+                ctx_growth: 20,
+                ctx_start: 100,
+                ctx_peak: 120,
+                model: Some("opus".to_string()),
+                is_trailing: false,
+                spawns: vec![],
+                sub_tokens: 0,
+                sub_agent_count: 0,
+                sub_tokens_estimated: false,
+            },
+            Span {
+                skill: "review-skill".to_string(),
+                source: Source::Tool,
+                started_epoch_ms: cur_ms + 15_000,
+                duration_sec: 2.0,
+                out_tokens: 100,
+                ctx_growth: 10,
+                ctx_start: 120,
+                ctx_peak: 130,
+                model: None,
+                is_trailing: false,
+                spawns: vec![],
+                sub_tokens: 0,
+                sub_agent_count: 0,
+                sub_tokens_estimated: false,
+            },
+        ];
+        let s_cur_usage = [UsageEvent {
+            surface_kind: "skill".to_string(),
+            surface_id: "used-skill".to_string(),
+            started_epoch_ms: cur_ms + 5_000,
+            tool_use_id: None,
+        }];
+        let mut work_events = Vec::new();
+        for i in 0..4 {
+            work_events.push((
+                cur_ms + 20_000 + i * 30_000,
+                "file_edit",
+                "main.rs",
+                Some("/repo/src/main.rs"),
+            ));
+        }
+        store
+            .ingest(
+                IngestBatch::new(&s_cur, &s_cur_spans, &s_cur_usage)
+                    .prompts(&[
+                        (0, cur_ms + 1_000, "instruct"),
+                        (1, cur_ms + 2_000, "instruct"),
+                        (2, cur_ms + 3_000, "steer"),
+                    ])
+                    .tool_errors(&[(cur_ms + 10_000, "timeout", "timed out", "Bash", "sleep 5")])
+                    .work_events(&work_events)
+                    .subagent_runs(&[SubagentRun {
+                        agent: Some("Explore".to_string()),
+                        agent_id: "Explore-1".to_string(),
+                        run_path: "/tmp/sub.jsonl".to_string(),
+                        tool_use_id: None,
+                        parent_agent_id: None,
+                        spawn_depth: 1,
+                        model: Some("sonnet".to_string()),
+                        prompt_id: None,
+                        out_tokens: 300,
+                        started_epoch_ms: cur_ms + 6_000,
+                        root_tool_use_id: None,
+                    }]),
+            )
+            .unwrap();
+
+        // Second session in same current window with longer duration and higher friction, fewer tokens.
+        let missing_transcript = dir.join("rotated.jsonl");
+        let s_cur2 = SessionMeta {
+            id: "s-cur-2".to_string(),
+            project: "other-app".to_string(),
+            slug: "other-app".to_string(),
+            root: String::new(),
+            source_path: missing_transcript.display().to_string(),
+            sub_tokens: 0,
+            sub_agent_count: 0,
+            start: Some(SessionStart {
+                timestamp_ms: cur_ms + 100_000,
+                ctx: 2_000,
+            }),
+        };
+        store
+            .ingest(
+                IngestBatch::new(&s_cur2, &[], &[])
+                    .prompts(&[(0, cur_ms + 101_000, "correct")])
+                    .tool_errors(&[
+                        (cur_ms + 102_000, "timeout", "timed out", "Bash", "cmd1"),
+                        (
+                            cur_ms + 500_000,
+                            "path-not-found",
+                            "missing",
+                            "Read",
+                            "a.rs",
+                        ),
+                    ]),
+            )
+            .unwrap();
+
+        // Previous window session for trend comparison.
+        let s_prev = SessionMeta {
+            id: "s-prev".to_string(),
+            project: "my-app".to_string(),
+            slug: "my-app".to_string(),
+            root: String::new(),
+            source_path: "/tmp/prev.jsonl".to_string(),
+            sub_tokens: 0,
+            sub_agent_count: 0,
+            start: Some(SessionStart {
+                timestamp_ms: prev_ms,
+                ctx: 2_500,
+            }),
+        };
+        let prev_span = Span {
+            skill: "used-skill".to_string(),
+            source: Source::Slash,
+            started_epoch_ms: prev_ms + 5_000,
+            duration_sec: 1.5,
+            out_tokens: 90,
+            ctx_growth: 5,
+            ctx_start: 10,
+            ctx_peak: 15,
+            model: Some("opus".to_string()),
+            is_trailing: false,
+            spawns: vec![],
+            sub_tokens: 0,
+            sub_agent_count: 0,
+            sub_tokens_estimated: false,
+        };
+        let prev_usage = UsageEvent {
+            surface_kind: "skill".to_string(),
+            surface_id: "used-skill".to_string(),
+            started_epoch_ms: prev_ms + 5_000,
+            tool_use_id: None,
+        };
+        store
+            .ingest(IngestBatch::new(&s_prev, &[prev_span], &[prev_usage]))
+            .unwrap();
+
+        store
+            .set_meta("analyzed_at", "2026-10-08T00:00:00+00:00")
+            .unwrap();
+        store.set_meta("harness", "claude").unwrap();
+    }
+
+    #[test]
+    fn meta_exposes_per_harness_capabilities_and_prompts_honest_gap() {
+        let dir = ScratchDir::new("saniwalens-web", "caps");
+        let state_home = dir.join("state");
+        std::fs::create_dir_all(state_home.join("saniwalens")).unwrap();
+
+        let claude_db = state_home.join("saniwalens/saniwalens.db");
+        seed_synthetic_store(&claude_db);
+
+        let oc_db = state_home.join("saniwalens/saniwalens-opencode.db");
+        {
+            let mut oc_store = Store::open(&oc_db, OpenMode::ReadWrite).unwrap();
+            oc_store.set_meta("harness", "opencode").unwrap();
+            oc_store
+                .ingest(IngestBatch::new(
+                    &SessionMeta {
+                        id: "oc-1".to_string(),
+                        project: "oc-proj".to_string(),
+                        slug: "oc-proj".to_string(),
+                        root: String::new(),
+                        source_path: "opencode:oc-1".to_string(),
+                        sub_tokens: 0,
+                        sub_agent_count: 0,
+                        start: Some(SessionStart {
+                            timestamp_ms: 1_790_900_000_000,
+                            ctx: 1_000,
+                        }),
+                    },
+                    &[],
+                    &[],
+                ))
+                .unwrap();
+        }
+
+        let state = test_state(Some(&state_home), None, None);
+        let token = state.token.to_hex();
+        let t0 = Instant::now();
+
+        let claude_meta: serde_json::Value = serde_json::from_slice(
+            &handle_request_at(
+                &state,
+                &get_req("/api/meta", "harness=claude", Some(&token)),
+                t0,
+            )
+            .body,
+        )
+        .unwrap();
+        assert_eq!(claude_meta["capabilities"]["supports_prompts"], true);
+        assert_eq!(claude_meta["capabilities"]["supports_subagent_split"], true);
+        assert_eq!(
+            claude_meta["capabilities"]["gap_notes"],
+            serde_json::json!([])
+        );
+
+        let oc_meta: serde_json::Value = serde_json::from_slice(
+            &handle_request_at(
+                &state,
+                &get_req("/api/meta", "harness=opencode", Some(&token)),
+                t0,
+            )
+            .body,
+        )
+        .unwrap();
+        assert_eq!(oc_meta["capabilities"]["supports_prompts"], false);
+        assert_eq!(oc_meta["capabilities"]["supports_subagent_split"], true);
+
+        let kilo_meta: serde_json::Value = serde_json::from_slice(
+            &handle_request_at(
+                &state,
+                &get_req("/api/meta", "harness=kilocode", Some(&token)),
+                t0,
+            )
+            .body,
+        )
+        .unwrap();
+        assert_eq!(kilo_meta["capabilities"]["supports_prompts"], false);
+        assert_eq!(kilo_meta["capabilities"]["supports_subagent_split"], false);
+
+        // Analyzed opencode store reports prompts unsupported honestly rather than pretending 0 prompts.
+        let oc_prompts = handle_request_at(
+            &state,
+            &get_req("/api/views/prompts", "harness=opencode", Some(&token)),
+            t0,
+        );
+        assert_eq!(oc_prompts.status, 200);
+        let oc_p: serde_json::Value = serde_json::from_slice(&oc_prompts.body).unwrap();
+        assert_eq!(oc_p["store_exists"], true);
+        assert_eq!(oc_p["supported"], false);
+        assert_eq!(oc_p["unsupported_reason"], "prompts_not_ingested");
+        assert_eq!(oc_p["session_count"], 1);
+
+        let kilo_prompts = handle_request_at(
+            &state,
+            &get_req("/api/views/prompts", "harness=kilocode", Some(&token)),
+            t0,
+        );
+        assert_eq!(kilo_prompts.status, 200);
+        let kilo_p: serde_json::Value = serde_json::from_slice(&kilo_prompts.body).unwrap();
+        assert_eq!(kilo_p["store_exists"], false);
+        assert_eq!(kilo_p["supported"], false);
+        assert_eq!(kilo_p["unsupported_reason"], "prompts_not_ingested");
+    }
+
+    #[test]
+    fn all_seven_slice_2_view_endpoints_match_cli_payloads_and_validate_params() {
+        use crate::cli::views::{
+            failures::build_failures_payload,
+            models::build_models_payload,
+            prompts::build_prompts_payload,
+            sessions::{SessionSort, build_sessions_payload},
+            stuck::build_stuck_payload,
+            trend::build_trend_payload,
+            usage::{build_usage_by_time_payload, build_usage_payload},
+        };
+        use crate::core::bucket::{Bucket, JST_OFFSET_SECS};
+        use crate::core::period;
+
+        let dir = ScratchDir::new("saniwalens-web", "slice2-views");
+        let state_home = dir.join("state");
+        std::fs::create_dir_all(state_home.join("saniwalens")).unwrap();
+        let db = state_home.join("saniwalens/saniwalens.db");
+        seed_slice2_store(&dir, &db);
+
+        let state = test_state(Some(&state_home), None, None);
+        let token = state.token.to_hex();
+        let store = Store::open(&db, OpenMode::ReadOnly).unwrap();
+        let t0 = Instant::now();
+        let now_epoch = 1_791_385_000_i64;
+
+        let window = TimeRange {
+            start: Some(1_790_780_400),
+            end: Some(1_791_385_199),
+        };
+        let win_q = "since=2026-10-01&until=2026-10-07";
+
+        // 1. failures
+        let fail_resp = handle_request_at_epoch(
+            &state,
+            &get_req(
+                "/api/views/failures",
+                &format!("scope=global&{win_q}"),
+                Some(&token),
+            ),
+            t0,
+            now_epoch,
+        );
+        assert_eq!(fail_resp.status, 200);
+        let fail_json: serde_json::Value = serde_json::from_slice(&fail_resp.body).unwrap();
+        let exp_fail = serde_json::to_value(
+            build_failures_payload(&store, &Harness::Claude, &ScopeFilter::Global, window).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fail_json["empty"], false);
+        assert_eq!(fail_json["total"], exp_fail["total"]);
+        assert_eq!(fail_json["failures"], exp_fail["failures"]);
+        assert_eq!(fail_json["unknown_labels"], exp_fail["unknown_labels"]);
+        assert_eq!(fail_json["window"], exp_fail["window"]);
+
+        let fail_scoped_resp = handle_request_at_epoch(
+            &state,
+            &get_req(
+                "/api/views/failures",
+                &format!("scope=project%3Amy-app&{win_q}"),
+                Some(&token),
+            ),
+            t0,
+            now_epoch,
+        );
+        assert_eq!(fail_scoped_resp.status, 200);
+        let fail_scoped_json: serde_json::Value =
+            serde_json::from_slice(&fail_scoped_resp.body).unwrap();
+        let exp_fail_scoped = serde_json::to_value(
+            build_failures_payload(
+                &store,
+                &Harness::Claude,
+                &ScopeFilter::Project(Some("my-app".to_string())),
+                window,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fail_scoped_json["total"], exp_fail_scoped["total"]);
+        assert_eq!(fail_scoped_json["failures"], exp_fail_scoped["failures"]);
+
+        // 2. stuck
+        let stuck_resp = handle_request_at_epoch(
+            &state,
+            &get_req("/api/views/stuck", win_q, Some(&token)),
+            t0,
+            now_epoch,
+        );
+        assert_eq!(stuck_resp.status, 200);
+        let stuck_json: serde_json::Value = serde_json::from_slice(&stuck_resp.body).unwrap();
+        let exp_stuck = serde_json::to_value(build_stuck_payload(&store, window).unwrap()).unwrap();
+        assert_eq!(stuck_json["empty"], false);
+        assert_eq!(stuck_json["episodes"], exp_stuck["episodes"]);
+        assert_eq!(stuck_json["window"], exp_stuck["window"]);
+
+        // 3. trend (dated pair + default 7d pair + invalid until-without-since)
+        let pair = period::resolve_pair(
+            Some("2026-10-01"),
+            Some("2026-10-07"),
+            None,
+            now_epoch,
+            JST_OFFSET_SECS,
+        )
+        .unwrap();
+        let trend_resp = handle_request_at_epoch(
+            &state,
+            &get_req("/api/views/trend", win_q, Some(&token)),
+            t0,
+            now_epoch,
+        );
+        assert_eq!(trend_resp.status, 200);
+        let trend_json: serde_json::Value = serde_json::from_slice(&trend_resp.body).unwrap();
+        let exp_trend = serde_json::to_value(build_trend_payload(&store, pair).unwrap()).unwrap();
+        assert_eq!(trend_json["empty"], false);
+        assert_eq!(trend_json["window"], exp_trend["window"]);
+        assert_eq!(trend_json["kinds"], exp_trend["kinds"]);
+        assert_eq!(trend_json["skills"], exp_trend["skills"]);
+        assert_eq!(trend_json["surfaces"], exp_trend["surfaces"]);
+        assert_eq!(trend_json["sessions"], exp_trend["sessions"]);
+        assert_eq!(trend_json["subagent_runs"], exp_trend["subagent_runs"]);
+        assert_eq!(trend_json["sub_tokens"], exp_trend["sub_tokens"]);
+
+        // Default trend (no query params) resolves 7d rolling pair at now_epoch
+        let default_pair =
+            period::resolve_pair(None, None, None, now_epoch, JST_OFFSET_SECS).unwrap();
+        let default_trend_resp = handle_request_at_epoch(
+            &state,
+            &get_req("/api/views/trend", "", Some(&token)),
+            t0,
+            now_epoch,
+        );
+        assert_eq!(default_trend_resp.status, 200);
+        let default_trend_json: serde_json::Value =
+            serde_json::from_slice(&default_trend_resp.body).unwrap();
+        let exp_default_trend =
+            serde_json::to_value(build_trend_payload(&store, default_pair).unwrap()).unwrap();
+        assert_eq!(default_trend_json["window"], exp_default_trend["window"]);
+        assert_eq!(
+            default_trend_json["sessions"],
+            exp_default_trend["sessions"]
+        );
+
+        assert_eq!(
+            handle_request_at_epoch(
+                &state,
+                &get_req("/api/views/trend", "until=2026-10-07", Some(&token)),
+                t0,
+                now_epoch,
+            )
+            .status,
+            400
+        );
+
+        // 4. usage (skills mode + by=day mode + bad by)
+        let usage_resp = handle_request_at_epoch(
+            &state,
+            &get_req("/api/views/usage", win_q, Some(&token)),
+            t0,
+            now_epoch,
+        );
+        assert_eq!(usage_resp.status, 200);
+        let usage_json: serde_json::Value = serde_json::from_slice(&usage_resp.body).unwrap();
+        let exp_usage = serde_json::to_value(build_usage_payload(&store, window).unwrap()).unwrap();
+        assert_eq!(usage_json["mode"], "skills");
+        assert_eq!(usage_json["empty"], false);
+        assert_eq!(usage_json["tokens"], exp_usage["tokens"]);
+        assert_eq!(usage_json["agent_split"], exp_usage["agent_split"]);
+        assert_eq!(usage_json["agents"], exp_usage["agents"]);
+        assert_eq!(usage_json["skills"], exp_usage["skills"]);
+        assert_eq!(usage_json["window"], exp_usage["window"]);
+
+        let usage_time_resp = handle_request_at_epoch(
+            &state,
+            &get_req("/api/views/usage", &format!("by=day&{win_q}"), Some(&token)),
+            t0,
+            now_epoch,
+        );
+        assert_eq!(usage_time_resp.status, 200);
+        let usage_time_json: serde_json::Value =
+            serde_json::from_slice(&usage_time_resp.body).unwrap();
+        let exp_usage_time =
+            serde_json::to_value(build_usage_by_time_payload(&store, Bucket::Day, window).unwrap())
+                .unwrap();
+        assert_eq!(usage_time_json["mode"], "by_time");
+        assert_eq!(usage_time_json["bucket"], "day");
+        assert_eq!(usage_time_json["empty"], false);
+        assert_eq!(usage_time_json["buckets"], exp_usage_time["buckets"]);
+        assert_eq!(usage_time_json["window"], exp_usage_time["window"]);
+
+        assert_eq!(
+            handle_request_at_epoch(
+                &state,
+                &get_req("/api/views/usage", "by=fortnight", Some(&token)),
+                t0,
+                now_epoch,
+            )
+            .status,
+            400
+        );
+
+        // 5. models
+        let models_resp = handle_request_at_epoch(
+            &state,
+            &get_req("/api/views/models", win_q, Some(&token)),
+            t0,
+            now_epoch,
+        );
+        assert_eq!(models_resp.status, 200);
+        let models_json: serde_json::Value = serde_json::from_slice(&models_resp.body).unwrap();
+        let exp_models =
+            serde_json::to_value(build_models_payload(&store, window).unwrap()).unwrap();
+        assert_eq!(models_json["empty"], false);
+        assert_eq!(models_json["main"], exp_models["main"]);
+        assert_eq!(models_json["subagents"], exp_models["subagents"]);
+        assert_eq!(models_json["window"], exp_models["window"]);
+
+        // 6. sessions (sort variants + bad sort)
+        for (sort_param, sort_enum) in [
+            ("tokens", SessionSort::Tokens),
+            ("duration", SessionSort::Duration),
+            ("friction", SessionSort::Friction),
+        ] {
+            let sess_resp = handle_request_at_epoch(
+                &state,
+                &get_req(
+                    "/api/views/sessions",
+                    &format!("sort={sort_param}&{win_q}"),
+                    Some(&token),
+                ),
+                t0,
+                now_epoch,
+            );
+            assert_eq!(sess_resp.status, 200);
+            let sess_json: serde_json::Value = serde_json::from_slice(&sess_resp.body).unwrap();
+            let exp_sess =
+                serde_json::to_value(build_sessions_payload(&store, sort_enum, window).unwrap())
+                    .unwrap();
+            assert_eq!(sess_json["sort"], sort_param);
+            assert_eq!(sess_json["sessions"], exp_sess["sessions"]);
+            assert_eq!(sess_json["window"], exp_sess["window"]);
+        }
+        assert_eq!(
+            handle_request_at_epoch(
+                &state,
+                &get_req("/api/views/sessions", "sort=bogus", Some(&token)),
+                t0,
+                now_epoch,
+            )
+            .status,
+            400
+        );
+
+        // 7. prompts
+        let prompts_resp = handle_request_at_epoch(
+            &state,
+            &get_req("/api/views/prompts", win_q, Some(&token)),
+            t0,
+            now_epoch,
+        );
+        assert_eq!(prompts_resp.status, 200);
+        let prompts_json: serde_json::Value = serde_json::from_slice(&prompts_resp.body).unwrap();
+        let exp_prompts =
+            serde_json::to_value(build_prompts_payload(&store, window).unwrap()).unwrap();
+        assert_eq!(prompts_json["supported"], true);
+        assert_eq!(prompts_json["empty"], false);
+        assert_eq!(prompts_json["total"], exp_prompts["total"]);
+        assert_eq!(prompts_json["behaviors"], exp_prompts["behaviors"]);
+        assert_eq!(prompts_json["candidates"], exp_prompts["candidates"]);
+        assert_eq!(
+            prompts_json["pruned_prompts"],
+            exp_prompts["pruned_prompts"]
+        );
+        assert_eq!(prompts_json["window"], exp_prompts["window"]);
+
+        // Missing switchable secondary harness returns 200 store_exists: false, empty: true across all 7 views.
+        for path in [
+            "/api/views/failures",
+            "/api/views/stuck",
+            "/api/views/trend",
+            "/api/views/usage",
+            "/api/views/usage?by=day",
+            "/api/views/models",
+            "/api/views/sessions",
+            "/api/views/prompts",
+        ] {
+            let (base, q) = path.split_once('?').unwrap_or((path, ""));
+            let full_q = if q.is_empty() {
+                "harness=opencode".to_string()
+            } else {
+                format!("harness=opencode&{q}")
+            };
+            let resp = handle_request_at_epoch(
+                &state,
+                &get_req(base, &full_q, Some(&token)),
+                t0,
+                now_epoch,
+            );
+            assert_eq!(resp.status, 200, "failed on {path}");
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(v["harness"], "opencode");
+            assert_eq!(v["store_exists"], false);
+            assert_eq!(v["empty"], true);
+        }
+    }
+
+    #[test]
+    fn sql_schema_and_query_enforce_readonly_bounds_auth_frozen_and_timeout() {
+        let dir = ScratchDir::new("saniwalens-web", "sql-api");
+        let state_home = dir.join("state");
+        std::fs::create_dir_all(state_home.join("saniwalens")).unwrap();
+        let db = state_home.join("saniwalens/saniwalens.db");
+        seed_synthetic_store(&db);
+
+        let mut state = test_state(Some(&state_home), None, None);
+        state.frozen = true;
+        let token = state.token.to_hex();
+        let origin = "http://127.0.0.1:4567";
+        let t0 = Instant::now();
+
+        // GET /api/sql/schema returns tables and views
+        let schema_resp =
+            handle_request_at(&state, &get_req("/api/sql/schema", "", Some(&token)), t0);
+        assert_eq!(schema_resp.status, 200);
+        let schema_json: serde_json::Value = serde_json::from_slice(&schema_resp.body).unwrap();
+        assert_eq!(schema_json["harness"], "claude");
+        assert_eq!(schema_json["store_exists"], true);
+        let objects = schema_json["objects"].as_array().unwrap();
+        assert!(
+            objects
+                .iter()
+                .any(|o| o["name"] == "sessions" && o["type"] == "table")
+        );
+        assert!(
+            objects
+                .iter()
+                .any(|o| o["name"] == "tool_errors" && o["type"] == "view")
+        );
+
+        // Unanalyzed switchable harness schema -> 200 store_exists: false, objects: []
+        let oc_schema = handle_request_at(
+            &state,
+            &get_req("/api/sql/schema", "harness=opencode", Some(&token)),
+            t0,
+        );
+        assert_eq!(oc_schema.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&oc_schema.body).unwrap(),
+            serde_json::json!({ "harness": "opencode", "store_exists": false, "objects": [] })
+        );
+
+        // Missing token -> 401; missing Origin -> 403; GET /api/sql -> 405
+        let ok_body = serde_json::to_vec(&serde_json::json!({
+            "query": "SELECT id FROM sessions ORDER BY id"
+        }))
+        .unwrap();
+        assert_eq!(
+            handle_request_at(&state, &post_sql_req(&ok_body, Some(origin), None), t0).status,
+            401
+        );
+        assert_eq!(
+            handle_request_at(&state, &post_sql_req(&ok_body, None, Some(&token)), t0).status,
+            403
+        );
+        assert_eq!(
+            handle_request_at(&state, &get_req("/api/sql", "", Some(&token)), t0).status,
+            405
+        );
+
+        // Valid SELECT works even under --frozen!
+        let ok_resp = handle_request_at(
+            &state,
+            &post_sql_req(&ok_body, Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(ok_resp.status, 200);
+        let ok_json: serde_json::Value = serde_json::from_slice(&ok_resp.body).unwrap();
+        assert_eq!(ok_json["harness"], "claude");
+        assert_eq!(ok_json["columns"], serde_json::json!(["id"]));
+        assert_eq!(ok_json["rows"], serde_json::json!([["s1"], ["s2"]]));
+        assert_eq!(ok_json["row_count"], 2);
+        assert_eq!(ok_json["truncated"], false);
+        assert_eq!(ok_json["limit"], 200);
+        assert!(ok_json["elapsed_ms"].is_u64());
+
+        // Limit truncation at 1
+        let trunc_body = serde_json::to_vec(&serde_json::json!({
+            "query": "SELECT id FROM sessions ORDER BY id",
+            "limit": 1
+        }))
+        .unwrap();
+        let trunc_json: serde_json::Value = serde_json::from_slice(
+            &handle_request_at(
+                &state,
+                &post_sql_req(&trunc_body, Some(origin), Some(&token)),
+                t0,
+            )
+            .body,
+        )
+        .unwrap();
+        assert_eq!(trunc_json["truncated"], true);
+        assert_eq!(trunc_json["row_count"], 1);
+        assert_eq!(trunc_json["limit"], 1);
+
+        // Invalid limit (0, 5001) and empty query -> 400
+        for (payload, expected_code) in [
+            (serde_json::json!({ "query": "   " }), "empty_query"),
+            (
+                serde_json::json!({ "query": "SELECT 1", "limit": 0 }),
+                "invalid_limit",
+            ),
+            (
+                serde_json::json!({ "query": "SELECT 1", "limit": 5001 }),
+                "invalid_limit",
+            ),
+        ] {
+            let body = serde_json::to_vec(&payload).unwrap();
+            let r = handle_request_at(&state, &post_sql_req(&body, Some(origin), Some(&token)), t0);
+            assert_eq!(r.status, 400, "payload={payload}");
+            let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert_eq!(v["error"]["code"], expected_code);
+        }
+
+        // Unanalyzed secondary harness on POST /api/sql -> 404 store_not_found
+        let missing_body = serde_json::to_vec(&serde_json::json!({
+            "query": "SELECT 1",
+            "harness": "opencode"
+        }))
+        .unwrap();
+        let missing_resp = handle_request_at(
+            &state,
+            &post_sql_req(&missing_body, Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(missing_resp.status, 404);
+        let missing_json: serde_json::Value = serde_json::from_slice(&missing_resp.body).unwrap();
+        assert_eq!(missing_json["error"]["code"], "store_not_found");
+
+        // Mutating / multi-statement / ATTACH / PRAGMA write -> 400 sql_error without leaking paths
+        for sql in [
+            "DELETE FROM events",
+            "INSERT INTO sessions (id, project, slug, root, source_path, started_at) VALUES ('x', 'p', 'p', '', '/tmp/x', '')",
+            "UPDATE sessions SET project = 'evil'",
+            "DROP TABLE sessions",
+            "PRAGMA user_version = 1",
+            "ATTACH DATABASE '/Users/alice/secret.db' AS evil",
+            "SELECT 1; DROP TABLE events",
+            "SELECT * FROM nonexistent_table",
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({ "query": sql })).unwrap();
+            let r = handle_request_at(&state, &post_sql_req(&body, Some(origin), Some(&token)), t0);
+            assert_eq!(r.status, 400, "sql={sql}");
+            let txt = String::from_utf8(r.body).unwrap();
+            assert!(!txt.contains("/Users/alice"), "{txt}");
+            assert!(!txt.contains("saniwalens.db"), "{txt}");
+            let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+            assert_eq!(v["error"]["code"], "sql_error");
+        }
+
+        // Verify DB rows remained untouched after all rejected queries
+        let count_body = serde_json::to_vec(&serde_json::json!({
+            "query": "SELECT COUNT(*) FROM events"
+        }))
+        .unwrap();
+        let count_json: serde_json::Value = serde_json::from_slice(
+            &handle_request_at(
+                &state,
+                &post_sql_req(&count_body, Some(origin), Some(&token)),
+                t0,
+            )
+            .body,
+        )
+        .unwrap();
+        assert_eq!(count_json["rows"], serde_json::json!([[7]]));
+
+        // Recursive CTE timeout -> 408 query_timeout
+        let cte_body = serde_json::to_vec(&serde_json::json!({
+            "query": "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) SELECT COUNT(*) FROM cnt"
+        }))
+        .unwrap();
+        let timeout_resp = super::handle_sql_with_timeout(
+            &state,
+            &post_sql_req(&cte_body, Some(origin), Some(&token)),
+            Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert_eq!(timeout_resp.status_code(), 408);
+        assert_eq!(timeout_resp.error_code(), "query_timeout");
+
+        // Explicit --db lock rejects ?harness=opencode on GET /api/sql/schema and POST /api/sql with 409
+        let locked_state = test_state(None, None, Some(db));
+        let locked_token = locked_state.token.to_hex();
+        assert_eq!(
+            handle_request_at(
+                &locked_state,
+                &get_req("/api/sql/schema", "harness=opencode", Some(&locked_token)),
+                t0
+            )
+            .status,
+            409
+        );
+        assert_eq!(
+            handle_request_at(
+                &locked_state,
+                &post_sql_req(&missing_body, Some(origin), Some(&locked_token)),
+                t0
+            )
+            .status,
+            409
+        );
     }
 }

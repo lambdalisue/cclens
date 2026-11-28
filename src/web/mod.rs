@@ -151,15 +151,29 @@ fn route_request(
         if !authorized {
             return Err(WebError::Unauthorized);
         }
+        if req.path == "/api/sql" {
+            if req.method != Method::Post {
+                return Err(WebError::MethodNotAllowed);
+            }
+            return api::handle_sql(state, req);
+        }
         if !req.method.is_safe_read() {
             return Err(WebError::MethodNotAllowed);
         }
         let resp = match req.path {
             "/api/meta" => api::handle_meta(state, req)?,
+            "/api/sql/schema" => api::handle_sql_schema(state, req)?,
             "/api/views/doctor" => api::handle_doctor(state, req, now_epoch_secs)?,
             "/api/views/overhead" => api::handle_overhead(state, req, now_epoch_secs)?,
             "/api/views/waste" => api::handle_waste(state, req, now_epoch_secs)?,
             "/api/views/inventory" => api::handle_inventory(state, req, now_epoch_secs)?,
+            "/api/views/failures" => api::handle_failures(state, req, now_epoch_secs)?,
+            "/api/views/stuck" => api::handle_stuck(state, req, now_epoch_secs)?,
+            "/api/views/trend" => api::handle_trend(state, req, now_epoch_secs)?,
+            "/api/views/usage" => api::handle_usage(state, req, now_epoch_secs)?,
+            "/api/views/models" => api::handle_models(state, req, now_epoch_secs)?,
+            "/api/views/sessions" => api::handle_sessions(state, req, now_epoch_secs)?,
+            "/api/views/prompts" => api::handle_prompts(state, req, now_epoch_secs)?,
             _ => return Err(WebError::NotFound),
         };
         return Ok(resp);

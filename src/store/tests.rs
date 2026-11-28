@@ -223,6 +223,106 @@ fn limited_queries_report_truncation_at_the_boundary() {
 }
 
 #[test]
+fn schema_objects_lists_tables_and_views_without_sqlite_internals() {
+    let dir = crate::scratch::ScratchDir::new("saniwalens-store-schema", "objects");
+    let db = dir.join("store.db");
+    drop(Store::open(&db, OpenMode::ReadWrite).unwrap());
+    let ro = Store::open(&db, OpenMode::ReadOnly).unwrap();
+    let objects = ro.schema_objects().unwrap();
+    let names: Vec<(&str, &str)> = objects
+        .iter()
+        .map(|o| (o.object_type.as_str(), o.name.as_str()))
+        .collect();
+    assert!(names.contains(&("table", "sessions")), "{names:?}");
+    assert!(names.contains(&("table", "events")), "{names:?}");
+    assert!(names.contains(&("view", "tool_errors")), "{names:?}");
+    assert!(
+        objects.iter().all(|o| !o.name.starts_with("sqlite_")),
+        "{objects:?}"
+    );
+    assert!(objects.iter().all(|o| !o.sql.is_empty()), "{objects:?}");
+}
+
+#[test]
+fn query_json_readonly_bounded_enforces_single_readonly_statement_and_timeout() {
+    let dir = crate::scratch::ScratchDir::new("saniwalens-store-ro-sql", "safety");
+    let db = dir.join("store.db");
+    {
+        let mut rw = Store::open(&db, OpenMode::ReadWrite).unwrap();
+        for id in ["s1", "s2", "s3"] {
+            rw.ingest(IngestBatch::new(&session(id), &[], &[])).unwrap();
+        }
+    }
+    let ro = Store::open(&db, OpenMode::ReadOnly).unwrap();
+    let timeout = std::time::Duration::from_secs(5);
+
+    // Valid SELECT with truncation at max_rows and trailing semicolon tolerance.
+    let (cols, rows, truncated) = ro
+        .query_json_readonly_bounded("SELECT id FROM sessions ORDER BY id;", 2, timeout)
+        .unwrap();
+    assert_eq!(cols, vec!["id"]);
+    assert!(truncated);
+    assert_eq!(
+        rows,
+        vec![vec![serde_json::json!("s1")], vec![serde_json::json!("s2")]]
+    );
+
+    // Semicolon inside string literal or comment is allowed.
+    let (_, lit_rows, lit_trunc) = ro
+        .query_json_readonly_bounded("SELECT ';' AS semi -- ; comment\n", 10, timeout)
+        .unwrap();
+    assert!(!lit_trunc);
+    assert_eq!(lit_rows, vec![vec![serde_json::json!(";")]]);
+
+    // Mutating / multi-statement / pragma-write / attach queries must fail cleanly.
+    for bad in [
+        "DELETE FROM sessions",
+        "INSERT INTO sessions (id, project, slug, root, source_path, started_at) VALUES ('x', 'p', 'p', '', '/tmp/x', '')",
+        "UPDATE sessions SET project = 'hacked'",
+        "DROP TABLE sessions",
+        "PRAGMA user_version = 1",
+        "PRAGMA query_only = OFF",
+        "ATTACH DATABASE ':memory:' AS extra",
+        "SELECT 1; DROP TABLE events",
+        "SELECT 1; SELECT 2",
+        "EXPLAIN DELETE FROM sessions",
+    ] {
+        let err = ro
+            .query_json_readonly_bounded(bad, 10, timeout)
+            .expect_err(&format!("expected rejection for {bad}"));
+        assert!(
+            matches!(err, SqlQueryError::ReadOnlyViolation(_)),
+            "expected ReadOnlyViolation for {bad}, got {err:?}"
+        );
+    }
+
+    // Syntax error returns InvalidOrFailed.
+    let syn_err = ro
+        .query_json_readonly_bounded("SELECT FROM", 10, timeout)
+        .unwrap_err();
+    assert!(
+        matches!(syn_err, SqlQueryError::InvalidOrFailed(_)),
+        "expected InvalidOrFailed, got {syn_err:?}"
+    );
+
+    // Runaway recursive CTE aborts with Timeout.
+    let cte_err = ro
+        .query_json_readonly_bounded(
+            "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt) SELECT COUNT(*) FROM cnt",
+            10,
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap_err();
+    assert_eq!(cte_err, SqlQueryError::Timeout);
+
+    // Verify database state is completely unchanged.
+    let (_, check_rows, _) = ro
+        .query_json_readonly_bounded("SELECT COUNT(*) FROM sessions", 10, timeout)
+        .unwrap();
+    assert_eq!(check_rows, vec![vec![serde_json::json!(3)]]);
+}
+
+#[test]
 fn file_read_targets_saturate_at_the_limit() {
     // The never-fires evidence fetch is bounded like the briefing
     // readers: exactly-at-limit is the complete head of the same ordered

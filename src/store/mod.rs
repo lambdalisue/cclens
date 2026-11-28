@@ -322,6 +322,40 @@ pub struct EventCost {
     pub duration_sec: f64,
 }
 
+/// A table or view entry returned by [`Store::schema_objects`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SchemaObject {
+    #[serde(rename = "type")]
+    pub object_type: String,
+    pub name: String,
+    pub sql: String,
+}
+
+/// Typed result tuple for bounded JSON SQL queries: `(columns, rows, truncated)`.
+pub type JsonQueryResult = (Vec<String>, Vec<Vec<serde_json::Value>>, bool);
+
+/// Typed failure returned by [`Store::query_json_readonly_bounded`] so Web/CLI
+/// callers can distinguish read-only violations and syntax failures (`400`)
+/// from query timeouts (`408`) without string-matching `anyhow::Error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SqlQueryError {
+    ReadOnlyViolation(String),
+    InvalidOrFailed(String),
+    Timeout,
+}
+
+impl std::fmt::Display for SqlQueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReadOnlyViolation(msg) => write!(f, "read-only violation: {msg}"),
+            Self::InvalidOrFailed(msg) => f.write_str(msg),
+            Self::Timeout => f.write_str("query timed out"),
+        }
+    }
+}
+
+impl std::error::Error for SqlQueryError {}
+
 /// What opening a store is allowed to do — the guarantees that used to be
 /// spread across `open` / `open_readonly` names are now one open path with a
 /// typed mode (`docs/specs/storage.md`).
@@ -576,45 +610,79 @@ impl Store {
     /// reals stay numbers, NULL stays null, so a consumer never re-parses
     /// strings.
     pub fn query_json(&self, sql: &str) -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>)> {
-        let mut stmt = self.conn.prepare(sql)?;
-        let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
-        let ncol = columns.len();
-        let rows = stmt
-            .query_map([], |row| {
-                (0..ncol)
-                    .map(|i| Ok(value_to_json(row.get_ref(i)?)))
-                    .collect::<rusqlite::Result<Vec<_>>>()
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let stmt = self.conn.prepare(sql)?;
+        let (columns, rows, _) = collect_json_rows(stmt, None)?;
         Ok((columns, rows))
     }
 
     /// Like [`Store::query_limited`], but with SQLite's types preserved as
     /// JSON values. The machine contract keeps its bare-array shape; the
     /// truncation flag rides stderr beside it, like the table path.
-    pub fn query_json_limited(
+    pub fn query_json_limited(&self, sql: &str, limit: Option<usize>) -> Result<JsonQueryResult> {
+        let stmt = self.conn.prepare(sql)?;
+        Ok(collect_json_rows(stmt, limit)?)
+    }
+
+    /// List user tables and views from `sqlite_master` (`sqlite_*` internals excluded).
+    pub fn schema_objects(&self) -> Result<Vec<SchemaObject>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT type, name, COALESCE(sql, '')
+             FROM sqlite_master
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'
+             ORDER BY type, name",
+        )?;
+        let objects = stmt
+            .query_map([], |row| {
+                Ok(SchemaObject {
+                    object_type: row.get(0)?,
+                    name: row.get(1)?,
+                    sql: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(objects)
+    }
+
+    /// Execute a single read-only SQL query with bounded row materialization
+    /// and a wall-clock progress timeout.
+    ///
+    /// Defense in depth: validates a single SQL statement upfront, enables
+    /// `PRAGMA query_only = ON`, installs a strict read-only SQLite authorizer
+    /// allowlist, verifies `stmt.readonly()`, and aborts runaway execution via
+    /// `progress_handler` once `timeout` elapses.
+    pub fn query_json_readonly_bounded(
         &self,
         sql: &str,
-        limit: Option<usize>,
-    ) -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>, bool)> {
-        let mut stmt = self.conn.prepare(sql)?;
-        let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
-        let ncol = columns.len();
-        let take = limit.map_or(usize::MAX, |n| n.saturating_add(1));
-        let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
-        let mut mapped = stmt.query_map([], |row| {
-            (0..ncol)
-                .map(|i| Ok(value_to_json(row.get_ref(i)?)))
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })?;
-        for row in mapped.by_ref().take(take) {
-            rows.push(row?);
+        max_rows: usize,
+        timeout: std::time::Duration,
+    ) -> std::result::Result<JsonQueryResult, SqlQueryError> {
+        validate_single_statement(sql)?;
+
+        let prev_query_only: i64 = self
+            .conn
+            .query_row("PRAGMA query_only", [], |row| row.get(0))
+            .map_err(map_sqlite_query_error)?;
+        self.conn
+            .execute_batch("PRAGMA query_only = ON;")
+            .map_err(map_sqlite_query_error)?;
+
+        let _guard = ReadonlyHookGuard {
+            conn: &self.conn,
+            restore_query_only: prev_query_only == 0,
+        };
+
+        self.conn.authorizer(Some(readonly_authorizer));
+        let deadline = std::time::Instant::now() + timeout;
+        self.conn
+            .progress_handler(10_000, Some(move || std::time::Instant::now() >= deadline));
+
+        let stmt = self.conn.prepare(sql).map_err(map_sqlite_query_error)?;
+        if !stmt.readonly() {
+            return Err(SqlQueryError::ReadOnlyViolation(
+                "statement is not read-only".to_string(),
+            ));
         }
-        let truncated = limit.is_some_and(|n| rows.len() > n);
-        if truncated {
-            rows.pop();
-        }
-        Ok((columns, rows, truncated))
+        collect_json_rows(stmt, Some(max_rows)).map_err(map_sqlite_query_error)
     }
 
     fn from_connection(mut conn: Connection) -> Result<Self> {
@@ -1752,6 +1820,189 @@ fn value_to_json(v: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
         ValueRef::Text(t) => serde_json::json!(String::from_utf8_lossy(t)),
         ValueRef::Blob(_) => serde_json::json!("<blob>"),
     }
+}
+
+fn collect_json_rows(
+    mut stmt: rusqlite::Statement<'_>,
+    limit: Option<usize>,
+) -> rusqlite::Result<JsonQueryResult> {
+    let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+    let ncol = columns.len();
+    let take = limit.map_or(usize::MAX, |n| n.saturating_add(1));
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut mapped = stmt.query_map([], |row| {
+        (0..ncol)
+            .map(|i| Ok(value_to_json(row.get_ref(i)?)))
+            .collect::<rusqlite::Result<Vec<_>>>()
+    })?;
+    for row in mapped.by_ref().take(take) {
+        rows.push(row?);
+    }
+    let truncated = limit.is_some_and(|n| rows.len() > n);
+    if truncated {
+        rows.pop();
+    }
+    Ok((columns, rows, truncated))
+}
+
+struct ReadonlyHookGuard<'a> {
+    conn: &'a Connection,
+    restore_query_only: bool,
+}
+
+impl Drop for ReadonlyHookGuard<'_> {
+    fn drop(&mut self) {
+        self.conn.progress_handler(0, None::<fn() -> bool>);
+        self.conn.authorizer(
+            None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+        );
+        if self.restore_query_only {
+            let _ = self.conn.execute_batch("PRAGMA query_only = OFF;");
+        }
+    }
+}
+
+fn readonly_authorizer(ctx: rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    match ctx.action {
+        AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => {
+            Authorization::Allow
+        }
+        AuthAction::Function { function_name } => {
+            if matches!(
+                function_name.to_ascii_lowercase().as_str(),
+                "load_extension" | "fts3_tokenizer" | "edit" | "readfile" | "writefile"
+            ) {
+                Authorization::Deny
+            } else {
+                Authorization::Allow
+            }
+        }
+        AuthAction::Pragma { pragma_name, .. } => {
+            if matches!(
+                pragma_name.to_ascii_lowercase().as_str(),
+                "table_info"
+                    | "table_xinfo"
+                    | "table_list"
+                    | "index_list"
+                    | "index_info"
+                    | "database_list"
+            ) {
+                Authorization::Allow
+            } else {
+                Authorization::Deny
+            }
+        }
+        _ => Authorization::Deny,
+    }
+}
+
+fn map_sqlite_query_error(err: rusqlite::Error) -> SqlQueryError {
+    use rusqlite::ErrorCode;
+    match &err {
+        rusqlite::Error::SqliteFailure(ffi_err, _) => match ffi_err.code {
+            ErrorCode::OperationInterrupted => SqlQueryError::Timeout,
+            ErrorCode::ReadOnly | ErrorCode::AuthorizationForStatementDenied => {
+                SqlQueryError::ReadOnlyViolation(err.to_string())
+            }
+            _ => SqlQueryError::InvalidOrFailed(err.to_string()),
+        },
+        rusqlite::Error::InvalidQuery | rusqlite::Error::MultipleStatement => {
+            SqlQueryError::ReadOnlyViolation(err.to_string())
+        }
+        _ => SqlQueryError::InvalidOrFailed(err.to_string()),
+    }
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes.get(i..i + 2) == Some(b"--") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes.get(i..i + 2) == Some(b"/*") {
+            i += 2;
+            while i + 1 < bytes.len() && bytes.get(i..i + 2) != Some(b"*/") {
+                i += 1;
+            }
+            i = if i + 1 < bytes.len() {
+                i + 2
+            } else {
+                bytes.len()
+            };
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn validate_single_statement(sql: &str) -> std::result::Result<(), SqlQueryError> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut has_token = false;
+    while i < bytes.len() {
+        let next = skip_ws_and_comments(bytes, i);
+        if next != i {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let quote = bytes[i];
+                has_token = true;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == quote {
+                        i += 1;
+                        if bytes.get(i) == Some(&quote) {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'[' => {
+                has_token = true;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b']' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b';' => {
+                if !has_token {
+                    return Err(SqlQueryError::InvalidOrFailed(
+                        "SQL query contains no executable statement".to_string(),
+                    ));
+                }
+                let trailing = skip_ws_and_comments(bytes, i + 1);
+                if trailing < bytes.len() {
+                    return Err(SqlQueryError::ReadOnlyViolation(
+                        "multiple SQL statements are not allowed".to_string(),
+                    ));
+                }
+                return Ok(());
+            }
+            _ => {
+                has_token = true;
+                i += 1;
+            }
+        }
+    }
+    if !has_token {
+        return Err(SqlQueryError::InvalidOrFailed(
+            "SQL query contains no executable statement".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Stringify a SQLite cell for the generic `query` surface.

@@ -118,12 +118,12 @@ The report layer is laid out as:
   delegates in one arm to `crate::web::run_web` so the shell stays within its
   line budget).
 - `cli/views/`: one file per view. `cli/views/guide.rs` (the interactive entry),
-  `cli/views/trend.rs` (the trend view and the one typed payload both its table
-  and JSON derive from), `cli/views/doctor.rs`, `cli/views/overhead.rs`,
-  `cli/views/waste.rs`, `cli/views/inventory.rs` (each owning the typed
-  `Serialize` payload shared by CLI `--format json` and `saniwalens web`),
-  `cli/views/models.rs` (the per-model cost split), and `cli/views/sessions.rs`
-  (the per-session cost shape).
+  and the eleven report views — `cli/views/doctor.rs`, `cli/views/overhead.rs`,
+  `cli/views/waste.rs`, `cli/views/inventory.rs`, `cli/views/failures.rs`,
+  `cli/views/stuck.rs`, `cli/views/trend.rs`, `cli/views/usage.rs`,
+  `cli/views/models.rs`, `cli/views/sessions.rs`, and `cli/views/prompts.rs` —
+  each owning the typed `Serialize` payload shared by CLI `--format json` and
+  `saniwalens web`.
 - `cli/window.rs`: the windowed flag surface every view shares: the period flags
   declared once as clap arg groups, the `--format` values each view accepts,
   the shared `WindowMeta` payload struct, and the windowed session-open dispatch
@@ -144,11 +144,14 @@ behind `RawRequest` / `RawResponse` and never holds an open `Store` (which wraps
   `RawRequest`/`RawResponse`, `WebError`, security headers, 256-bit
   `SessionToken` + one-time exchange + `Host`/`Origin` guards, and
   percent-decoded query parsing.
-- `src/web/api.rs`: `/api/auth/exchange`, `/api/meta`, and `/api/views/*`
-  handlers, each opening `Store` with `OpenMode::ReadOnly` per request and
-  reusing the typed payloads in `src/cli/views/`.
-- `src/web/assets.rs` and `src/web/assets/`: embedded zero-build ES modules and
-  inline SVG dashboard (`include_str!`), plus opt-in `SANIWALENS_WEB_DEV_DIR`.
+- `src/web/api.rs`: `/api/auth/exchange`, `/api/meta`, all eleven
+  `/api/views/*` handlers, `GET /api/sql/schema`, and read-only `POST /api/sql`,
+  each opening `Store` with `OpenMode::ReadOnly` per request and reusing the
+  typed payloads in `src/cli/views/`.
+- `src/web/assets.rs` and `src/web/assets/`: embedded zero-build ES modules
+  (`index.html`, `styles.css`, `app.js`, `api.js`, `i18n.js`, `charts.js`,
+  `charts_extra.js`, `views.js`, `views_extra.js`, `export.js`) and inline SVG
+  dashboard (`include_str!`), plus opt-in `SANIWALENS_WEB_DEV_DIR`.
 - `src/web/server.rs`: the thin `tiny_http` adapter, bounded worker pool,
   `ServerHandle`, and `run_web` entrypoint (`tiny_http` stays strictly confined
   here).

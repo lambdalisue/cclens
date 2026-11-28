@@ -177,3 +177,92 @@ export function fetchInventory(filter, signal) {
     signal,
   );
 }
+
+export function fetchFailures(filter, signal) {
+  return apiGet(
+    "/api/views/failures",
+    { harness: filter.harness, scope: filter.scope, ...windowParams(filter) },
+    signal,
+  );
+}
+
+export function fetchStuck(filter, signal) {
+  return apiGet(
+    "/api/views/stuck",
+    { harness: filter.harness, ...windowParams(filter) },
+    signal,
+  );
+}
+
+export function fetchTrend(filter, signal) {
+  return apiGet(
+    "/api/views/trend",
+    { harness: filter.harness, ...windowParams(filter) },
+    signal,
+  );
+}
+
+/** `by` is "" (per-skill) or one of year|month|week|day|hour. */
+export function fetchUsage(filter, by, signal) {
+  return apiGet(
+    "/api/views/usage",
+    { harness: filter.harness, by: by || "", ...windowParams(filter) },
+    signal,
+  );
+}
+
+export function fetchModels(filter, signal) {
+  return apiGet(
+    "/api/views/models",
+    { harness: filter.harness, ...windowParams(filter) },
+    signal,
+  );
+}
+
+/** `sort` is tokens | duration | friction. */
+export function fetchSessions(filter, sort, signal) {
+  return apiGet(
+    "/api/views/sessions",
+    { harness: filter.harness, sort: sort || "tokens", ...windowParams(filter) },
+    signal,
+  );
+}
+
+export function fetchPrompts(filter, signal) {
+  return apiGet(
+    "/api/views/prompts",
+    { harness: filter.harness, ...windowParams(filter) },
+    signal,
+  );
+}
+
+export function fetchSqlSchema(harness, signal) {
+  return apiGet("/api/sql/schema", harness ? { harness } : {}, signal);
+}
+
+/** POST /api/sql: read-only, single statement, bounded rows. */
+export async function runSqlQuery({ query, harness, limit }, signal) {
+  if (!hasSessionToken()) {
+    throw new ApiError(401, "unauthorized", "No active session token");
+  }
+  const body = { query, limit };
+  if (harness) body.harness = harness;
+  const res = await fetch("/api/sql", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Saniwalens-Token": sessionToken,
+    },
+    body: JSON.stringify(body),
+    signal,
+  });
+  const payload = await parseJsonSafe(res);
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearSessionToken();
+    }
+    const errObj = payload && payload.error ? payload.error : {};
+    throw new ApiError(res.status, errObj.code, errObj.message);
+  }
+  return payload;
+}

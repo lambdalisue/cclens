@@ -890,7 +890,8 @@ body {
   cursor: pointer;
 }
 
-.tab-btn[aria-selected="true"] {
+.tab-btn[aria-selected="true"],
+.tab-btn[aria-pressed="true"] {
   background: var(--accent);
   color: var(--on-accent);
 }
@@ -990,4 +991,113 @@ body {
   .map-workspace {
     grid-template-columns: 1fr;
   }
+}
+
+/* ---- Slice 2: primary navigation, tabs, SQL explorer ---- */
+
+.primary-nav {
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border);
+  padding: 0 1rem;
+  overflow-x: auto;
+}
+
+.nav-tablist {
+  display: flex;
+  gap: 0.25rem;
+  max-width: 1200px;
+  margin: 0 auto;
+}
+
+.nav-tab {
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  padding: 0.6rem 0.9rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.nav-tab:hover {
+  color: var(--ink);
+}
+
+.nav-tab[aria-selected="true"] {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+}
+
+.nav-tab:focus-visible,
+.sort-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.sub-heading {
+  margin: 1.1rem 0 0.4rem;
+  font-size: 0.95rem;
+}
+
+.candidate-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  padding: 0.5rem 0.75rem;
+  margin: 0.4rem 0;
+}
+
+.candidate-card summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.sql-layout {
+  display: grid;
+  grid-template-columns: minmax(180px, 260px) 1fr;
+  gap: 1rem;
+}
+
+@media (max-width: 800px) {
+  .sql-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.sql-input {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0.6rem 0;
+  padding: 0.6rem;
+  background: var(--bg-elevated);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: 0.85rem;
+  resize: vertical;
+}
+
+.sql-pre {
+  white-space: pre-wrap;
+  font-size: 0.72rem;
+  color: var(--ink-muted);
+  margin: 0.3rem 0;
+}
+
+.schema-object summary {
+  cursor: pointer;
+  font-size: 0.8rem;
+  padding: 0.15rem 0;
+}
+
+.sort-btn {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
 }

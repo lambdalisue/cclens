@@ -60,6 +60,24 @@ const ASSETS: &[EmbeddedAsset] = &[
         content_type: "application/javascript; charset=utf-8",
         body: include_str!("assets/views.js"),
     },
+    EmbeddedAsset {
+        url_path: "/assets/views_extra.js",
+        file_name: "views_extra.js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_str!("assets/views_extra.js"),
+    },
+    EmbeddedAsset {
+        url_path: "/assets/charts_extra.js",
+        file_name: "charts_extra.js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_str!("assets/charts_extra.js"),
+    },
+    EmbeddedAsset {
+        url_path: "/assets/export.js",
+        file_name: "export.js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_str!("assets/export.js"),
+    },
 ];
 
 /// Decode and validate a static URL path, rejecting path traversal (`..`, `.`),
@@ -174,6 +192,15 @@ mod tests {
             ("/assets/i18n.js", "application/javascript; charset=utf-8"),
             ("/assets/charts.js", "application/javascript; charset=utf-8"),
             ("/assets/views.js", "application/javascript; charset=utf-8"),
+            (
+                "/assets/views_extra.js",
+                "application/javascript; charset=utf-8",
+            ),
+            (
+                "/assets/charts_extra.js",
+                "application/javascript; charset=utf-8",
+            ),
+            ("/assets/export.js", "application/javascript; charset=utf-8"),
         ];
         for (path, mime) in expected {
             let resp = serve_static(&state, path).unwrap_or_else(|e| panic!("failed {path}: {e}"));
@@ -215,6 +242,9 @@ mod tests {
             "/assets/i18n.js",
             "/assets/charts.js",
             "/assets/views.js",
+            "/assets/views_extra.js",
+            "/assets/charts_extra.js",
+            "/assets/export.js",
         ] {
             let body = String::from_utf8(serve_static(&state, path).unwrap().body).unwrap();
             let cleaned = body.replace("http://www.w3.org/2000/svg", "");
@@ -245,6 +275,9 @@ mod tests {
             "/assets/i18n.js",
             "/assets/charts.js",
             "/assets/views.js",
+            "/assets/views_extra.js",
+            "/assets/charts_extra.js",
+            "/assets/export.js",
         ] {
             let body = String::from_utf8(serve_static(&state, path).unwrap().body).unwrap();
             let lower = body.to_ascii_lowercase();
@@ -346,7 +379,14 @@ mod tests {
         }
 
         // Verify every literal `t(lang, "...")` reference across JS modules resolves.
-        for js_path in ["/assets/app.js", "/assets/charts.js", "/assets/views.js"] {
+        for js_path in [
+            "/assets/app.js",
+            "/assets/charts.js",
+            "/assets/views.js",
+            "/assets/views_extra.js",
+            "/assets/charts_extra.js",
+            "/assets/export.js",
+        ] {
             let js_src = String::from_utf8(serve_static(&state, js_path).unwrap().body).unwrap();
             for used_key in extract_literal_t_keys(&js_src) {
                 assert!(

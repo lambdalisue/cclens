@@ -10,7 +10,59 @@ use crate::core::period::TimeRange;
 use crate::core::usage::bundle_models;
 use crate::store::Store;
 
-use super::super::{Align, Format, TableSpec, ViewCtx, empty_in_window, render_view};
+use super::super::{
+    Align, Format, TableSpec, ViewCtx, WindowMeta, empty_in_window, render_view, window_meta,
+};
+
+/// One main-thread model cost row in [`ModelsPayload`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ModelMainRowPayload {
+    pub model: String,
+    pub events: i64,
+    pub out_tokens: u64,
+}
+
+/// One subagent model cost row in [`ModelsPayload`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ModelSubagentRowPayload {
+    pub model: String,
+    pub runs: i64,
+    pub out_tokens: u64,
+}
+
+/// Typed payload for `saniwalens models --format json` and `/api/views/models`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ModelsPayload {
+    pub main: Vec<ModelMainRowPayload>,
+    pub subagents: Vec<ModelSubagentRowPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowMeta>,
+}
+
+/// Assemble the window-filtered per-model cost split payload from the store.
+pub(crate) fn build_models_payload(store: &Store, window: TimeRange) -> Result<ModelsPayload> {
+    let main = bundle_models(store.model_usage_events(window)?)
+        .into_iter()
+        .map(|row| ModelMainRowPayload {
+            model: row.model,
+            events: row.count,
+            out_tokens: row.out_tokens,
+        })
+        .collect();
+    let subagents = bundle_models(store.model_usage_subagents(window)?)
+        .into_iter()
+        .map(|row| ModelSubagentRowPayload {
+            model: row.model,
+            runs: row.count,
+            out_tokens: row.out_tokens,
+        })
+        .collect();
+    Ok(ModelsPayload {
+        main,
+        subagents,
+        window: window_meta(window),
+    })
+}
 
 /// Per-model cost split for one window: main-thread rows (model-attributed
 /// usage events) and subagent rows (runs grouped by their own model).
@@ -23,32 +75,29 @@ pub(crate) fn models(
     window: TimeRange,
     format: Format,
 ) -> Result<()> {
-    let main = bundle_models(store.model_usage_events(window)?);
-    let subs = bundle_models(store.model_usage_subagents(window)?);
-
-    let json = serde_json::json!({
-        "main": main.iter().map(|row| serde_json::json!({
-            "model": row.model,
-            "events": row.count,
-            "out_tokens": row.out_tokens,
-        })).collect::<Vec<_>>(),
-        "subagents": subs.iter().map(|row| serde_json::json!({
-            "model": row.model,
-            "runs": row.count,
-            "out_tokens": row.out_tokens,
-        })).collect::<Vec<_>>(),
-    });
-    let empty_msg = (main.is_empty() && subs.is_empty()).then(|| {
+    let payload = build_models_payload(store, window)?;
+    let json = serde_json::to_value(&payload)?;
+    let empty_msg = (payload.main.is_empty() && payload.subagents.is_empty()).then(|| {
         empty_in_window(
             "no model usage found — run `saniwalens analyze` first",
             window,
         )
     });
-    let total_main: u64 = main.iter().map(|row| row.out_tokens).sum();
-    let total_sub: u64 = subs.iter().map(|row| row.out_tokens).sum();
+    let total_main: u64 = payload.main.iter().map(|row| row.out_tokens).sum();
+    let total_sub: u64 = payload.subagents.iter().map(|row| row.out_tokens).sum();
     let mut combined: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
-    for row in main.iter().chain(subs.iter()) {
-        *combined.entry(row.model.as_str()).or_default() += row.out_tokens;
+    for (model, tokens) in payload
+        .main
+        .iter()
+        .map(|row| (row.model.as_str(), row.out_tokens))
+        .chain(
+            payload
+                .subagents
+                .iter()
+                .map(|row| (row.model.as_str(), row.out_tokens)),
+        )
+    {
+        *combined.entry(model).or_default() += tokens;
     }
     let (top_model, top_tokens) = combined
         .iter()
@@ -62,12 +111,13 @@ pub(crate) fn models(
     let main_table = TableSpec {
         headers: &["model", "events", "out tokens"],
         aligns: &[Align::Left, Align::Right, Align::Right],
-        rows: main
+        rows: payload
+            .main
             .iter()
             .map(|row| {
                 vec![
                     row.model.clone(),
-                    row.count.to_string(),
+                    row.events.to_string(),
                     row.out_tokens.to_string(),
                 ]
             })
@@ -76,12 +126,13 @@ pub(crate) fn models(
     let subs_table = TableSpec {
         headers: &["model", "runs", "out tokens"],
         aligns: &[Align::Left, Align::Right, Align::Right],
-        rows: subs
+        rows: payload
+            .subagents
             .iter()
             .map(|row| {
                 vec![
                     row.model.clone(),
-                    row.count.to_string(),
+                    row.runs.to_string(),
                     row.out_tokens.to_string(),
                 ]
             })
@@ -130,6 +181,25 @@ pub(crate) fn concentration_note(total: u64, top_model: &str, top_tokens: u64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::span::{SessionStart, Source, Span};
+    use crate::core::subagent::SubagentRun;
+    use crate::store::{IngestBatch, SessionMeta};
+
+    fn session(id: &str, start_ms: i64) -> SessionMeta {
+        SessionMeta {
+            id: id.to_string(),
+            project: "demo".to_string(),
+            slug: "demo".to_string(),
+            root: String::new(),
+            source_path: format!("/tmp/{id}.jsonl"),
+            sub_tokens: 0,
+            sub_agent_count: 0,
+            start: Some(SessionStart {
+                timestamp_ms: start_ms,
+                ctx: 9_000,
+            }),
+        }
+    }
 
     #[test]
     fn concentration_fires_at_four_fifths() {
@@ -139,5 +209,126 @@ mod tests {
         );
         assert_eq!(concentration_note(100, "opus", 79), None);
         assert_eq!(concentration_note(0, "opus", 0), None);
+    }
+
+    #[test]
+    fn build_models_payload_empty_and_populated_match_json_contract() {
+        let mut store = Store::in_memory().unwrap();
+        let empty = build_models_payload(&store, TimeRange::ALL).unwrap();
+        assert_eq!(
+            empty,
+            ModelsPayload {
+                main: vec![],
+                subagents: vec![],
+                window: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&empty).unwrap(),
+            serde_json::json!({ "main": [], "subagents": [] })
+        );
+
+        let start_ms = 1_700_000_000_000_i64;
+        let span = |model: Option<&str>, out_tokens: u64, epoch_ms: i64| Span {
+            skill: "commit".to_string(),
+            source: Source::Slash,
+            started_epoch_ms: epoch_ms,
+            duration_sec: 1.0,
+            out_tokens,
+            ctx_growth: 0,
+            ctx_start: 0,
+            ctx_peak: 0,
+            model: model.map(str::to_string),
+            is_trailing: false,
+            spawns: vec![],
+            sub_tokens: 0,
+            sub_agent_count: 0,
+            sub_tokens_estimated: false,
+        };
+        store
+            .ingest(
+                IngestBatch::new(
+                    &session("s1", start_ms),
+                    &[
+                        span(Some("opus"), 100, start_ms + 1_000),
+                        span(None, 20, start_ms + 2_000),
+                        span(Some("sonnet"), 500, 1_800_000_000_000),
+                    ],
+                    &[],
+                )
+                .subagent_runs(&[
+                    SubagentRun {
+                        agent: Some("Explore".to_string()),
+                        agent_id: "e1".to_string(),
+                        run_path: "/tmp/e1.jsonl".to_string(),
+                        tool_use_id: None,
+                        parent_agent_id: None,
+                        spawn_depth: 1,
+                        model: Some("sonnet".to_string()),
+                        prompt_id: None,
+                        out_tokens: 80,
+                        started_epoch_ms: start_ms + 1_000,
+                        root_tool_use_id: None,
+                    },
+                    SubagentRun {
+                        agent: Some("Bash".to_string()),
+                        agent_id: "b1".to_string(),
+                        run_path: "/tmp/b1.jsonl".to_string(),
+                        tool_use_id: None,
+                        parent_agent_id: None,
+                        spawn_depth: 1,
+                        model: None,
+                        prompt_id: None,
+                        out_tokens: 10,
+                        started_epoch_ms: start_ms + 2_000,
+                        root_tool_use_id: None,
+                    },
+                ])
+                .tool_errors(&[(
+                    start_ms + 3_000,
+                    "timeout",
+                    "timed out",
+                    "Bash",
+                    "sleep",
+                )]),
+            )
+            .unwrap();
+
+        let window = TimeRange {
+            start: Some(1_699_900_000),
+            end: Some(1_700_100_000),
+        };
+        let payload = build_models_payload(&store, window).unwrap();
+        assert!(payload.window.is_some());
+        assert_eq!(
+            payload.main,
+            vec![
+                ModelMainRowPayload {
+                    model: "opus".to_string(),
+                    events: 1,
+                    out_tokens: 100,
+                },
+                ModelMainRowPayload {
+                    model: "unknown".to_string(),
+                    events: 1,
+                    out_tokens: 20,
+                },
+            ]
+        );
+        assert_eq!(
+            payload.subagents,
+            vec![
+                ModelSubagentRowPayload {
+                    model: "sonnet".to_string(),
+                    runs: 1,
+                    out_tokens: 80,
+                },
+                ModelSubagentRowPayload {
+                    model: "unknown".to_string(),
+                    runs: 1,
+                    out_tokens: 10,
+                },
+            ]
+        );
     }
 }

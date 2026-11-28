@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 /// subagents spawned by later same-window work, so a per-skill figure
 /// over-counts for skills that do not themselves spawn agents. The exact figure
 /// is the session-level total (`subagent_totals`). See `docs/specs/events.md`.
-#[derive(Debug, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct SkillUsage {
     pub skill: String,
     pub invocations: i64,

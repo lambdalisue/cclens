@@ -51,29 +51,29 @@ Scenario: cleanup 画面で保存済みプランとバックアップを一覧�
 ## 受け入れ基準
 
 ### ジョブ基盤・`analyze` SSE
-- [ ] `POST /api/analyze`（`Origin` + トークン必須）がハーネス単位のインフライト排他（`Mutex<HashSet<Harness>>`）を取得し、`std::thread::spawn` でバックグラウンド実行して `202 Accepted`（`{ "job_id": "..." }`）を返す
-- [ ] 二重起動または `--frozen` 時は `409 Conflict` を返す
-- [ ] `GET /api/jobs/:id/events`（SSE）が以下を満たす:
+- [x] `POST /api/analyze`（`Origin` + トークン必須）がハーネス単位のインフライト排他（`Mutex<HashSet<Harness>>`）を取得し、`std::thread::spawn` でバックグラウンド実行して `202 Accepted`（`{ "job_id": "..." }`）を返す
+- [x] 二重起動または `--frozen` 時は `409 Conflict` を返す
+- [x] `GET /api/jobs/:id/events`（SSE）が以下を満たす:
   - 通常リクエスト用スレッドとは別の **上限付き独立 SSE スレッド（例: 最大 4 接続）** で処理され、SSE 接続中も通常 API がブロックされない
   - `mpsc::Receiver::recv_timeout(250ms)` で共有 `Arc<AtomicBool>` シャットダウンフラグを監視し、`SIGINT`/`SIGTERM` 時に即座に `Ok(0)`（EOF）を返してプロセスがハングせず終了する
   - 認証は `fetch` ストリーミング + `X-Saniwalens-Token` ヘッダで行い、クエリ文字列に長期セッショントークンを載せない
   - 完了済みジョブ履歴は上限件数（例: 直近 32 件）で古いものから破棄しメモリリークを防ぐ
-- [ ] `analyze` 実行中に別スレッドから Read API（`OpenMode::ReadOnly`）を呼んでもパニックやデッドロックが起きない
+- [x] `analyze` 実行中に別スレッドから Read API（`OpenMode::ReadOnly`）を呼んでもパニックやデッドロックが起きない
 
 ### `config.toml` GUI 編集
-- [ ] `src/cli/views/guide.rs` の安全な TOML upsert ロジックを共有モジュールへ抽出し、CLI guide と Web API が同じ実装を使う（既存 `guide_flow.rs` テストはバイト同一維持）
-- [ ] `GET /api/config` が現在の `config.toml` 内容（存在有無、解決済み `default_harness`, `language`, `profiles`, パス）を返す
-- [ ] `POST /api/config`（`Origin` + トークン必須）がバリデーション（既知ハーネス・既知言語・妥当なプロファイル名・パストラバーサル/制御文字拒否）の上で書き込み、既存コメントと未知キーを保持する
-- [ ] ヘッダーの言語トグルから「この言語を既定として保存」を 1 クリックで行える
+- [x] `src/cli/views/guide.rs` の安全な TOML upsert ロジックを共有モジュールへ抽出し、CLI guide と Web API が同じ実装を使う（既存 `guide_flow.rs` テストはバイト同一維持）
+- [x] `GET /api/config` が現在の `config.toml` 内容（存在有無、解決済み `default_harness`, `language`, `profiles`, パス）を返す
+- [x] `POST /api/config`（`Origin` + トークン必須）がバリデーション（既知ハーネス・既知言語・妥当なプロファイル名・パストラバーサル/制御文字拒否）の上で書き込み、既存コメントと未知キーを保持する
+- [x] ヘッダーの言語トグルから「この言語を既定として保存」を 1 クリックで行える
 
 ### `cleanup` 管理
-- [ ] `GET /api/cleanup` が `src/cli/cleanup.rs` の一覧ロジックを流用して `plans` / `backups` の世代一覧（ファイル名、サイズ、更新日時、合計容量）を返す
-- [ ] `POST /api/cleanup`（`Origin` + トークン必須、ボディ `{ "keep": N, "dry_run": bool }`）が `select_victims` と `is_within` を使って対象を判定・削除し、`dry_run: true` で削除前プレビューを返す
-- [ ] `--frozen` 時は `POST /api/cleanup` を許可するか拒否するかを明確に仕様化し（推奨: 破壊的操作のため `--frozen` 時は `409 Conflict`）、テストで固定する
+- [x] `GET /api/cleanup` が `src/cli/cleanup.rs` の一覧ロジックを流用して `plans` / `backups` の世代一覧（ファイル名、サイズ、更新日時、合計容量）を返す
+- [x] `POST /api/cleanup`（`Origin` + トークン必須、ボディ `{ "keep": N, "dry_run": bool }`）が `select_victims` と `is_within` を使って対象を判定・削除し、`dry_run: true` で削除前プレビューを返す
+- [x] `--frozen` 時は `POST /api/cleanup` を許可するか拒否するかを明確に仕様化し（推奨: 破壊的操作のため `--frozen` 時は `409 Conflict`）、テストで固定する
 
 ### 品質・ゲート
-- [ ] すべての `POST` エンドポイントで `Origin` 検証・トークン検証・`64 KiB` ボディ上限が強制される
-- [ ] `docs/specs/web.md` を更新し、`tests/prose_reference_gate.rs` を通す
+- [x] すべての `POST` エンドポイントで `Origin` 検証・トークン検証・`64 KiB` ボディ上限が強制される
+- [x] `docs/specs/web.md` を更新し、`tests/prose_reference_gate.rs` を通す
 - [ ] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check` がすべて green
 
 ## テスト戦略（t_wada スタイル Outside-In）

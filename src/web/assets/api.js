@@ -21,6 +21,43 @@ export function hasSessionToken() {
   return typeof sessionToken === "string" && sessionToken.length > 0;
 }
 
+/**
+ * The `X-Saniwalens-Token` header for streaming `fetch` calls (SSE) that the
+ * `EventSource` API cannot authenticate: same header as every other `/api/*`
+ * request, so the token never rides the query string.
+ */
+export function tokenHeader() {
+  if (!hasSessionToken()) {
+    throw new ApiError(401, "unauthorized", "No active session token");
+  }
+  return { "X-Saniwalens-Token": sessionToken };
+}
+
+/** POST a JSON body with the session token; mirrors `saveConfig` guards. */
+export async function apiPostJson(path, body, signal) {
+  if (!hasSessionToken()) {
+    throw new ApiError(401, "unauthorized", "No active session token");
+  }
+  const res = await fetch(path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Saniwalens-Token": sessionToken,
+    },
+    body: JSON.stringify(body),
+    signal,
+  });
+  const parsed = await parseJsonSafe(res);
+  if (!res.ok) {
+    if (res.status === 401) {
+      clearSessionToken();
+    }
+    const errObj = parsed && parsed.error ? parsed.error : {};
+    throw new ApiError(res.status, errObj.code, errObj.message);
+  }
+  return parsed;
+}
+
 export function clearSessionToken() {
   sessionToken = null;
 }

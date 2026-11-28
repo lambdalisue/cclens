@@ -18,6 +18,7 @@ import {
   trendRows,
 } from "/assets/charts_extra.js";
 import { formatTokens, harnessCopyMeta, localizeFrictionSuggestion, t } from "/assets/i18n.js";
+import { renderOptimizeTab } from "/assets/optimize.js";
 import { createGlossaryBadge } from "/assets/views.js";
 
 export const SQL_PRESETS = [
@@ -584,6 +585,8 @@ export function renderExtraTab(tab, state, actions) {
       return renderPromptsTab(state);
     case "sql":
       return renderSqlTab(state, actions);
+    case "optimize":
+      return renderOptimizeTab(state, actions);
     default:
       return el("div");
   }

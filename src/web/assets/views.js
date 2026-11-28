@@ -779,7 +779,7 @@ function formatAnalyzedTime(iso) {
 
 /* ---- Primary navigation (ARIA tablist) ---- */
 
-export const NAV_TABS = ["overview", "trend", "friction", "usage", "prompts", "sql"];
+export const NAV_TABS = ["overview", "trend", "friction", "usage", "prompts", "sql", "optimize"];
 
 function renderNav(state, actions) {
   const { lang } = state;
@@ -1071,7 +1071,7 @@ function renderHealthSection({ doctor, overhead, waste, state, actions }) {
   } else {
     const grid = el("div", "story-grid");
     for (const c of cards) {
-      grid.append(renderStoryCard(c, lang));
+      grid.append(renderStoryCard(c, lang, actions, state));
     }
     sec.append(grid);
   }
@@ -1300,7 +1300,7 @@ function buildStoryCards({ doctor, filter, hCopy, lang }) {
   return cards.slice(0, 6);
 }
 
-function renderStoryCard(card, lang) {
+function renderStoryCard(card, lang, actions, state) {
   const elCard = el("article", `story-card severity-${card.severity}`);
 
   const head = el("div", "story-card-head");
@@ -1332,6 +1332,18 @@ function renderStoryCard(card, lang) {
   }
 
   elCard.append(makeCliBox(card.command, lang));
+  // Slice 4 Task 4: one-click handoff from a health finding to the Optimize
+  // tab. Display-only wiring; existing beats/examples/command are untouched.
+  if (actions && typeof actions.onOptimizeOpen === "function") {
+    const scope = (state && state.filter && state.filter.scope) || "";
+    const openBtn = el("button", "btn-secondary opt-open-btn", t(lang, "optimize.open"));
+    openBtn.type = "button";
+    openBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      actions.onOptimizeOpen({ scope });
+    });
+    elCard.append(openBtn);
+  }
   return elCard;
 }
 
@@ -1766,6 +1778,15 @@ function renderExplorerBlock({ items, waste, state, explorerTab, tableFilter, la
   }
 
   toolbar.append(tabs, filters);
+  // Slice 4 Task 4: waste/inventory explorer handoff to the Optimize tab.
+  if (actions && typeof actions.onOptimizeOpen === "function") {
+    const openBtn = el("button", "btn-secondary opt-open-btn", t(lang, "optimize.open"));
+    openBtn.type = "button";
+    openBtn.addEventListener("click", () => actions.onOptimizeOpen({
+      scope: (state && state.filter && state.filter.scope) || "",
+    }));
+    toolbar.append(openBtn);
+  }
   block.append(toolbar);
 
   const renderHeader = () => {

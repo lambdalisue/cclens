@@ -29,6 +29,14 @@ import {
 } from "/assets/api.js";
 import { buildCsv, buildHtmlSnapshot, buildJson, downloadText, snapshotFileName } from "/assets/export.js";
 import { t } from "/assets/i18n.js";
+import {
+  fetchPlanResult,
+  postApply,
+  postBriefing,
+  postRollback,
+  startPlan,
+  subscribePlanEvents,
+} from "/assets/optimize.js";
 import { SQL_PRESETS } from "/assets/views_extra.js";
 import {
   closeGlossaryPopover,
@@ -92,10 +100,119 @@ const state = {
   langSaveMsg: null,
   cleanupOpen: false,
   cleanup: null,
+  optimize: {
+    draft: null,
+    briefing: null,
+    briefingLoading: false,
+    briefingError: null,
+    plan: null,
+    planLoading: false,
+    result: null,
+    resultLoading: false,
+    resultError: null,
+    selected: [],
+    preview: null,
+    previewLoading: false,
+    confirmOpen: false,
+    applying: false,
+    applyError: null,
+    lastApplied: null,
+    history: [],
+    armRollback: null,
+    rollbackBusy: null,
+    rollbackError: null,
+  },
 };
 
 let activeController = null;
 let requestSeq = 0;
+let planStreamController = null;
+
+function apiDetail(err) {
+  if (err && err.message) return err.message;
+  return String(err);
+}
+
+function optimizeDraft() {
+  const saved = state.optimize.draft;
+  if (saved) return saved;
+  return {
+    harness: (state.filter && state.filter.harness) || "",
+    scope: (state.filter && state.filter.scope) || "",
+    language: state.lang,
+  };
+}
+
+function optimizeTarget() {
+  const draft = optimizeDraft();
+  const harness = draft.harness || (state.filter && state.filter.harness) || undefined;
+  const scope = draft.scope || undefined;
+  return { harness, scope, language: draft.language || state.lang };
+}
+
+function optimizeItemsFor(selectedPaths) {
+  const applicable = (state.optimize.result && state.optimize.result.applicable) || [];
+  return applicable
+    .filter((change) => selectedPaths.includes(change.path))
+    .map((change) => {
+      const item = { path: change.path, expected_sha256: change.expected_sha256 };
+      if (change.after_text) {
+        item.new_body = change.after_text;
+      }
+      return item;
+    });
+}
+
+async function runOptimizeBriefing() {
+  const opt = state.optimize;
+  if (opt.briefingLoading) return;
+  opt.briefingLoading = true;
+  opt.briefingError = null;
+  rerender();
+  try {
+    const target = optimizeTarget();
+    opt.briefing = await postBriefing(target);
+    opt.briefingLoading = false;
+  } catch (err) {
+    opt.briefingLoading = false;
+    if (err instanceof ApiError && err.status === 401) {
+      handleError(err);
+      return;
+    }
+    opt.briefingError = apiDetail(err);
+  }
+  rerender();
+}
+
+async function finishPlanStream(jobId, startedAt) {
+  const opt = state.optimize;
+  try {
+    const result = await fetchPlanResult(jobId);
+    opt.result = result;
+    opt.resultError = null;
+    opt.plan = {
+      jobId,
+      status: "done",
+      events: (opt.plan && opt.plan.events) || 0,
+      startedAt,
+      elapsedMs: Date.now() - startedAt,
+      error: null,
+    };
+    const applicable = (result && result.applicable) || [];
+    opt.selected = applicable.map((change) => change.path);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      handleError(err);
+      return;
+    }
+    opt.result = null;
+    opt.resultError = apiDetail(err);
+    if (opt.plan && opt.plan.jobId === jobId) {
+      opt.plan.status = "waiting";
+    }
+  }
+  rerender();
+}
 
 function inferBrowserLanguage() {
   const nav = (navigator.language || "").toLowerCase();
@@ -205,6 +322,7 @@ const TAB_KEYS = {
   usage: ["usage", "models", "sessions"],
   prompts: ["prompts"],
   sql: ["sqlSchema"],
+  optimize: [],
 };
 const SNAPSHOT_KEYS = ["trend", "failures", "stuck", "usage", "models", "sessions", "prompts"];
 
@@ -764,6 +882,241 @@ const actions = {
   },
   onExport() {
     exportSnapshot();
+  },
+  onOptimizeOpen(ctx) {
+    const scope = (ctx && ctx.scope) || (state.filter && state.filter.scope) || "";
+    state.optimize.draft = {
+      harness: (state.filter && state.filter.harness) || "",
+      scope,
+      language: state.lang,
+    };
+    state.optimize.briefing = null;
+    state.optimize.briefingError = null;
+    state.optimize.plan = null;
+    state.optimize.result = null;
+    state.optimize.resultError = null;
+    state.optimize.selected = [];
+    state.optimize.preview = null;
+    state.optimize.applyError = null;
+    state.optimize.lastApplied = null;
+    state.tab = "optimize";
+    state.errorMsg = null;
+    loadTab("optimize");
+    runOptimizeBriefing();
+  },
+  onOptimizeDraftChange(field, value) {
+    if (!state.optimize.draft) {
+      state.optimize.draft = {
+        harness: (state.filter && state.filter.harness) || "",
+        scope: (state.filter && state.filter.scope) || "",
+        language: state.lang,
+      };
+    }
+    state.optimize.draft[field] = value;
+    state.optimize.briefingError = null;
+    rerender();
+  },
+  onOptimizeBriefing() {
+    runOptimizeBriefing();
+  },
+  async onOptimizePlan() {
+    const opt = state.optimize;
+    if (opt.planLoading || (opt.plan && opt.plan.status === "running")) return;
+    if (planStreamController) {
+      planStreamController.abort();
+      planStreamController = null;
+    }
+    opt.planLoading = true;
+    opt.resultError = null;
+    rerender();
+    let accepted = null;
+    try {
+      accepted = await startPlan(optimizeTarget());
+    } catch (err) {
+      opt.planLoading = false;
+      if (err instanceof ApiError && err.status === 401) {
+        handleError(err);
+        return;
+      }
+      opt.plan = { jobId: null, status: "error", events: 0, error: apiDetail(err) };
+      rerender();
+      return;
+    }
+    opt.planLoading = false;
+    const jobId = accepted && accepted.job_id;
+    const startedAt = Date.now();
+    opt.plan = { jobId, status: "running", events: 0, startedAt, elapsedMs: 0, error: null };
+    opt.result = null;
+    opt.selected = [];
+    rerender();
+    const controller = new AbortController();
+    planStreamController = controller;
+    try {
+      await subscribePlanEvents(jobId, {
+        signal: controller.signal,
+        onEvent: () => {
+          if (opt.plan && opt.plan.jobId === jobId && opt.plan.status === "running") {
+            opt.plan.events += 1;
+            opt.plan.elapsedMs = Date.now() - startedAt;
+            rerender();
+          }
+        },
+      });
+      if (planStreamController === controller) planStreamController = null;
+      await finishPlanStream(jobId, startedAt);
+    } catch (err) {
+      if (planStreamController === controller) planStreamController = null;
+      if (err && err.name === "AbortError") {
+        if (opt.plan && opt.plan.jobId === jobId) opt.plan.status = "waiting";
+        rerender();
+        return;
+      }
+      if (err instanceof ApiError && err.status === 401) {
+        handleError(err);
+        return;
+      }
+      if (opt.plan && opt.plan.jobId === jobId) {
+        opt.plan.status = "error";
+        opt.plan.error = apiDetail(err);
+      }
+      rerender();
+    }
+  },
+  onOptimizeCancel() {
+    if (planStreamController) {
+      planStreamController.abort();
+      planStreamController = null;
+    }
+    if (state.optimize.plan && state.optimize.plan.status === "running") {
+      state.optimize.plan.status = "waiting";
+    }
+    rerender();
+  },
+  async onOptimizeFetchResult() {
+    const opt = state.optimize;
+    const jobId = opt.plan && opt.plan.jobId;
+    if (!jobId || opt.resultLoading) return;
+    opt.resultLoading = true;
+    opt.resultError = null;
+    rerender();
+    try {
+      const result = await fetchPlanResult(jobId);
+      opt.result = result;
+      opt.resultError = null;
+      opt.plan.status = "done";
+      opt.selected = ((result && result.applicable) || []).map((change) => change.path);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        opt.resultLoading = false;
+        handleError(err);
+        return;
+      }
+      opt.result = null;
+      opt.resultError = apiDetail(err);
+    }
+    opt.resultLoading = false;
+    rerender();
+  },
+  onOptimizeSelectAll() {
+    const applicable = (state.optimize.result && state.optimize.result.applicable) || [];
+    state.optimize.selected = applicable.map((change) => change.path);
+    rerender();
+  },
+  onOptimizeToggle(path) {
+    const selected = state.optimize.selected || [];
+    state.optimize.selected = selected.includes(path)
+      ? selected.filter((p) => p !== path)
+      : [...selected, path];
+    rerender();
+  },
+  async onOptimizeApplyPreview() {
+    const opt = state.optimize;
+    const items = optimizeItemsFor(opt.selected || []);
+    if (items.length === 0 || opt.previewLoading) return;
+    opt.previewLoading = true;
+    opt.applyError = null;
+    rerender();
+    try {
+      const preview = await postApply({ harness: optimizeTarget().harness, items, dryRun: true });
+      opt.preview = preview;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        opt.previewLoading = false;
+        handleError(err);
+        return;
+      }
+      opt.applyError = apiDetail(err);
+    }
+    opt.previewLoading = false;
+    rerender();
+  },
+  async onOptimizeApplyConfirm() {
+    const opt = state.optimize;
+    const items = optimizeItemsFor(opt.selected || []);
+    if (items.length === 0 || opt.applying) return;
+    opt.applying = true;
+    opt.applyError = null;
+    rerender();
+    try {
+      const outcome = await postApply({ harness: optimizeTarget().harness, items, dryRun: false });
+      opt.applying = false;
+      opt.preview = null;
+      opt.lastApplied = outcome;
+      opt.history = [...(opt.history || []), {
+        generation: outcome.generation,
+        applied: outcome.applied,
+        at: new Date().toISOString(),
+        restored: null,
+      }];
+      opt.selected = [];
+    } catch (err) {
+      opt.applying = false;
+      if (err instanceof ApiError && err.status === 401) {
+        handleError(err);
+        return;
+      }
+      opt.applyError = apiDetail(err);
+    }
+    rerender();
+  },
+  onOptimizeModalClose() {
+    state.optimize.preview = null;
+    rerender();
+  },
+  async onOptimizeRollback(generation) {
+    const opt = state.optimize;
+    if (opt.armRollback !== generation) {
+      opt.armRollback = generation;
+      opt.rollbackError = null;
+      rerender();
+      return;
+    }
+    if (opt.rollbackBusy) return;
+    opt.rollbackBusy = generation;
+    opt.rollbackError = null;
+    rerender();
+    try {
+      const outcome = await postRollback({
+        harness: optimizeTarget().harness,
+        generation,
+        confirmExternal: false,
+      });
+      opt.rollbackBusy = null;
+      opt.armRollback = null;
+      opt.history = (opt.history || []).map((entry) => (
+        entry.generation === generation
+          ? { ...entry, restored: outcome.restored }
+          : entry
+      ));
+    } catch (err) {
+      opt.rollbackBusy = null;
+      if (err instanceof ApiError && err.status === 401) {
+        handleError(err);
+        return;
+      }
+      opt.rollbackError = apiDetail(err);
+    }
+    rerender();
   },
 };
 

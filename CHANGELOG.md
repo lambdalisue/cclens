@@ -8,6 +8,29 @@
 バージョンは [Semantic Versioning](https://semver.org/lang/ja/) に従う。
 各節はタグ間差分単位で記録する（ブランチ差分単位ではない）。
 
+## [Unreleased]
+
+### Added
+
+- `saniwalens web`: ローカル対話型 Web ダッシュボードを追加。単一バイナリ・
+  ビルド不要（Vanilla ES Modules + Inline SVG をバイナリ埋め込み）・
+  外部 CDN ゼロ・完全オフライン。トークン認証（`X-Saniwalens-Token`）+
+  Origin 検証。
+  - Slice 1（MVP）: `doctor` / `overhead` / `waste` / `inventory` の
+    4 ビューを CLI `--format json` と単一ソースの型付きペイロードで表示。
+  - Slice 2: 残り 7 ビュー（`failures` / `stuck` / `trend` / `usage` /
+    `models` / `sessions` / `prompts`）の図解、`sqlite_master` 参照付きの
+    読み取り専用 SQL エクスプローラ（プリセット＋行数上限＋CSV/JSON 出力）、
+    認証トークン非含有の単一 HTML スナップショット書き出し。
+  - Slice 3: ブラウザからの `analyze` 実行（上限付き独立 SSE スレッドで
+    進捗配信、ハーネス単位の二重起動排他・`--frozen` 拒否）、`config.toml`
+    の GUI 編集（既存コメント・未知キー保持、原子書き込み、言語の
+    ワンクリック既定保存）、`cleanup` の世代一覧・プレビュー付き整理。
+  - Slice 4: 最適化ワークフロー（`core::optimize` ブリーフィング表示＋
+    CLI 再現コマンドのコピー、Headless プラン生成の SSE 進捗、行単位
+    Diff ビューアでの項目選択適用、適用前 SHA-256 照合・許可パス境界・
+    `0600` バックアップ世代付きロールバック、`--frozen` 時の破壊操作拒否）。
+
 ## [0.6.9] - 2026-11-22
 
 ### Added

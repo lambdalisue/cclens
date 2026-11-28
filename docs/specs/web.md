@@ -52,7 +52,7 @@ flowchart LR
     raw["transcripts + config"] -->|analyze| db[("SQLite<br/>sessions ・ surfaces ・ events")]
     db --> core["pure core + typed view payloads<br/>(core::* ・ cli/views/* ・ WindowMeta)"]
     core --> cli["cli / tui<br/>(tables ・ markdown ・ json)"]
-    core --> web["web core<br/>(src/web/{mod,api,auth,http,query,assets}.rs)"]
+    core --> web["web core<br/>(src/web/{mod,api,auth,http,jobs,query,assets}.rs)"]
     web <--> http["thin HTTP adapter<br/>(src/web/server.rs / tiny_http)"]
     http <--> browser["local browser<br/>(src/web/assets/* ES modules + SVG)"]
 ```
@@ -114,10 +114,16 @@ server would serialize concurrent reads and block during `analyze`.
   binds to that single store and disables harness switching
   (`harness_switchable: false` in `GET /api/meta`; requests naming another
   harness return `409 Conflict` with error code `harness_locked`).
-- **Write serialization**: Mutating store jobs (`POST /api/analyze`, Slice 3)
-  acquire a per-harness in-flight guard (`Mutex<HashSet<Harness>>`) so only one
-  writer runs per store at a time, using `OpenMode::ReadWrite` on a worker
-  thread while readers continue against SQLite's `busy_timeout`.
+- **Write serialization**: Mutating store jobs (`POST /api/analyze`, Slice 3
+  Task 1 ― Landed) acquire a per-harness in-flight guard
+  (`Mutex<HashSet<Harness>>`) so only one writer runs per store at a time,
+  using `OpenMode::ReadWrite` on a worker thread while readers continue
+  against SQLite's `busy_timeout`. Jobs live in a shared registry
+  (`web/jobs.rs`: at most 32 retained, per-harness exclusion, token-authenticated
+  SSE subscription replaying history then live events) and never hold an open
+  `Store`: the worker snapshots the store path and `projects_dir` (via a
+  short-lived `OpenMode::ReadOnly` open) and runs `Harness::analyze` on its own
+  thread.
 
 ### Error Handling & Response Hygiene
 `src/web/http.rs` defines a dedicated `WebError` enum (implementing `Display` +
@@ -183,12 +189,17 @@ unjustified dependency cost.
     pool (`4` worker threads, queue bound `16`, `200 ms` accept poll interval)
     so one slow query cannot stall others, with `SIGINT`/`SIGTERM` handlers
     installed before printing the launch URL on stderr.
-  - Long-lived SSE streams (`GET /api/jobs/:id/events`, Slice 3+) run on a
-    separate bounded pool (e.g. max 4 concurrent streams) and read from their
-    event channel with a short `recv_timeout` (e.g. 250 ms) that checks
-    `ServerHandle::shutdown_flag()` (`Arc<AtomicBool>`) and yields EOF
-    (`Ok(0)`) on shutdown. This prevents SSE connections from starving regular
-    API requests or hanging process exit.
+  - Long-lived SSE streams (`GET /api/jobs/:id/events`, Slice 3 Task 1 ―
+    Landed) run on a separate bounded pool (max 4 concurrent streams, enforced
+    by the registry; excess streams get `429 Too Many Requests`) and pull one
+    frame at a time from their event channel with a short `recv_timeout`
+    (250 ms) that checks `ServerHandle::shutdown_flag()` (`Arc<AtomicBool>`)
+    and ends the stream on shutdown. This prevents SSE connections from
+    starving regular API requests or hanging process exit. Because
+    `tiny_http`'s `respond` buffers the whole chunked body before flushing,
+    the SSE thread instead takes `into_writer` and frames chunks itself,
+    flushing headers and every event (`text/event-stream`, `no-store`,
+    `X-Accel-Buffering: no`) as they arrive.
 
 ## Security Model
 
@@ -369,9 +380,12 @@ body).
   `authorizer`; requires `Origin` and `X-Saniwalens-Token`, and remains enabled
   under `--frozen`.
 
-### Action Endpoints (Slices 3-4 ― Planned)
-- `POST /api/analyze` + `GET /api/jobs/:id/events` (Slice 3): Trigger
-  incremental `analyze` for the selected harness and stream progress/stats.
+### Action Endpoints (Slice 3 Task 1 ― Landed; rest Planned)
+- `POST /api/analyze` + `GET /api/jobs/:id/events` (Slice 3 Task 1 ― Landed):
+  Trigger incremental `analyze` for the selected harness (`202 Accepted` with
+  `{ "job_id" }`; `409 Conflict` with `already_running` / `frozen_mode` /
+  `harness_locked`) and stream progress/stats as `text/event-stream` frames
+  (token in `X-Saniwalens-Token` header, never in the query).
 - `GET /api/config` & `POST /api/config` (Slice 3): Inspect and update
   `config.toml` (`default_harness`, `language`, `profiles`).
 - `GET /api/cleanup` & `POST /api/cleanup` (Slice 3): List and prune saved
@@ -393,7 +407,7 @@ body).
 
 ## Verification Strategy
 
-- **Unit tests (socket-free via `RawRequest` / `RawResponse` in `src/web/http.rs`, `src/web/auth.rs`, `src/web/query.rs`, `src/web/api.rs`, `src/web/assets.rs`, `src/web/server.rs`)**:
+- **Unit tests (socket-free via `RawRequest` / `RawResponse` in `src/web/http.rs`, `src/web/auth.rs`, `src/web/query.rs`, `src/web/api.rs`, `src/web/assets.rs`, `src/web/server.rs`, `web/jobs.rs`)**:
   `SessionToken` redaction and constant-time verification, one-time exchange
   expiry & replay rejection, `Host`/`Origin` validation, request body cap
   (`413`), percent-decoding & query parameter parsing, `WebError` status
@@ -413,7 +427,12 @@ body).
   `ServerHandle`; plus E2E runs of `saniwalens web --no-open --port 0`
   verifying stderr launch URL + exchange code, `/api/views/doctor`, `--frozen`
   missing-DB non-zero exit, non-frozen auto-refresh, harness switching, and
-  clean `SIGINT` shutdown.
+  clean `SIGINT` shutdown; plus Slice 3 Task 1 coverage: `POST /api/analyze`
+  acceptance (`202` + job id, `409` on double-start / `--frozen` / `--db`
+  lock), SSE progress-before-completion with per-event flush, reads served
+  during an open stream, and sub-second `ServerHandle::shutdown` with a stream
+  open; plus an E2E `POST /api/analyze` → SSE `done` → `/api/views/doctor`
+  reflection loop against synthetic transcripts.
 - **Gates**: `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`,
   `cargo test`, `tests/prose_reference_gate.rs`, `tests/cli_help_golden.rs`,
   `tests/cli_mod_line_budget.rs`, and `cargo deny check`.

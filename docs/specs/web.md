@@ -9,7 +9,7 @@ and guided drill-downs) and lets users act on findings directly from the
 browser.
 
 This specification defines the design intent and contract for `saniwalens web`.
-Code lands in vertical slices (Slices 1-2 are landed; Slices 3-4 are planned
+Code lands in vertical slices (Slices 1-4 are landed; see the roadmap
 below); existing specs (`architecture.md`, `cli.md`, `harness.md`) are updated
 alongside each slice's implementation PR per `.claude/rules/spec-sync.md`.
 
@@ -437,7 +437,11 @@ body).
   `POST /api/optimize/plan` runs headless harnesses as a `JobManager` job
   (`202`, progress on `GET /api/jobs/:id/events`, structured `error` codes on
   timeout/abnormal exit) behind a `BriefingFile` pointer and the `HeadlessRun`
-  guard, saving `plans/plan-<job_id>.md` (`0600`) for
+  guard — the plan worker watches the server shutdown flag through the
+  abortable wait in `src/cli/headless.rs`, so `SIGINT` mid-plan kills and reaps
+  the advisor child instead of waiting out the deadline (pinned by
+  `tests/web_optimize_api.rs` via a pid file plus a `kill -0` reap assertion),
+  saving `plans/plan-<job_id>.md` (`0600`) for
   `GET /api/optimize/plans/:job_id` (strict-parse result with line diffs);
   interactive harnesses get `409` with the CLI alternative;
   `POST /api/optimize/apply` / `rollback` map the transaction errors to

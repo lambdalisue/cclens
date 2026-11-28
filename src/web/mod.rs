@@ -19,6 +19,7 @@ pub mod assets;
 pub mod auth;
 pub mod http;
 pub mod jobs;
+pub mod optimize;
 pub mod optimize_transact;
 pub mod query;
 pub mod server;
@@ -195,6 +196,12 @@ fn route_request(
                 return api::handle_cleanup_post(state, req);
             }
             return Err(WebError::MethodNotAllowed);
+        }
+        // Slice 4 Task 3: optimize workflow (briefing, plan + result,
+        // selective apply, rollback). Auth, Origin, and body-cap guards above
+        // already apply — every route here lives under `/api/*`.
+        if let Some(resp) = optimize::route_optimize(state, req) {
+            return resp;
         }
         // Job-event streams are served by the thin HTTP adapter's dedicated
         // SSE threads (`server.rs`), never by the worker pool: reaching the

@@ -1,0 +1,1013 @@
+//! Slice 4 Task 3 (RED → GREEN): HTTP wiring for the optimize workflow.
+//!
+//! `POST /api/optimize/briefing`, `POST /api/optimize/plan` (+ `GET
+//! /api/optimize/plans/:job_id`), `POST /api/optimize/apply`, and `POST
+//! /api/optimize/rollback` over real TCP sockets against synthetic fixtures
+//! only. The advisor is a generated stub shell script (selected through the
+//! test-only `SANIWALENS_WEB_PLAN_STUB` seam) whose stdout is a deterministic
+//! sequence of opencode `--format json` text events, so every run exercises
+//! the real `HeadlessRun` guard (kill/reap/timeout) without spawning a real
+//! advisor.
+
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use saniwalens::adapter::harness::Harness;
+use saniwalens::core::optimize::AdvisorLanguage;
+use saniwalens::core::optimize_apply::sha256_hex;
+use saniwalens::session_env::{EnvRoots, LanguageSource};
+use saniwalens::store::{IngestBatch, OpenMode, SessionMeta, Store};
+use saniwalens::web::{ServerHandle, WebStateConfig, default_analyze_hook};
+
+mod common;
+use common::ScratchDir;
+
+/// Serializes every test that points the server at a stub advisor: the stub
+/// path travels in a process-wide env var, so two such tests must not overlap.
+static STUB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Test-only advisor override read by the plan worker: a stub executable run
+/// through the real `HeadlessRun` guard instead of the harness binary.
+const STUB_ENV: &str = "SANIWALENS_WEB_PLAN_STUB";
+
+struct StubEnvGuard {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl StubEnvGuard {
+    fn set(path: &Path) -> Self {
+        let previous = std::env::var_os(STUB_ENV);
+        unsafe {
+            std::env::set_var(STUB_ENV, path);
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for StubEnvGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var(STUB_ENV, value),
+                None => std::env::remove_var(STUB_ENV),
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|err| {
+            panic!(
+                "expected valid JSON body (status {}): {err}\nbody={}",
+                self.status,
+                String::from_utf8_lossy(&self.body)
+            )
+        })
+    }
+}
+
+fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> HttpResponse {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .unwrap_or_else(|err| panic!("connect to {addr} failed: {err}"));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("set read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set write timeout");
+
+    let mut req = format!("{method} {target} HTTP/1.1\r\n");
+    let has_host = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    if !has_host {
+        req.push_str(&format!("Host: 127.0.0.1:{}\r\n", addr.port()));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() || method == "POST" {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+
+    let mut payload = req.into_bytes();
+    payload.extend_from_slice(body);
+    stream.write_all(&payload).expect("write request");
+    let _ = stream.flush();
+
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .unwrap_or_else(|err| panic!("read response from {addr} failed: {err}"));
+
+    parse_http_response(&raw)
+}
+
+fn parse_http_response(raw: &[u8]) -> HttpResponse {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or_else(|| {
+            panic!(
+                "missing HTTP header terminator in response:\n{}",
+                String::from_utf8_lossy(raw)
+            )
+        });
+    let head = std::str::from_utf8(&raw[..split]).expect("HTTP headers must be UTF-8");
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("invalid status line: {status_line:?}"));
+
+    let mut chunked = false;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("transfer-encoding")
+            && val.trim().eq_ignore_ascii_case("chunked")
+        {
+            chunked = true;
+        }
+    }
+
+    let body_raw = &raw[split + 4..];
+    let body = if chunked {
+        decode_chunked(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+
+    HttpResponse { status, body }
+}
+
+fn decode_chunked(mut input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
+        let size_str = std::str::from_utf8(&input[..pos])
+            .expect("chunk size utf8")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .unwrap_or_else(|err| panic!("bad chunk size {size_str:?}: {err}"));
+        input = &input[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        out.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
+    }
+    out
+}
+
+/// One session rooted at a synthetic project dir, so the store's known
+/// project roots resolve inside the scratch dir (never a real home).
+fn seed_store_with_project(db_path: &Path, project_root: &Path) {
+    seed_store_with_project_as(db_path, project_root, "opencode");
+}
+
+fn seed_store_with_project_as(db_path: &Path, project_root: &Path, harness: &str) {
+    let mut store = Store::open(db_path, OpenMode::ReadWrite).unwrap();
+    let meta = SessionMeta {
+        id: "s1".to_string(),
+        project: "repo".to_string(),
+        slug: "repo".to_string(),
+        root: project_root.display().to_string(),
+        source_path: "/tmp/synthetic.jsonl".to_string(),
+        sub_tokens: 0,
+        sub_agent_count: 0,
+        start: None,
+    };
+    store.ingest(IngestBatch::new(&meta, &[], &[])).unwrap();
+    store
+        .set_meta("analyzed_at", "2026-10-08T00:00:00+00:00")
+        .unwrap();
+    store.set_meta("harness", harness).unwrap();
+}
+
+fn test_config(
+    dir: &Path,
+    explicit_db: Option<PathBuf>,
+    frozen: bool,
+    default_harness: Harness,
+) -> WebStateConfig {
+    let state_home = dir.join("state");
+    let config_home = dir.join("config");
+    std::fs::create_dir_all(&state_home).unwrap();
+    std::fs::create_dir_all(&config_home).unwrap();
+    WebStateConfig {
+        env_roots: EnvRoots {
+            state_home: Some(state_home),
+            config_home: Some(config_home),
+        },
+        home: Some(dir.display().to_string()),
+        default_harness,
+        config_db: None,
+        explicit_db,
+        frozen,
+        initial_language: AdvisorLanguage::En,
+        language_source: LanguageSource::Default,
+        dev_assets_dir: None,
+        analyze: default_analyze_hook(),
+        now: Instant::now,
+    }
+}
+
+fn extract_exchange_code(url: &str) -> String {
+    let (_, code) = url
+        .split_once("#exchange=")
+        .unwrap_or_else(|| panic!("missing #exchange= fragment in launch URL: {url}"));
+    code.trim().to_string()
+}
+
+fn exchange_token(addr: SocketAddr, launch_url: &str) -> String {
+    let code = extract_exchange_code(launch_url);
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let body = serde_json::to_vec(&serde_json::json!({ "code": code })).unwrap();
+    let resp = send_http(
+        addr,
+        "POST",
+        "/api/auth/exchange",
+        &[("Origin", &origin), ("Content-Type", "application/json")],
+        &body,
+    );
+    assert_eq!(resp.status, 200, "exchange failed");
+    resp.json()["token"].as_str().expect("token").to_string()
+}
+
+fn post_optimize(
+    addr: SocketAddr,
+    token: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> HttpResponse {
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let raw = serde_json::to_vec(body).unwrap();
+    send_http(
+        addr,
+        "POST",
+        path,
+        &[
+            ("Origin", &origin),
+            ("X-Saniwalens-Token", token),
+            ("Content-Type", "application/json"),
+        ],
+        &raw,
+    )
+}
+
+/// Read one job's SSE stream to its terminal frame; returns the terminal
+/// event name (`done` / `error`) and its parsed `data` payload.
+fn read_sse_terminal(addr: SocketAddr, token: &str, job_id: &str) -> (String, serde_json::Value) {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let req = format!(
+        "GET /api/jobs/{job_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Saniwalens-Token: {token}\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let _ = stream.flush();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let resp = parse_http_response(&raw);
+    assert_eq!(resp.status, 200, "SSE stream failed: {resp:?}");
+    let text = String::from_utf8(resp.body).expect("SSE frames are UTF-8");
+    let mut terminal = None;
+    for frame in text.split("\n\n") {
+        let mut event = None;
+        let mut data = None;
+        for line in frame.lines() {
+            if let Some(name) = line.strip_prefix("event: ") {
+                event = Some(name.trim().to_string());
+            } else if let Some(payload) = line.strip_prefix("data: ") {
+                data = Some(payload.trim().to_string());
+            }
+        }
+        if let (Some(event), Some(data)) = (event, data) {
+            assert!(
+                event == "started" || event == "done" || event == "error",
+                "unexpected SSE event: {event}"
+            );
+            if event == "done" || event == "error" {
+                let value: serde_json::Value = serde_json::from_str(&data).unwrap();
+                terminal = Some((event, value));
+            }
+        }
+    }
+    terminal.unwrap_or_else(|| panic!("SSE stream ended without a terminal event:\n{text}"))
+}
+
+/// A deterministic stub advisor: prints each line of `plan_text` as an
+/// opencode text event, records its pid, and exits 0. The plan lines are
+/// test-controlled (no single quotes), so shell quoting stays safe.
+fn write_success_stub(dir: &Path, name: &str, plan_text: &str, pid_file: &Path) -> PathBuf {
+    assert!(
+        !plan_text.contains('\''),
+        "stub plan text must avoid single quotes"
+    );
+    let path = dir.join(name);
+    let mut script = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\nwhile IFS= read -r line; do\n  printf '{{\"type\":\"text\",\"timestamp\":1,\"sessionID\":\"stub\",\"part\":{{\"id\":\"p\",\"type\":\"text\",\"text\":\"%s\"}}}}\\n' \"$line\"\ndone <<'STUB_PLAN_EOF'\n",
+        pid_file.display()
+    );
+    script.push_str(plan_text);
+    if !plan_text.ends_with('\n') {
+        script.push('\n');
+    }
+    script.push_str("STUB_PLAN_EOF\n");
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+    path
+}
+
+fn write_exit_stub(dir: &Path, name: &str, pid_file: &Path, status: i32) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nprintf 'boom\\n'\nexit {status}\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+    path
+}
+
+fn strict_block(path: &Path, before: &str, after: &str) -> String {
+    format!(
+        "Consider slimming the config.\n\n### change {}\nsha-before: {}\n--- before\n{}--- after\n{}--- end\n",
+        path.display(),
+        sha256_hex(before.as_bytes()),
+        before,
+        after
+    )
+}
+
+fn pid_is_dead(pid_file: &Path) -> bool {
+    let pid = std::fs::read_to_string(pid_file)
+        .expect("stub wrote its pid")
+        .trim()
+        .to_string();
+    // A zombie still answers `kill -0`; ESRCH failure proves wait() reaped it.
+    !std::process::Command::new("kill")
+        .args(["-0", &pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("kill -0 runs")
+        .success()
+}
+
+#[test]
+fn briefing_returns_core_identical_body_mode_and_cli_command() {
+    let dir = ScratchDir::new("saniwalens-web-opt", "briefing");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(handle.addr(), &launch_url);
+
+    // Headless harness: mode + CLI command name the harness and subcommand.
+    let resp = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/briefing",
+        &serde_json::json!({ "harness": "opencode" }),
+    );
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let body = resp.json();
+    assert_eq!(body["harness"], "opencode");
+    assert_eq!(body["mode"], "headless");
+    assert!(
+        body["briefing"]
+            .as_str()
+            .unwrap()
+            .contains("# saniwalens analysis"),
+        "{body}"
+    );
+    let cmd = body["cli_command"].as_str().unwrap();
+    assert!(cmd.contains("saniwalens optimize"), "{cmd}");
+    assert!(cmd.contains("opencode"), "{cmd}");
+
+    // Interactive harness: same endpoint on a claude-locked server reports
+    // the interactive mode. (A second server because --db locks the harness.)
+    let claude_db = dir.join("claude.db");
+    seed_store_with_project_as(&claude_db, &project, "claude");
+    let claude_handle = ServerHandle::spawn(
+        test_config(&dir, Some(claude_db), false, Harness::Claude),
+        0,
+    )
+    .unwrap();
+    let claude_url = claude_handle.issue_launch_url().unwrap();
+    let claude_token = exchange_token(claude_handle.addr(), &claude_url);
+    let resp = post_optimize(
+        claude_handle.addr(),
+        &claude_token,
+        "/api/optimize/briefing",
+        &serde_json::json!({ "harness": "claude" }),
+    );
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.json()["mode"], "interactive");
+    claude_handle.shutdown();
+
+    handle.shutdown();
+}
+
+#[test]
+fn interactive_plan_is_409_with_reason_and_alternatives() {
+    let dir = ScratchDir::new("saniwalens-web-opt", "interactive409");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Claude), 0).unwrap();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(handle.addr(), &launch_url);
+
+    let resp = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/plan",
+        &serde_json::json!({ "harness": "claude" }),
+    );
+    assert_eq!(resp.status, 409, "{}", String::from_utf8_lossy(&resp.body));
+    let body = resp.json();
+    assert_eq!(body["error"]["code"], "interactive_harness");
+    assert!(
+        body["alternatives"]["cli_command"]
+            .as_str()
+            .unwrap()
+            .contains("saniwalens optimize"),
+        "{body}"
+    );
+
+    handle.shutdown();
+}
+
+#[test]
+fn frozen_rejects_plan_apply_rollback_but_allows_briefing() {
+    let dir = ScratchDir::new("saniwalens-web-opt", "frozen");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), true, Harness::Opencode), 0).unwrap();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(handle.addr(), &launch_url);
+
+    // Read-only preview stays available under --frozen.
+    let briefing = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/briefing",
+        &serde_json::json!({ "harness": "opencode" }),
+    );
+    assert_eq!(briefing.status, 200);
+
+    for (path, body) in [
+        (
+            "/api/optimize/plan",
+            serde_json::json!({ "harness": "opencode" }),
+        ),
+        ("/api/optimize/apply", serde_json::json!({ "items": [] })),
+        (
+            "/api/optimize/rollback",
+            serde_json::json!({ "generation": "/tmp/nope" }),
+        ),
+    ] {
+        let resp = post_optimize(handle.addr(), &token, path, &body);
+        assert_eq!(
+            resp.status,
+            409,
+            "{path}: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert_eq!(resp.json()["error"]["code"], "frozen_mode", "{path}");
+    }
+
+    handle.shutdown();
+}
+
+#[test]
+fn apply_rejects_outside_root_with_403_and_touches_nothing() {
+    let dir = ScratchDir::new("saniwalens-web-opt", "allowlist403");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(handle.addr(), &launch_url);
+
+    let inside = dir.join("config").join("opencode").join("opencode.json");
+    std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+    std::fs::write(&inside, "before\n").unwrap();
+    let outside = dir.join("elsewhere").join("authorized_keys");
+
+    let resp = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/apply",
+        &serde_json::json!({
+            "harness": "opencode",
+            "items": [
+                {
+                    "path": inside.display().to_string(),
+                    "expected_sha256": sha256_hex(b"before\n"),
+                    "new_body": "after\n",
+                },
+                {
+                    "path": outside.display().to_string(),
+                    "expected_sha256": sha256_hex(b""),
+                    "new_body": "pwned\n",
+                },
+            ],
+        }),
+    );
+    assert_eq!(resp.status, 403, "{}", String::from_utf8_lossy(&resp.body));
+    assert!(
+        resp.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("not_allowed"),
+        "{}",
+        String::from_utf8_lossy(&resp.body)
+    );
+    assert_eq!(std::fs::read(&inside).unwrap(), b"before\n");
+    assert!(!outside.exists(), "the outsider is never created");
+
+    handle.shutdown();
+}
+
+#[test]
+fn apply_rejects_toctou_mismatch_with_409_and_touches_nothing() {
+    let dir = ScratchDir::new("saniwalens-web-opt", "toctou409");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(handle.addr(), &launch_url);
+
+    let target = dir.join("config").join("opencode").join("opencode.json");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "before\n").unwrap();
+    let stale_hash = sha256_hex(b"before\n");
+    // External edit lands between preview and apply.
+    std::fs::write(&target, "tampered\n").unwrap();
+
+    let resp = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/apply",
+        &serde_json::json!({
+            "harness": "opencode",
+            "items": [
+                {
+                    "path": target.display().to_string(),
+                    "expected_sha256": stale_hash,
+                    "new_body": "after\n",
+                },
+            ],
+        }),
+    );
+    assert_eq!(resp.status, 409, "{}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(resp.json()["error"]["code"], "file_changed_since_preview");
+    assert_eq!(std::fs::read(&target).unwrap(), b"tampered\n");
+
+    handle.shutdown();
+}
+
+/// Briefing → plan (SSE to `done`) → apply → backup → rollback, one pass,
+/// with the stub child provably reaped afterwards.
+#[test]
+fn full_flow_briefing_plan_sse_apply_rollback() {
+    let _stub_guard = STUB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = ScratchDir::new("saniwalens-web-opt", "fullflow");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let target = dir.join("config").join("opencode").join("opencode.json");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "before\n").unwrap();
+
+    let plan_text = strict_block(&target, "before\n", "after\n");
+    let pid_file = dir.join("stub.pid");
+    let stub = write_success_stub(&dir, "stub-advisor.sh", &plan_text, &pid_file);
+    let _stub_env = StubEnvGuard::set(&stub);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    // 1. Briefing previews the work.
+    let briefing = post_optimize(
+        addr,
+        &token,
+        "/api/optimize/briefing",
+        &serde_json::json!({ "harness": "opencode" }),
+    );
+    assert_eq!(briefing.status, 200);
+
+    // 2. Plan runs in the background; SSE ends with `done`.
+    let plan = post_optimize(
+        addr,
+        &token,
+        "/api/optimize/plan",
+        &serde_json::json!({ "harness": "opencode" }),
+    );
+    assert_eq!(plan.status, 202, "{}", String::from_utf8_lossy(&plan.body));
+    let job_id = plan.json()["job_id"].as_str().unwrap().to_string();
+    let (event, _data) = read_sse_terminal(addr, &token, &job_id);
+    assert_eq!(event, "done");
+
+    // 3. The parsed plan carries the structured change with its diff.
+    let got = send_http(
+        addr,
+        "GET",
+        &format!("/api/optimize/plans/{job_id}"),
+        &[("X-Saniwalens-Token", &token)],
+        &[],
+    );
+    assert_eq!(got.status, 200, "{}", String::from_utf8_lossy(&got.body));
+    let plan_json = got.json();
+    assert_eq!(plan_json["applicable"].as_array().unwrap().len(), 1);
+    let item = &plan_json["applicable"][0];
+    assert_eq!(item["path"], target.display().to_string());
+    assert_eq!(item["expected_sha256"], sha256_hex(b"before\n"));
+    assert!(item["before_text"].as_str().unwrap().contains("before"));
+    assert!(item["after_text"].as_str().unwrap().contains("after"));
+
+    // 4. Apply writes only the selected item and names its backup generation.
+    let applied = post_optimize(
+        addr,
+        &token,
+        "/api/optimize/apply",
+        &serde_json::json!({
+            "harness": "opencode",
+            "items": [
+                {
+                    "path": item["path"],
+                    "expected_sha256": item["expected_sha256"],
+                    "new_body": item["after_text"],
+                },
+            ],
+        }),
+    );
+    assert_eq!(
+        applied.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&applied.body)
+    );
+    let applied_json = applied.json();
+    assert_eq!(std::fs::read(&target).unwrap(), b"after\n");
+    let generation = applied_json["generation"].as_str().unwrap().to_string();
+    assert!(Path::new(&generation).is_dir(), "{applied_json}");
+
+    // 5. Rollback restores the pre-apply bytes exactly.
+    let rolled = post_optimize(
+        addr,
+        &token,
+        "/api/optimize/rollback",
+        &serde_json::json!({ "harness": "opencode", "generation": generation }),
+    );
+    assert_eq!(
+        rolled.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&rolled.body)
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"before\n");
+
+    // 6. The stub child was reaped, not left as a zombie.
+    assert!(pid_is_dead(&pid_file), "stub child survived the run");
+
+    handle.shutdown();
+}
+
+#[test]
+fn advisor_failure_is_a_structured_sse_error_and_no_plan() {
+    let _stub_guard = STUB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = ScratchDir::new("saniwalens-web-opt", "advisor-fail");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let pid_file = dir.join("stub.pid");
+    let stub = write_exit_stub(&dir, "fail-advisor.sh", &pid_file, 3);
+    let _stub_env = StubEnvGuard::set(&stub);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let plan = post_optimize(
+        addr,
+        &token,
+        "/api/optimize/plan",
+        &serde_json::json!({ "harness": "opencode" }),
+    );
+    assert_eq!(plan.status, 202);
+    let job_id = plan.json()["job_id"].as_str().unwrap().to_string();
+    let (event, data) = read_sse_terminal(addr, &token, &job_id);
+    assert_eq!(event, "error");
+    assert_eq!(data["code"], "advisor_failed");
+    assert!(pid_is_dead(&pid_file), "failed stub child was not reaped");
+
+    let got = send_http(
+        addr,
+        "GET",
+        &format!("/api/optimize/plans/{job_id}"),
+        &[("X-Saniwalens-Token", &token)],
+        &[],
+    );
+    assert_eq!(got.status, 404);
+
+    handle.shutdown();
+}
+
+#[test]
+fn apply_dry_run_validates_without_writing() {
+    let dir = ScratchDir::new("saniwalens-web-opt", "dryrun");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(handle.addr(), &launch_url);
+
+    let target = dir.join("config").join("opencode").join("opencode.json");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "before\n").unwrap();
+
+    let resp = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/apply",
+        &serde_json::json!({
+            "harness": "opencode",
+            "dry_run": true,
+            "items": [
+                {
+                    "path": target.display().to_string(),
+                    "expected_sha256": sha256_hex(b"before\n"),
+                    "new_body": "after\n",
+                },
+            ],
+        }),
+    );
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(resp.json()["dry_run"], true);
+    assert_eq!(std::fs::read(&target).unwrap(), b"before\n");
+
+    handle.shutdown();
+}
+
+#[test]
+fn rollback_refuses_external_edit_without_confirm_and_restores_with_it() {
+    let dir = ScratchDir::new("saniwalens-web-opt", "rollback-confirm");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(handle.addr(), &launch_url);
+
+    let target = dir.join("config").join("opencode").join("opencode.json");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "before\n").unwrap();
+
+    let applied = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/apply",
+        &serde_json::json!({
+            "harness": "opencode",
+            "items": [
+                {
+                    "path": target.display().to_string(),
+                    "expected_sha256": sha256_hex(b"before\n"),
+                    "new_body": "after\n",
+                },
+            ],
+        }),
+    );
+    assert_eq!(applied.status, 200);
+    let generation = applied.json()["generation"].as_str().unwrap().to_string();
+
+    // Someone else edits the file after the apply.
+    std::fs::write(&target, "external edit\n").unwrap();
+
+    let refused = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/rollback",
+        &serde_json::json!({ "harness": "opencode", "generation": generation }),
+    );
+    assert_eq!(
+        refused.status,
+        409,
+        "{}",
+        String::from_utf8_lossy(&refused.body)
+    );
+    assert_eq!(refused.json()["error"]["code"], "externally_modified");
+    assert_eq!(std::fs::read(&target).unwrap(), b"external edit\n");
+
+    let restored = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/rollback",
+        &serde_json::json!({
+            "harness": "opencode",
+            "generation": generation,
+            "confirm_external": true,
+        }),
+    );
+    assert_eq!(
+        restored.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&restored.body)
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"before\n");
+
+    // Unknown generations and generations outside the backups root are refused.
+    let missing = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/rollback",
+        &serde_json::json!({
+            "harness": "opencode",
+            "generation": dir.join("state").join("saniwalens").join("backups").join("no-such-gen").display().to_string(),
+        }),
+    );
+    assert_eq!(missing.status, 404);
+
+    let escape = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/rollback",
+        &serde_json::json!({ "harness": "opencode", "generation": "/tmp" }),
+    );
+    assert_eq!(escape.status, 403);
+
+    handle.shutdown();
+}
+
+#[test]
+fn server_shutdown_does_not_hang_on_a_running_plan() {
+    let _stub_guard = STUB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = ScratchDir::new("saniwalens-web-opt", "shutdown");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let slow = dir.join("slow-advisor.sh");
+    std::fs::write(&slow, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&slow).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&slow, perms).unwrap();
+    }
+    let _stub_env = StubEnvGuard::set(&slow);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let plan = post_optimize(
+        addr,
+        &token,
+        "/api/optimize/plan",
+        &serde_json::json!({ "harness": "opencode" }),
+    );
+    assert_eq!(plan.status, 202);
+
+    let started = Instant::now();
+    handle.shutdown();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "shutdown hung on a running plan: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn optimize_post_endpoints_require_origin_and_token() {
+    let dir = ScratchDir::new("saniwalens-web-opt", "guards");
+    std::fs::create_dir_all(dir.join(".claude").join("projects")).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &dir.join("work").join("repo"));
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let addr = handle.addr();
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let body = serde_json::to_vec(&serde_json::json!({ "harness": "opencode" })).unwrap();
+
+    // Missing Origin on a POST is 403 even with a valid token; missing token is 401.
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/optimize/briefing",
+            &[("X-Saniwalens-Token", &token)],
+            &body,
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        send_http(
+            addr,
+            "POST",
+            "/api/optimize/briefing",
+            &[("Origin", &origin)],
+            &body
+        )
+        .status,
+        401
+    );
+    // GET on a POST-only route is 405.
+    assert_eq!(
+        send_http(
+            addr,
+            "GET",
+            "/api/optimize/briefing",
+            &[("X-Saniwalens-Token", &token)],
+            &[]
+        )
+        .status,
+        405
+    );
+    let _ = (Ipv4Addr::LOCALHOST, origin);
+
+    handle.shutdown();
+}

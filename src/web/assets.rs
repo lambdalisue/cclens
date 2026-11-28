@@ -78,6 +78,12 @@ const ASSETS: &[EmbeddedAsset] = &[
         content_type: "application/javascript; charset=utf-8",
         body: include_str!("assets/export.js"),
     },
+    EmbeddedAsset {
+        url_path: "/assets/optimize.js",
+        file_name: "optimize.js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_str!("assets/optimize.js"),
+    },
 ];
 
 /// Decode and validate a static URL path, rejecting path traversal (`..`, `.`),
@@ -212,6 +218,13 @@ mod tests {
             assert_eq!(resp.content_type, mime, "path={path}");
             assert!(!resp.body.is_empty(), "empty body for {path}");
         }
+        // Slice 4 Task 4: the optimize workflow module is a first-class asset.
+        let optimize = serve_static(&state, "/assets/optimize.js").unwrap();
+        assert_eq!(
+            optimize.content_type,
+            "application/javascript; charset=utf-8"
+        );
+        assert!(!optimize.body.is_empty());
 
         let index = String::from_utf8(serve_static(&state, "/").unwrap().body).unwrap();
         assert!(index.contains("/assets/styles.css"), "missing CSS link");
@@ -249,6 +262,7 @@ mod tests {
             "/assets/views_extra.js",
             "/assets/charts_extra.js",
             "/assets/export.js",
+            "/assets/optimize.js",
         ] {
             let body = String::from_utf8(serve_static(&state, path).unwrap().body).unwrap();
             let cleaned = body.replace("http://www.w3.org/2000/svg", "");
@@ -282,6 +296,7 @@ mod tests {
             "/assets/views_extra.js",
             "/assets/charts_extra.js",
             "/assets/export.js",
+            "/assets/optimize.js",
         ] {
             let body = String::from_utf8(serve_static(&state, path).unwrap().body).unwrap();
             let lower = body.to_ascii_lowercase();
@@ -390,6 +405,7 @@ mod tests {
             "/assets/views_extra.js",
             "/assets/charts_extra.js",
             "/assets/export.js",
+            "/assets/optimize.js",
         ] {
             let js_src = String::from_utf8(serve_static(&state, js_path).unwrap().body).unwrap();
             for used_key in extract_literal_t_keys(&js_src) {
@@ -585,5 +601,68 @@ mod tests {
             }
         }
         keys
+    }
+
+    /// Slice 4 Task 4 (申送り a): a literal `--- end` line inside pasted file
+    /// content truncates that block — the parser has no escape rule, so the
+    /// block stays `applicable` with silently truncated text. The UI absorbs
+    /// this by always rendering the `optimize.fence_note` caution next to a
+    /// plan (pinned below); the API is untouched.
+    #[test]
+    fn plan_end_fence_inside_content_truncates_deterministically() {
+        let hash = "ab".repeat(32);
+        let plan = format!(
+            "### change /tmp/example/repo/AGENTS.md\nsha-before: {hash}\n--- before\nold line\n--- after\nnew line 1\n--- end\ntrailing prose\n--- end\n"
+        );
+        let parsed = crate::core::optimize_apply::parse_plan(&plan).expect("parses");
+        assert_eq!(parsed.applicable.len(), 1, "block stays applicable");
+        assert!(
+            parsed.proposal_only.is_empty(),
+            "nothing is quarantined: the truncation is silent"
+        );
+        assert_eq!(parsed.applicable[0].after_text, "new line 1\n");
+    }
+
+    /// Slice 4 Task 4: the optimize UI streams plan progress over the Slice 3
+    /// SSE route with the session token in the `X-Saniwalens-Token` header
+    /// (never in the query), renders line diffs through `textContent` only,
+    /// and keeps the Task 3 harness mapping visible via `globalRef` display
+    /// text instead of constructing paths itself.
+    #[test]
+    fn optimize_asset_uses_header_token_sse_and_safe_diff_rendering() {
+        let state = state_with_dev_dir(None);
+        let src =
+            String::from_utf8(serve_static(&state, "/assets/optimize.js").unwrap().body).unwrap();
+        // SSE subscription reuses the Slice 3 route with a header token.
+        assert!(src.contains("/api/jobs/"), "must hit the jobs SSE route");
+        assert!(
+            src.contains("X-Saniwalens-Token"),
+            "SSE fetch must carry the header token"
+        );
+        assert!(
+            !src.contains("?token=") && !src.contains("&token="),
+            "session token must never ride the query string"
+        );
+        // Visual diff branching: additions green, deletions red.
+        for marker in ["diff-add", "diff-del", "diff-same", "diff-line"] {
+            assert!(src.contains(marker), "missing diff class {marker}");
+        }
+        assert!(
+            src.contains("textContent"),
+            "diff text must use textContent"
+        );
+        // Harness display stays consistent with the Task 3 mapping through the
+        // shared copy meta (claude ~/.claude, opencode ~/.config/opencode,
+        // kilocode ~/.config/kilo) instead of hardcoded UI paths.
+        assert!(src.contains("globalRef"), "must show the harness root hint");
+        assert!(
+            src.contains("fence_note"),
+            "must render the --- end fence caution next to every plan"
+        );
+        // Proposal-only items are quarantined in the UI as well: no checkbox.
+        assert!(
+            src.contains("proposal-only"),
+            "must visually quarantine proposal-only items"
+        );
     }
 }

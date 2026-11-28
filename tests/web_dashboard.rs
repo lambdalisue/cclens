@@ -2292,3 +2292,42 @@ fn integration_cleanup_guards_over_tcp() {
     assert_eq!(readable.status, 200);
     frozen.shutdown();
 }
+
+#[test]
+fn integration_optimize_asset_served_with_safe_ui_contract() {
+    // Slice 4 Task 4: the optimize module ships as a first-class embedded
+    // asset and advertises the new nav tab in both dictionaries.
+    let dir = ScratchDir::new("saniwalens-web-optimize", "asset");
+    let handle = ServerHandle::spawn(synthetic_config(&dir, None, false), 0).unwrap();
+    let addr = handle.addr();
+
+    let optimize = send_http(addr, "GET", "/assets/optimize.js", &[], &[]);
+    assert_eq!(optimize.status, 200);
+    assert_eq!(
+        optimize.header("Content-Type"),
+        Some("application/javascript; charset=utf-8")
+    );
+    let body = String::from_utf8(optimize.body.clone()).expect("optimize.js is UTF-8");
+    assert!(body.contains("X-Saniwalens-Token"), "header-token SSE");
+    assert!(!body.contains("?token="), "no token in query");
+    for marker in [
+        "diff-add",
+        "diff-del",
+        "diff-same",
+        "fence_note",
+        "proposal-only",
+    ] {
+        assert!(body.contains(marker), "missing UI marker {marker}");
+    }
+    assert!(
+        !body.to_ascii_lowercase().contains("innerhtml"),
+        "optimize UI must use textContent only"
+    );
+
+    let i18n = send_http(addr, "GET", "/assets/i18n.js", &[], &[]);
+    assert_eq!(i18n.status, 200);
+    let dict = String::from_utf8(i18n.body.clone()).expect("i18n.js is UTF-8");
+    assert!(dict.contains("\"nav.optimize\""), "optimize nav tab key");
+
+    handle.shutdown();
+}

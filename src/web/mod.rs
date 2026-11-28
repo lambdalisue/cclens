@@ -6,6 +6,8 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use crate::adapter::harness::Harness;
@@ -16,6 +18,7 @@ pub mod api;
 pub mod assets;
 pub mod auth;
 pub mod http;
+pub mod jobs;
 pub mod query;
 pub mod server;
 
@@ -27,6 +30,7 @@ pub use http::{
     CSP_HEADER_VALUE, MAX_BODY_BYTES, Method, RawRequest, RawResponse, WebError,
     apply_security_headers,
 };
+pub use jobs::{AnalyzeHook, JobManager, default_analyze_hook};
 pub use server::{ServerHandle, WebArgs, run_web};
 
 /// Startup configuration used to construct [`WebState`] once the HTTP listener
@@ -41,12 +45,14 @@ pub struct WebStateConfig {
     pub initial_language: AdvisorLanguage,
     pub language_source: LanguageSource,
     pub dev_assets_dir: Option<PathBuf>,
+    pub analyze: AnalyzeHook,
     pub now: fn() -> Instant,
 }
 
 impl WebStateConfig {
     /// Materialize a [`WebState`] for the bound loopback port with a fresh
-    /// 256-bit CSPRNG [`SessionToken`] and empty [`ExchangeStore`].
+    /// 256-bit CSPRNG [`SessionToken`], an empty [`ExchangeStore`], an empty
+    /// job registry, and a fresh shared shutdown flag.
     pub fn into_state(self, bound_port: u16) -> anyhow::Result<WebState> {
         Ok(WebState {
             env_roots: self.env_roots,
@@ -60,6 +66,9 @@ impl WebStateConfig {
             bound_port,
             token: SessionToken::generate()?,
             exchanges: ExchangeStore::new(),
+            jobs: Arc::new(JobManager::new()),
+            analyze: self.analyze,
+            shutdown: Arc::new(AtomicBool::new(false)),
             dev_assets_dir: self.dev_assets_dir,
             now: self.now,
         })
@@ -70,6 +79,8 @@ impl WebStateConfig {
 ///
 /// Never holds an open `Store` or `Session` (`rusqlite::Connection` is `!Sync`);
 /// each request opens `OpenMode::ReadOnly` briefly and closes on return.
+/// Background `analyze` jobs live in the shared [`JobManager`] (interior
+/// mutability only); workers open their own short-lived store connections.
 pub struct WebState {
     pub env_roots: EnvRoots,
     pub home: Option<String>,
@@ -82,6 +93,9 @@ pub struct WebState {
     pub bound_port: u16,
     pub token: SessionToken,
     pub exchanges: ExchangeStore,
+    pub jobs: Arc<JobManager>,
+    pub analyze: AnalyzeHook,
+    pub shutdown: Arc<AtomicBool>,
     pub dev_assets_dir: Option<PathBuf>,
     pub now: fn() -> Instant,
 }
@@ -157,6 +171,18 @@ fn route_request(
             }
             return api::handle_sql(state, req);
         }
+        if req.path == "/api/analyze" {
+            if req.method != Method::Post {
+                return Err(WebError::MethodNotAllowed);
+            }
+            return api::handle_analyze(state, req);
+        }
+        // Job-event streams are served by the thin HTTP adapter's dedicated
+        // SSE threads (`server.rs`), never by the worker pool: reaching the
+        // shared router means the request did not take that path.
+        if jobs::job_events_path_suffix(req.path).is_some() {
+            return Err(WebError::MethodNotAllowed);
+        }
         if !req.method.is_safe_read() {
             return Err(WebError::MethodNotAllowed);
         }
@@ -222,7 +248,6 @@ mod tests {
     use crate::adapter::harness::Harness;
     use crate::core::optimize::AdvisorLanguage;
     use crate::session_env::{EnvRoots, LanguageSource};
-
     #[test]
     fn head_requests_always_return_empty_body_including_errors() {
         let state = WebStateConfig {
@@ -238,6 +263,7 @@ mod tests {
             initial_language: AdvisorLanguage::En,
             language_source: LanguageSource::Default,
             dev_assets_dir: None,
+            analyze: default_analyze_hook(),
             now: Instant::now,
         }
         .into_state(4567)

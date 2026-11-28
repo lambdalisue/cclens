@@ -87,6 +87,7 @@ pub enum WebError {
     ResourceNotFound { code: &'static str, message: String },
     RequestTimeout { code: &'static str, message: String },
     Conflict { code: &'static str, message: String },
+    TooManyRequests { code: &'static str, message: String },
     PayloadTooLarge,
     MethodNotAllowed,
     Internal(anyhow::Error),
@@ -103,6 +104,7 @@ impl WebError {
             Self::MethodNotAllowed => 405,
             Self::RequestTimeout { .. } => 408,
             Self::Conflict { .. } => 409,
+            Self::TooManyRequests { .. } => 429,
             Self::PayloadTooLarge => 413,
             Self::Internal(_) => 500,
         }
@@ -114,6 +116,7 @@ impl WebError {
             Self::BadRequest { code, .. }
             | Self::ResourceNotFound { code, .. }
             | Self::RequestTimeout { code, .. }
+            | Self::TooManyRequests { code, .. }
             | Self::Conflict { code, .. } => code,
             Self::Unauthorized => "unauthorized",
             Self::Forbidden(_) => "forbidden",
@@ -143,6 +146,7 @@ impl WebError {
             Self::BadRequest { message, .. }
             | Self::ResourceNotFound { message, .. }
             | Self::RequestTimeout { message, .. }
+            | Self::TooManyRequests { message, .. }
             | Self::Conflict { message, .. } => message.clone(),
             Self::Unauthorized => "unauthorized".to_string(),
             Self::Forbidden(reason) => (*reason).to_string(),
@@ -175,6 +179,7 @@ impl fmt::Display for WebError {
             Self::BadRequest { code, message }
             | Self::ResourceNotFound { code, message }
             | Self::RequestTimeout { code, message }
+            | Self::TooManyRequests { code, message }
             | Self::Conflict { code, message } => {
                 write!(f, "{code}: {message}")
             }

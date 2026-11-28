@@ -153,6 +153,9 @@ mod tests {
             bound_port: 4567,
             token: SessionToken::from_bytes([0x11; 32]),
             exchanges: ExchangeStore::new(),
+            jobs: std::sync::Arc::new(crate::web::JobManager::new()),
+            analyze: crate::web::default_analyze_hook(),
+            shutdown: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             dev_assets_dir: dev_dir,
             now: Instant::now,
         }

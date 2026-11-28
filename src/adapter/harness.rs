@@ -81,7 +81,7 @@ fn render_run_line(line: &str) -> RunLine {
 
 /// The agent harness one store holds. One store never mixes harnesses, so
 /// this labels a whole run — never a row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Harness {
     Claude,
     Opencode,
@@ -90,7 +90,7 @@ pub enum Harness {
 
 /// Counters from one analyze run, for the command's summary line and the
 /// freshness header on auto-refreshing reads.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct AnalyzeStats {
     pub sessions: usize,
     pub skipped: usize,

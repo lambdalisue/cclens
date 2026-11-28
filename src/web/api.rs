@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -29,6 +30,7 @@ use crate::store::{OpenMode, SchemaObject, SqlQueryError, Store};
 
 use super::WebState;
 use super::http::{RawRequest, RawResponse, WebError};
+use super::jobs::{JobEvent, new_job_id};
 use super::query::{
     parse_bucket, parse_harness_param, parse_pair_window, parse_query, parse_scope_param,
     parse_session_sort, parse_window_params_at,
@@ -910,6 +912,115 @@ pub(crate) fn handle_sql_with_timeout(
     }
 }
 
+/// Trigger a background `analyze` for the selected harness (Slice 3 Task 1).
+///
+/// Claims the per-harness in-flight guard, spawns a worker thread running the
+/// [`AnalyzeHook`], and answers `202 Accepted` immediately so tab reads never
+/// block. Progress and completion stream on `GET /api/jobs/:id/events`.
+pub(crate) fn handle_analyze(
+    state: &WebState,
+    req: &RawRequest<'_>,
+) -> Result<RawResponse, WebError> {
+    if state.frozen {
+        return Err(WebError::Conflict {
+            code: "frozen_mode",
+            message: "server is running with --frozen; analyze is disabled".to_string(),
+        });
+    }
+
+    #[derive(serde::Deserialize)]
+    struct AnalyzeRequest {
+        harness: Option<String>,
+    }
+    let requested: AnalyzeRequest = if req.body.is_empty() {
+        AnalyzeRequest { harness: None }
+    } else {
+        serde_json::from_slice(req.body).map_err(|_| WebError::BadRequest {
+            code: "invalid_json",
+            message: "expected JSON body like {\"harness\": \"claude\"}".to_string(),
+        })?
+    };
+    let requested_harness = match requested.harness.as_deref().filter(|s| !s.is_empty()) {
+        None => None,
+        Some(value) => Some(Harness::parse(value).ok_or_else(|| WebError::BadRequest {
+            code: "invalid_harness",
+            message: format!("unknown harness '{value}' ({})", Harness::label_list()),
+        })?),
+    };
+    let harness = resolve_target_harness(state, requested_harness)?;
+
+    // Snapshot everything the worker needs while still on the request thread:
+    // the store path resolves purely, and the projects dir is read through a
+    // short-lived ReadOnly open that is dropped before the worker starts — the
+    // shared state never holds an open Store.
+    let env = state.session_env();
+    let db_path = crate::session::Session::resolve_frozen_path(
+        &harness,
+        state.explicit_db.clone(),
+        state.config_db.as_deref(),
+        &env,
+    )
+    .map_err(WebError::Internal)?;
+    let projects = read_projects_dir_best_effort(&db_path);
+
+    let job_id = new_job_id();
+    if !state.jobs.try_start(&job_id, harness) {
+        return Err(WebError::Conflict {
+            code: "already_running",
+            message: format!("analyze is already running for '{}'", harness.label()),
+        });
+    }
+
+    let jobs = Arc::clone(&state.jobs);
+    let analyze = Arc::clone(&state.analyze);
+    let worker_job_id = job_id.clone();
+    if let Err(err) = std::thread::Builder::new()
+        .name(format!("saniwalens-web-analyze-{job_id}"))
+        .spawn(move || {
+            jobs.push_event(&worker_job_id, JobEvent::started(&worker_job_id, harness));
+            match analyze(&harness, projects, &db_path) {
+                Ok(stats) => jobs.finish(
+                    &worker_job_id,
+                    harness,
+                    JobEvent::done(&worker_job_id, harness, stats),
+                ),
+                Err(err) => {
+                    eprintln!("saniwalens web: analyze job {worker_job_id} failed: {err:#}");
+                    jobs.finish(
+                        &worker_job_id,
+                        harness,
+                        JobEvent::error(&worker_job_id, harness),
+                    );
+                }
+            }
+        })
+    {
+        state.jobs.cancel(&job_id, harness);
+        return Err(WebError::Internal(anyhow::anyhow!(
+            "spawn analyze worker: {err}"
+        )));
+    }
+
+    #[derive(serde::Serialize)]
+    struct AnalyzeAccepted {
+        job_id: String,
+    }
+    let body = serde_json::to_vec(&AnalyzeAccepted { job_id })
+        .map_err(|err| WebError::Internal(anyhow::anyhow!("serialize analyze response: {err}")))?;
+    Ok(RawResponse::new(202, "application/json", body))
+}
+
+/// Best-effort `projects_dir` for the worker: the store's own meta when a
+/// store file already exists, else `None` so the harness falls back to its
+/// default input root. Never creates, migrates, or holds the store.
+fn read_projects_dir_best_effort(db_path: &PathBuf) -> Option<PathBuf> {
+    if !db_path.exists() {
+        return None;
+    }
+    let store = crate::store::Store::open(db_path, crate::store::OpenMode::ReadOnly).ok()?;
+    store.meta("projects_dir").ok()?.map(PathBuf::from)
+}
+
 fn sanitize_sql_error(raw: &str) -> String {
     if raw.contains("CANTOPEN") || raw.contains("unable to open database") {
         return "unable to open database".to_string();
@@ -937,6 +1048,7 @@ fn sanitize_sql_error(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use crate::adapter::harness::Harness;
@@ -966,6 +1078,20 @@ mod tests {
         config_home: Option<&Path>,
         explicit_db: Option<PathBuf>,
     ) -> WebState {
+        test_state_with_analyze(
+            state_home,
+            config_home,
+            explicit_db,
+            crate::web::default_analyze_hook(),
+        )
+    }
+
+    fn test_state_with_analyze(
+        state_home: Option<&Path>,
+        config_home: Option<&Path>,
+        explicit_db: Option<PathBuf>,
+        analyze: crate::web::AnalyzeHook,
+    ) -> WebState {
         WebState {
             env_roots: EnvRoots {
                 state_home: state_home.map(Path::to_path_buf),
@@ -981,6 +1107,9 @@ mod tests {
             bound_port: PORT,
             token: SessionToken::from_bytes([0x42; 32]),
             exchanges: ExchangeStore::new(),
+            jobs: Arc::new(crate::web::JobManager::new()),
+            analyze,
+            shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             dev_assets_dir: None,
             now: Instant::now,
         }
@@ -2455,5 +2584,235 @@ mod tests {
             .status,
             409
         );
+    }
+
+    fn post_analyze_req<'a>(
+        body: &'a [u8],
+        origin: Option<&'a str>,
+        token: Option<&'a str>,
+    ) -> RawRequest<'a> {
+        RawRequest {
+            method: Method::Post,
+            path: "/api/analyze",
+            query: "",
+            host: Some("127.0.0.1:4567"),
+            origin,
+            token,
+            body,
+            body_too_large: false,
+        }
+    }
+
+    fn wait_job_done(state: &WebState, job_id: &str) -> Vec<crate::web::jobs::JobEvent> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if state.jobs.is_done(job_id) == Some(true) {
+                let (history, _) = state.jobs.subscribe(job_id).expect("retained job");
+                return history;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for job {job_id}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn analyze_post_accepts_runs_worker_and_releases_in_flight() {
+        use crate::adapter::harness::AnalyzeStats;
+
+        let dir = ScratchDir::new("saniwalens-web", "analyze-ok");
+        let state_home = dir.join("state");
+        std::fs::create_dir_all(state_home.join("saniwalens")).unwrap();
+        let analyze: crate::web::AnalyzeHook = Arc::new(|_, _, _| {
+            Ok(AnalyzeStats {
+                sessions: 2,
+                skipped: 1,
+                spans_total: 3,
+                surface_count: 4,
+                denials: 0,
+            })
+        });
+        let state = test_state_with_analyze(Some(&state_home), None, None, analyze);
+        let token = state.token.to_hex();
+        let origin = "http://127.0.0.1:4567";
+        let t0 = Instant::now();
+
+        // Empty body means the default harness.
+        let accepted = handle_request_at(
+            &state,
+            &post_analyze_req(b"", Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(accepted.status, 202);
+        let json: serde_json::Value = serde_json::from_slice(&accepted.body).unwrap();
+        let job_id = json["job_id"].as_str().expect("job_id").to_string();
+        assert_eq!(job_id.len(), 32);
+
+        let history = wait_job_done(&state, &job_id);
+        assert!(history.len() >= 2, "{history:?}");
+        assert!(matches!(
+            history[0],
+            crate::web::jobs::JobEvent::Started { .. }
+        ));
+        let done = history.iter().find_map(|event| match event {
+            crate::web::jobs::JobEvent::Done { stats, .. } => Some(*stats),
+            _ => None,
+        });
+        assert_eq!(
+            done,
+            Some(AnalyzeStats {
+                sessions: 2,
+                skipped: 1,
+                spans_total: 3,
+                surface_count: 4,
+                denials: 0,
+            })
+        );
+
+        // The harness guard is released: a follow-up run is accepted again.
+        let again = handle_request_at(
+            &state,
+            &post_analyze_req(b"", Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(again.status, 202);
+        let again_id: serde_json::Value = serde_json::from_slice(&again.body).unwrap();
+        wait_job_done(&state, again_id["job_id"].as_str().unwrap());
+    }
+
+    #[test]
+    fn analyze_post_rejects_second_run_while_in_flight() {
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let gate_rx = std::sync::Mutex::new(gate_rx);
+        let analyze: crate::web::AnalyzeHook = Arc::new(move |_, _, _| {
+            let _ = gate_rx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv_timeout(Duration::from_secs(10));
+            Ok(crate::adapter::harness::AnalyzeStats {
+                sessions: 0,
+                skipped: 0,
+                spans_total: 0,
+                surface_count: 0,
+                denials: 0,
+            })
+        });
+        let dir = ScratchDir::new("saniwalens-web", "analyze-busy");
+        let state_home = dir.join("state");
+        std::fs::create_dir_all(state_home.join("saniwalens")).unwrap();
+        let state = test_state_with_analyze(Some(&state_home), None, None, analyze);
+        let token = state.token.to_hex();
+        let origin = "http://127.0.0.1:4567";
+        let t0 = Instant::now();
+
+        let first = handle_request_at(
+            &state,
+            &post_analyze_req(b"", Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(first.status, 202);
+
+        let second = handle_request_at(
+            &state,
+            &post_analyze_req(b"", Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(second.status, 409);
+        let err: serde_json::Value = serde_json::from_slice(&second.body).unwrap();
+        assert_eq!(err["error"]["code"], "already_running");
+
+        // A different harness is not blocked by the first run.
+        let other_body = serde_json::to_vec(&serde_json::json!({"harness": "opencode"})).unwrap();
+        let other = handle_request_at(
+            &state,
+            &post_analyze_req(&other_body, Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(other.status, 202);
+
+        drop(gate_tx);
+    }
+
+    #[test]
+    fn analyze_post_validates_frozen_harness_and_json() {
+        let dir = ScratchDir::new("saniwalens-web", "analyze-guards");
+        let state_home = dir.join("state");
+        std::fs::create_dir_all(state_home.join("saniwalens")).unwrap();
+        let mut state = test_state(Some(&state_home), None, None);
+        state.frozen = true;
+        let token = state.token.to_hex();
+        let origin = "http://127.0.0.1:4567";
+        let t0 = Instant::now();
+
+        let frozen = handle_request_at(
+            &state,
+            &post_analyze_req(b"", Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(frozen.status, 409);
+        let frozen_json: serde_json::Value = serde_json::from_slice(&frozen.body).unwrap();
+        assert_eq!(frozen_json["error"]["code"], "frozen_mode");
+
+        let mut open = test_state(Some(&state_home), None, None);
+        open.frozen = false;
+        let open_token = open.token.to_hex();
+
+        for (body, code) in [
+            (b"not json".as_slice(), "invalid_json"),
+            (br#"{"harness":"borg"}"#.as_slice(), "invalid_harness"),
+        ] {
+            let resp = handle_request_at(
+                &open,
+                &post_analyze_req(body, Some(origin), Some(&open_token)),
+                t0,
+            );
+            assert_eq!(resp.status, 400, "body={:?}", String::from_utf8_lossy(body));
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(v["error"]["code"], code);
+        }
+
+        // Missing Origin on POST -> 403 before the handler runs.
+        let no_origin =
+            handle_request_at(&open, &post_analyze_req(b"", None, Some(&open_token)), t0);
+        assert_eq!(no_origin.status, 403);
+
+        // Missing token -> 401.
+        let no_token = handle_request_at(&open, &post_analyze_req(b"", Some(origin), None), t0);
+        assert_eq!(no_token.status, 401);
+
+        // GET on the mutation endpoint -> 405.
+        let get = handle_request_at(&open, &get_req("/api/analyze", "", Some(&open_token)), t0);
+        assert_eq!(get.status, 405);
+
+        // SSE route through the shared router (not the adapter's SSE threads) -> 405.
+        let sse = handle_request_at(
+            &open,
+            &get_req("/api/jobs/abc123/events", "", Some(&open_token)),
+            t0,
+        );
+        assert_eq!(sse.status, 405);
+    }
+
+    #[test]
+    fn analyze_post_honors_explicit_db_lock_with_409() {
+        let dir = ScratchDir::new("saniwalens-web", "analyze-lock");
+        let db = dir.join("store.db");
+        seed_synthetic_store(&db);
+        let state = test_state(None, None, Some(db));
+        let token = state.token.to_hex();
+        let origin = "http://127.0.0.1:4567";
+        let t0 = Instant::now();
+
+        let other_body = serde_json::to_vec(&serde_json::json!({"harness": "kilocode"})).unwrap();
+        let locked = handle_request_at(
+            &state,
+            &post_analyze_req(&other_body, Some(origin), Some(&token)),
+            t0,
+        );
+        assert_eq!(locked.status, 409);
+        let v: serde_json::Value = serde_json::from_slice(&locked.body).unwrap();
+        assert_eq!(v["error"]["code"], "harness_locked");
     }
 }

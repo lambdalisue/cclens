@@ -1882,6 +1882,172 @@ fn integration_analyze_open_sse_exits_cleanly_on_shutdown() {
     );
 }
 
+// ---- Slice 3 Task 2: config.toml GUI editor ----
+
+fn post_config(addr: SocketAddr, token: &str, body: &[u8]) -> HttpResponse {
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    send_http(
+        addr,
+        "POST",
+        "/api/config",
+        &[
+            ("Origin", &origin),
+            ("X-Saniwalens-Token", token),
+            ("Content-Type", "application/json"),
+        ],
+        body,
+    )
+}
+
+fn get_config(addr: SocketAddr, token: &str) -> HttpResponse {
+    send_http(
+        addr,
+        "GET",
+        "/api/config",
+        &[("X-Saniwalens-Token", token)],
+        &[],
+    )
+}
+
+#[test]
+fn integration_config_get_post_round_trip_over_tcp() {
+    let dir = ScratchDir::new("saniwalens-web-config", "roundtrip");
+    let handle = ServerHandle::spawn(synthetic_config(&dir, None, false), 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    // The config path resolves under the synthetic XDG_CONFIG_HOME.
+    let before = get_config(addr, &token);
+    assert_eq!(before.status, 200);
+    let before_json = before.json();
+    assert_eq!(before_json["exists"], false);
+    let path = before_json["path"]
+        .as_str()
+        .expect("config path")
+        .to_string();
+    assert!(path.starts_with(dir.join("config").display().to_string().as_str()));
+
+    // Seed a hand-edited file with comments and unknown keys.
+    let seed = "# hand-kept comment\nunknown_key = 42\ndefault_harness = \"claude\"\n\n[profiles.work]\nharness = \"opencode\"\n";
+    std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
+    std::fs::write(&path, seed).unwrap();
+
+    // Language toggle "save as default" writes just the language.
+    let saved = post_config(addr, &token, br#"{"language":"ja"}"#);
+    assert_eq!(
+        saved.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&saved.body)
+    );
+    assert_eq!(saved.json()["resolved_language"], "ja");
+
+    // Full settings save: harness, profile upsert, comment preservation.
+    let updated = post_config(
+        addr,
+        &token,
+        br#"{"default_harness":"kilocode","profiles":{"home":"kilocode"}}"#,
+    );
+    assert_eq!(updated.status, 200);
+    let updated_json = updated.json();
+    assert_eq!(updated_json["exists"], true);
+    assert_eq!(updated_json["default_harness"], "kilocode");
+    assert_eq!(updated_json["language"], "ja");
+    assert_eq!(updated_json["profiles"]["work"]["harness"], "opencode");
+    assert_eq!(updated_json["profiles"]["home"]["harness"], "kilocode");
+
+    // GET reflects the persisted file; comments and unknown keys survived.
+    let after = get_config(addr, &token);
+    assert_eq!(after.status, 200);
+    assert_eq!(after.json(), updated_json);
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("# hand-kept comment\n"), "{written}");
+    assert!(written.contains("unknown_key = 42\n"), "{written}");
+    assert!(
+        written.contains("default_harness = \"kilocode\"\n"),
+        "{written}"
+    );
+    assert!(written.contains("language = \"ja\"\n"), "{written}");
+
+    // Invalid values are rejected without touching the file.
+    for (body, code) in [
+        (r#"{"default_harness":"borg"}"#, "invalid_harness"),
+        (r#"{"language":"xx"}"#, "invalid_language"),
+        (r#"{"profiles":{"bad name":"claude"}}"#, "invalid_profile"),
+        (r#"{"profiles":{"x]y":"claude"}}"#, "invalid_profile"),
+    ] {
+        let rejected = post_config(addr, &token, body.as_bytes());
+        assert_eq!(rejected.status, 400, "{body}");
+        assert_eq!(rejected.json()["error"]["code"], code, "{body}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), written);
+
+    handle.shutdown();
+}
+
+#[test]
+fn integration_config_post_guards_over_tcp() {
+    let dir = ScratchDir::new("saniwalens-web-config", "guards");
+    let handle = ServerHandle::spawn(synthetic_config(&dir, None, false), 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+
+    // Missing token -> 401.
+    let no_token = send_http(
+        addr,
+        "POST",
+        "/api/config",
+        &[("Origin", &origin), ("Content-Type", "application/json")],
+        br#"{"language":"ja"}"#,
+    );
+    assert_eq!(no_token.status, 401);
+
+    // Missing Origin -> 403.
+    let no_origin = send_http(
+        addr,
+        "POST",
+        "/api/config",
+        &[
+            ("X-Saniwalens-Token", &token),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"language":"ja"}"#,
+    );
+    assert_eq!(no_origin.status, 403);
+
+    // Over-cap body -> 413 via the shared route guard.
+    let big = vec![b'x'; MAX_BODY_BYTES + 1];
+    let too_big = send_http(
+        addr,
+        "POST",
+        "/api/config",
+        &[
+            ("Origin", &origin),
+            ("X-Saniwalens-Token", &token),
+            ("Content-Type", "application/json"),
+        ],
+        &big,
+    );
+    assert_eq!(too_big.status, 413);
+
+    handle.shutdown();
+
+    // Frozen mode rejects the mutation but still serves the read.
+    let frozen = ServerHandle::spawn(synthetic_config(&dir, None, true), 0).unwrap();
+    let frozen_addr = frozen.addr();
+    let frozen_url = frozen.issue_launch_url().unwrap();
+    let frozen_token = exchange_token(frozen_addr, &frozen_url);
+    let denied = post_config(frozen_addr, &frozen_token, br#"{"language":"ja"}"#);
+    assert_eq!(denied.status, 409);
+    assert_eq!(denied.json()["error"]["code"], "frozen_mode");
+    let readable = get_config(frozen_addr, &frozen_token);
+    assert_eq!(readable.status, 200);
+    frozen.shutdown();
+}
+
 #[test]
 fn e2e_analyze_post_sse_completion_reflects_doctor() {
     let dir = ScratchDir::new("saniwalens-web-e2e", "analyze-loop");

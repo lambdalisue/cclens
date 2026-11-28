@@ -58,6 +58,8 @@ test("directive add rebuilds preview and carries into plan request and cli comma
     await route.abort();
   });
   await openOptimize(page);
+  await page.getByRole("button", { name: "Generate briefing" }).click();
+  await expect(page.locator(".briefing-text")).toBeVisible();
 
   const input = page.locator(".directive-input");
   await expect(input).toHaveAttribute("maxlength", "2000");
@@ -96,6 +98,8 @@ test("directive edges: empty ignored, long passes through, twenty is the ceiling
   const briefingRequests: { directives?: unknown }[] = [];
   await stubBriefing(page, briefingRequests);
   await openOptimize(page);
+  await page.getByRole("button", { name: "Generate briefing" }).click();
+  await expect(page.locator(".briefing-text")).toBeVisible();
 
   const input = page.locator(".directive-input");
   const add = page.getByRole("button", { name: "Add and rebuild" });
@@ -114,10 +118,13 @@ test("directive edges: empty ignored, long passes through, twenty is the ceiling
     (b) => Array.isArray(b.directives) && (b.directives as string[]).some((d) => d.length === 600),
   );
   expect(withLong).toBeDefined();
+  await expect(page.locator(".briefing-text")).toContainText(`- ${long}`);
 
   for (let i = 2; i <= 20; i += 1) {
     await input.fill(`note ${i}`);
     await add.click();
+    await expect(page.locator(".briefing-text")).toContainText(`- note ${i}`);
+    await expect(page.locator(".directives-list .directive-row")).toHaveCount(i);
   }
   await expect(page.locator(".directives-list .directive-row")).toHaveCount(20);
   await expect(add).toBeDisabled();

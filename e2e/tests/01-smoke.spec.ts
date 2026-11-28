@@ -19,6 +19,7 @@ test("launch, exchange, overview, EN/JA toggle", async ({ page }) => {
   await gotoWithExchange(page, srv.launchUrl);
   await expect(page.locator("#nav-tab-overview")).toBeVisible();
   await expect(page.locator("#app")).toContainText(/saniwalens|Health|Overview/i);
+  await expect(page.locator(".boot-loading")).toHaveCount(0);
 
   const reused = await exchangeDirectly(srv.port, srv.exchangeCode).catch(() => null);
   expect(reused).toBeNull();

@@ -29,3 +29,7 @@ just e2e
 - Each spec spawns `saniwalens web --no-open --port 0` with an isolated temp `HOME` (synthetic empty state).
 - Session tokens and exchange codes never land in test attachments or logs.
 - `e2e/` is excluded from `cargo publish` via `Cargo.toml` `exclude` and is not referenced by `flake.nix` `proseSources`, so `nix build` and `cargo build` never need Node.
+
+## CI
+
+Separate workflow `.github/workflows/e2e.yml` (Chromium only, `ubuntu-latest`). Failure artifacts: `e2e/playwright-report`, `e2e/test-results`. Never gates `cargo test` or `cargo deny`; Node 22 and browser install happen only in this job.

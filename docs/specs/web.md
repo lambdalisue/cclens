@@ -416,7 +416,13 @@ body).
   `POST /api/optimize/apply`, `POST /api/optimize/rollback` (Slice 4):
   Preview briefings, run headless plan generation with SSE streaming, review
   per-file diffs visually, apply selected items with backups, and roll back
-  from `$XDG_STATE_HOME/saniwalens/backups/`.
+  from `$XDG_STATE_HOME/saniwalens/backups/`. The safety decisions those
+  endpoints will call already live as pure functions in
+  `src/core/optimize_apply.rs` (Task 1): allowlist predicate over resolved
+  paths, dependency-free SHA-256, pre-write checksum comparison, frozen-mode
+  predicate, manifest round-trip with validation, restore precondition,
+  strict plan-text parser (applicable vs proposal-only), and line diff —
+  pinned by `tests/web_optimize_safety.rs` with synthetic fixtures only.
 
 ## Vertical Slice Roadmap
 

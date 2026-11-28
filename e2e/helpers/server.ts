@@ -1,0 +1,62 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
+import type { TempHome } from "./seed.js";
+
+export interface WebServer {
+  proc: ChildProcess;
+  port: number;
+  exchangeCode: string;
+  launchUrl: string;
+}
+
+const LAUNCH_RE = /http:\/\/127\.0\.0\.1:(\d+)\/#exchange=([0-9a-fA-F]+)/;
+
+export async function startWeb(home: TempHome, extraArgs: string[] = []): Promise<WebServer> {
+  const repoRoot = new URL("../../", import.meta.url).pathname;
+  const bin = `${repoRoot}target/debug/saniwalens`;
+  const proc = spawn(bin, ["web", "--no-open", "--port", "0", ...extraArgs], {
+    env: { ...process.env, ...home.env },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stderr = "";
+  const found = new Promise<WebServer>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`launch URL not seen; stderr=${stderr.slice(-500)}`)), 15_000);
+    proc.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString();
+      const m = LAUNCH_RE.exec(stderr);
+      if (m) {
+        clearTimeout(timer);
+        resolve({
+          proc,
+          port: Number(m[1]),
+          exchangeCode: m[2],
+          launchUrl: m[0],
+        });
+      }
+    });
+    proc.on("error", reject);
+    proc.on("exit", (code) => reject(new Error(`server exited early code=${code} stderr=${stderr.slice(-500)}`)));
+  });
+  const srv = await found;
+  await delay(200);
+  if (proc.exitCode !== null) {
+    throw new Error(`server died after launch; stderr=${stderr.slice(-500)}`);
+  }
+  return srv;
+}
+
+export async function stopWeb(srv: WebServer): Promise<void> {
+  if (srv.proc.exitCode !== null) {
+    return;
+  }
+  srv.proc.kill("SIGTERM");
+  await delay(800);
+  if (srv.proc.exitCode === null) {
+    srv.proc.kill("SIGKILL");
+    await delay(400);
+  }
+}
+
+export function apiHeaders(token: string): Record<string, string> {
+  return { "X-Saniwalens-Token": token, "Content-Type": "application/json" };
+}

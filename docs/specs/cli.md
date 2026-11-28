@@ -516,7 +516,7 @@ contracts live in `web.md` (`src/web/`).
 
 ```
 saniwalens optimize [--projects <dir>] [--db <path>] [--scope global|project[:<slug>]]
-                [--frozen] [--print] [--verbose] [--timeout <DURATION>] [--apply]
+                [--directive <note>]... [--frozen] [--print] [--verbose] [--timeout <DURATION>] [--apply]
                 [--language en|ja]
 ```
 
@@ -603,6 +603,14 @@ effort for evidence the store cannot hold (the real CLAUDE.md, rules, hooks).
 Embedding the headline and pointing at the queryable store is what stops the
 session re-deriving what `analyze` already computed.
 
+**User orders.** `--directive <note>` (repeatable, up to 20) appends a `## User
+directives` section after the evidence, e.g. "skills look unused but must stay
+enabled". Each note is collapsed to one line and capped at
+`DIRECTIVE_MAX_CHARS`; blank notes vanish and overlong lists are refused, so the
+preview can be rebuilt with constraints without reshaping the evidence. The same
+orders travel into the headless plan run. `--directive` cannot be combined with
+`--apply`.
+
 **The briefing is never passed on argv.** It holds concrete paths and error
 excerpts that may be sensitive, and a process argument is world-visible (`ps`).
 The launch writes it to a private temp file and passes the agent only a
@@ -617,8 +625,9 @@ user has opted into seeing it.
 
 **Pure core, thin shell.** Prompt composition is a pure transform in
 `core::optimize` (`render_briefing` for the Markdown report with empty sections
-omitted and long lists capped, `instructions` for the role, `launch_prompt` for
-the argv pointer); only the temp-file write and process launch are I/O.
+omitted and long lists capped, `render_briefing_with_directives` for the same
+report plus the user's own orders, `instructions` for the role, `launch_prompt`
+for the argv pointer); only the temp-file write and process launch are I/O.
 Findings split the same way: the shell fetches rows (`findings_input` in
 `cli/mod.rs`) and hands them to the pure assembly in `core::findings` (joins,
 named caps such as `TOP_COMMANDS_LIMIT` and `EXAMPLES_PER_CATEGORY`, scope

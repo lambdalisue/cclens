@@ -136,11 +136,17 @@ function apiDetail(err) {
 
 function optimizeDraft() {
   const saved = state.optimize.draft;
-  if (saved) return saved;
+  if (saved) {
+    if (!Array.isArray(saved.directives)) saved.directives = [];
+    if (typeof saved.directiveInput !== "string") saved.directiveInput = "";
+    return saved;
+  }
   return {
     harness: (state.filter && state.filter.harness) || "",
     scope: (state.filter && state.filter.scope) || "",
     language: state.lang,
+    directives: [],
+    directiveInput: "",
   };
 }
 
@@ -148,7 +154,12 @@ function optimizeTarget() {
   const draft = optimizeDraft();
   const harness = draft.harness || (state.filter && state.filter.harness) || undefined;
   const scope = draft.scope || undefined;
-  return { harness, scope, language: draft.language || state.lang };
+  const directives = Array.isArray(draft.directives)
+    ? draft.directives.map((d) => String(d).trim()).filter(Boolean).slice(0, 20)
+    : [];
+  const target = { harness, scope, language: draft.language || state.lang };
+  if (directives.length > 0) target.directives = directives;
+  return target;
 }
 
 function optimizeItemsFor(selectedPaths) {
@@ -890,6 +901,8 @@ const actions = {
       harness: (state.filter && state.filter.harness) || "",
       scope,
       language: state.lang,
+      directives: [],
+      directiveInput: "",
     };
     state.optimize.briefing = null;
     state.optimize.briefingError = null;
@@ -911,11 +924,34 @@ const actions = {
         harness: (state.filter && state.filter.harness) || "",
         scope: (state.filter && state.filter.scope) || "",
         language: state.lang,
+        directives: [],
+        directiveInput: "",
       };
     }
     state.optimize.draft[field] = value;
     state.optimize.briefingError = null;
     rerender();
+  },
+  onOptimizeAddDirective() {
+    const draft = optimizeDraft();
+    const text = String(draft.directiveInput || "").trim();
+    if (!text) return;
+    const list = Array.isArray(draft.directives) ? draft.directives : [];
+    if (list.length >= 20) return;
+    state.optimize.draft = { ...draft, directives: [...list, text], directiveInput: "" };
+    state.optimize.briefingError = null;
+    rerender();
+    runOptimizeBriefing();
+  },
+  onOptimizeRemoveDirective(idx) {
+    const draft = optimizeDraft();
+    const list = Array.isArray(draft.directives) ? draft.directives.slice() : [];
+    if (idx < 0 || idx >= list.length) return;
+    list.splice(idx, 1);
+    state.optimize.draft = { ...draft, directives: list };
+    state.optimize.briefingError = null;
+    rerender();
+    runOptimizeBriefing();
   },
   onOptimizeBriefing() {
     runOptimizeBriefing();

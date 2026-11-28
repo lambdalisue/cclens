@@ -185,6 +185,11 @@ struct OptimizeScopeRequest {
     scope: Option<String>,
     #[serde(default)]
     language: Option<String>,
+    /// User orders appended to the briefing, e.g. "skills look unused but
+    /// must stay enabled". Empty strings vanish in `core`; overlong lists
+    /// fail here so one request cannot smuggle a second briefing.
+    #[serde(default)]
+    directives: Option<Vec<String>>,
 }
 
 impl OptimizeScopeRequest {
@@ -194,6 +199,7 @@ impl OptimizeScopeRequest {
                 harness: None,
                 scope: None,
                 language: None,
+                directives: None,
             });
         }
         serde_json::from_slice(body).map_err(|_| WebError::BadRequest {
@@ -208,6 +214,7 @@ struct ResolvedScope {
     scope: ScopeFilter,
     scope_label: String,
     language: AdvisorLanguage,
+    directives: Vec<String>,
 }
 
 fn resolve_scope_request(
@@ -244,22 +251,49 @@ fn resolve_scope_request(
             ),
         })?,
     };
+    let directives = match req.directives.as_deref() {
+        None => Vec::new(),
+        Some(list) => {
+            if list.len() > optimize_mod::DIRECTIVES_MAX_COUNT {
+                return Err(WebError::BadRequest {
+                    code: "too_many_directives",
+                    message: format!(
+                        "at most {} directives are accepted",
+                        optimize_mod::DIRECTIVES_MAX_COUNT
+                    ),
+                });
+            }
+            for item in list {
+                if item.chars().count() > 2000 {
+                    return Err(WebError::BadRequest {
+                        code: "directive_too_long",
+                        message: "each directive must be at most 2000 characters".to_string(),
+                    });
+                }
+            }
+            list.iter()
+                .filter_map(|d| optimize_mod::sanitize_directive(d))
+                .collect()
+        }
+    };
     Ok(ResolvedScope {
         harness,
         scope,
         scope_label,
         language,
+        directives,
     })
 }
 
 /// The CLI command that reproduces this briefing: harness plus the non-default
-/// scope/language, and `--frozen` when the server itself is frozen (a frozen
-/// CLI skips the refresh, matching what the server read).
+/// scope/language, user directives, and `--frozen` when the server itself is
+/// frozen (a frozen CLI skips the refresh, matching what the server read).
 fn cli_command(
     harness: Harness,
     scope_label: &str,
     language: AdvisorLanguage,
     frozen: bool,
+    directives: &[String],
 ) -> String {
     let mut cmd = format!("saniwalens optimize --harness {}", harness.label());
     if scope_label != "all" {
@@ -268,10 +302,25 @@ fn cli_command(
     if language != AdvisorLanguage::En {
         cmd.push_str(&format!(" --language {}", language.label()));
     }
+    for d in directives {
+        cmd.push_str(&format!(" --directive {}", shell_quote(d)));
+    }
     if frozen {
         cmd.push_str(" --frozen");
     }
     cmd
+}
+
+/// Single-quote one CLI value, so a directive with spaces survives copy-paste.
+fn shell_quote(raw: &str) -> String {
+    if raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_-./:".contains(c))
+        && !raw.is_empty()
+    {
+        return raw.to_string();
+    }
+    format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
 fn run_mode_label(harness: Harness) -> &'static str {
@@ -306,7 +355,12 @@ pub(crate) fn handle_briefing(
         crate::cli::collect_findings(&store, TimeRange::ALL).map_err(WebError::Internal)?;
     let mut copy = resolved.harness.copy();
     copy.language = resolved.language;
-    let briefing = optimize_mod::render_briefing(&findings, &resolved.scope, &copy);
+    let briefing = optimize_mod::render_briefing_with_directives(
+        &findings,
+        &resolved.scope,
+        &copy,
+        &resolved.directives,
+    );
 
     #[derive(serde::Serialize)]
     struct GlobalSummary {
@@ -326,6 +380,7 @@ pub(crate) fn handle_briefing(
         scope: String,
         language: &'static str,
         briefing: String,
+        directives: Vec<String>,
         summary: BriefingSummary,
         cli_command: String,
     }
@@ -341,6 +396,7 @@ pub(crate) fn handle_briefing(
         scope: resolved.scope_label.clone(),
         language: resolved.language.label(),
         briefing,
+        directives: resolved.directives.clone(),
         summary: BriefingSummary {
             projects,
             global: GlobalSummary {
@@ -354,6 +410,7 @@ pub(crate) fn handle_briefing(
             &resolved.scope_label,
             resolved.language,
             state.frozen,
+            &resolved.directives,
         ),
     })
 }
@@ -366,6 +423,7 @@ struct PlanRunParams {
     harness: Harness,
     scope: ScopeFilter,
     language: AdvisorLanguage,
+    directives: Vec<String>,
     db_path: PathBuf,
     plans_dir: PathBuf,
     job_id: String,
@@ -542,7 +600,12 @@ fn run_plan_once(
         .map_err(|err| PlanError::Briefing(err.to_string()))?;
     let mut copy = params.harness.copy();
     copy.language = params.language;
-    let briefing = optimize_mod::render_briefing(&findings, &params.scope, &copy);
+    let briefing = optimize_mod::render_briefing_with_directives(
+        &findings,
+        &params.scope,
+        &copy,
+        &params.directives,
+    );
     let db_display = params.db_path.display().to_string();
 
     let (binary, leading) = match std::env::var_os(STUB_ENV).filter(|v| !v.is_empty()) {
@@ -647,6 +710,7 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
             &resolved.scope_label,
             resolved.language,
             state.frozen,
+            &resolved.directives,
         );
         let body = serde_json::to_vec(&InteractiveRefusal {
             error: ErrorBody {
@@ -696,6 +760,7 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
         harness: resolved.harness,
         scope: resolved.scope,
         language: resolved.language,
+        directives: resolved.directives,
         db_path,
         plans_dir,
         job_id: job_id.clone(),
@@ -1303,6 +1368,7 @@ mod tests {
             harness: Harness::Opencode,
             scope: ScopeFilter::All,
             language: AdvisorLanguage::En,
+            directives: Vec::new(),
             db_path: db_path.to_path_buf(),
             plans_dir: plans.to_path_buf(),
             job_id: format!("job-{}", scratch_tag(scratch)),

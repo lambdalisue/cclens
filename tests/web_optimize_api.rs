@@ -1036,3 +1036,61 @@ fn optimize_post_endpoints_require_origin_and_token() {
 
     handle.shutdown();
 }
+
+#[test]
+fn briefing_carries_user_directives_and_rejects_overflow() {
+    let dir = ScratchDir::new("saniwalens-web-opt", "directives");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(handle.addr(), &launch_url);
+
+    let resp = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/briefing",
+        &serde_json::json!({
+            "harness": "opencode",
+            "directives": ["skills look unused but must stay enabled"],
+        }),
+    );
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let body = resp.json();
+    assert!(
+        body["briefing"]
+            .as_str()
+            .unwrap()
+            .contains("## User directives"),
+        "{body}"
+    );
+    assert!(
+        body["briefing"]
+            .as_str()
+            .unwrap()
+            .contains("skills look unused but must stay enabled"),
+        "{body}"
+    );
+    assert!(
+        body["cli_command"]
+            .as_str()
+            .unwrap()
+            .contains("--directive"),
+        "{body}"
+    );
+
+    let too_many: Vec<String> = (0..21).map(|i| format!("note {i}")).collect();
+    let resp = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/briefing",
+        &serde_json::json!({ "harness": "opencode", "directives": too_many }),
+    );
+    assert_eq!(resp.status, 400, "{}", String::from_utf8_lossy(&resp.body));
+
+    handle.shutdown();
+}

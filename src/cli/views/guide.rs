@@ -664,7 +664,16 @@ pub(crate) fn run_guide<R: BufRead, W: Write>(
                 if next_step_runs_handoff(&current) {
                     super::super::handoff::run_apply(&sess, None, &filter, true, None, env)
                 } else {
-                    super::super::optimize(&sess, None, &filter, true, false, false, None)
+                    super::optimize_run::optimize(
+                        &sess,
+                        None,
+                        &filter,
+                        &[],
+                        true,
+                        false,
+                        false,
+                        None,
+                    )
                 }
             });
             if let Err(e) = attempted {

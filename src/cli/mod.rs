@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::adapter::harness::{AnalyzeStats, Harness};
-use crate::cli::report::{Style, eprint_freshness, eprint_language_decision, freshness_line};
+use crate::cli::report::{Style, eprint_freshness, freshness_line};
 use crate::core::findings;
 use crate::core::optimize as optimize_mod;
 use crate::core::period::TimeRange;
@@ -261,6 +261,10 @@ enum Command {
         /// project:<slug>.
         #[arg(long)]
         scope: Option<String>,
+        /// Extra order appended to the briefing, e.g. "skills look unused
+        /// but must stay enabled". Repeatable, up to 20.
+        #[arg(long = "directive")]
+        directives: Vec<String>,
         /// Use the existing store as-is; skip the analyze step.
         #[arg(long)]
         frozen: bool,
@@ -520,6 +524,7 @@ pub fn run() -> Result<()> {
             projects,
             db,
             scope,
+            directives,
             frozen,
             print,
             verbose,
@@ -539,9 +544,21 @@ pub fn run() -> Result<()> {
             sess.language_source = resolved.language_source;
             let timeout = headless::resolve_timeout(timeout.as_deref())?;
             if apply {
+                if !directives.is_empty() {
+                    anyhow::bail!("--directive cannot be combined with --apply");
+                }
                 return handoff::run_apply(&sess, projects, &filter, frozen, timeout, &env);
             }
-            optimize(&sess, projects, &filter, frozen, print, verbose, timeout)
+            views::optimize_run::optimize(
+                &sess,
+                projects,
+                &filter,
+                &directives,
+                frozen,
+                print,
+                verbose,
+                timeout,
+            )
         }
         Command::Cleanup { list, keep, format } => {
             let fmt = parse_format(format.as_deref())?;
@@ -602,68 +619,8 @@ fn prepare_optimize(
     Ok((findings, db_display, copy))
 }
 
-///
-/// The briefing carries concrete paths and error excerpts that may be sensitive,
-/// so it is written to a private (`0600`) temp file and only a pointer is passed
-/// on argv — never the data, which `ps` would otherwise expose. The file is
-/// removed as soon as the session ends. `--print` instead writes the full prompt
-/// (briefing inline) to stdout for piping / inspection.
-#[allow(clippy::too_many_arguments)]
-fn optimize(
-    sess: &Session,
-    projects: Option<PathBuf>,
-    filter: &ScopeFilter,
-    frozen: bool,
-    print: bool,
-    verbose: bool,
-    timeout: Option<std::time::Duration>,
-) -> Result<()> {
-    eprint_language_decision(verbose, sess.language_source, sess.language);
-    let (findings, db_display, copy) = prepare_optimize(sess, projects, frozen)?;
-
-    // The launch shape is the harness's own data (`Harness::launch_command`,
-    // beside its other arms), so the shell names no harness here.
-    let (binary, leading, run_mode) = sess.harness.launch_command();
-
-    // One seam from here: the payload (the full prompt, or the rendered
-    // briefing behind a private pointer file) and the mode are decided, then
-    // `deliver` runs them against the process adapter — the launch shape and
-    // run mode coming from the harness's data arms (`docs/specs/harness.md`).
-    let plan = match delivery_mode(print, run_mode) {
-        DeliveryMode::Print => DeliveryPlan::print(optimize_mod::compose_prompt(
-            &findings,
-            &db_display,
-            filter,
-            &copy,
-        )),
-        mode => DeliveryPlan::launch(
-            (binary, leading),
-            mode,
-            optimize_mod::render_briefing(&findings, filter, &copy),
-            sess.harness.display_name(),
-            verbose,
-            sess.harness.run_line_renderer(),
-            timeout,
-            |path| {
-                optimize_mod::launch_prompt(
-                    &path.to_string_lossy(),
-                    &db_display,
-                    filter,
-                    &copy,
-                    run_mode,
-                )
-            },
-        ),
-    };
-    deliver(plan, &mut ProcessAdvisor)?;
-    Ok(())
-}
-
 /// Gather the COMPLETE analysis the optimization briefing carries: fetch the
-/// store's rows and hand them to the pure assembly in `core::findings`. The
-/// shell's half is the queries and the store-row → plain-row mapping; every
-/// join, cap, and sort lives in the core where it is testable
-/// (`pbi/2026-10-29-04-feat-findings-assembly-core.md`).
+/// store's rows and hand them to the pure assembly in `core::findings`.
 pub(crate) fn collect_findings(store: &Store, window: TimeRange) -> Result<optimize_mod::Findings> {
     Ok(findings::collect_findings(&findings_input(store, window)?))
 }

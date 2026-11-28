@@ -373,6 +373,61 @@ decision specifically and keep going on everything else — do not hand the whol
 /// (the default). Any section with no data is omitted so the prompt never
 /// carries an empty heading.
 pub fn render_briefing(f: &Findings, filter: &ScopeFilter, copy: &HarnessCopy) -> String {
+    render_briefing_with_directives(f, filter, copy, &[])
+}
+
+/// Ceiling for one user directive, in characters. Notes are the user's own
+/// words, so they render as text — but still single-line and capped, so one
+/// pasted log cannot sprawl across the prompt.
+pub const DIRECTIVE_MAX_CHARS: usize = 500;
+
+/// Ceiling for how many directives travel with one briefing. The list is a
+/// short order sheet, not a second briefing.
+pub const DIRECTIVES_MAX_COUNT: usize = 20;
+
+/// One user note collapsed to a single line. Empty notes vanish, so blank
+/// adds never create an empty section.
+pub fn sanitize_directive(raw: &str) -> Option<String> {
+    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let single = single.trim().to_string();
+    if single.is_empty() {
+        return None;
+    }
+    let cut = single.chars().count() > DIRECTIVE_MAX_CHARS;
+    let mut text: String = single.chars().take(DIRECTIVE_MAX_CHARS).collect();
+    if cut {
+        text.push('…');
+    }
+    Some(text)
+}
+
+/// Same briefing plus the user's own orders, so a preview can be re-built
+/// with notes like "skills look unused but must stay enabled". Directives
+/// are appended last, after the evidence, so they read as orders about the
+/// analysis rather than as part of it.
+pub fn render_briefing_with_directives(
+    f: &Findings,
+    filter: &ScopeFilter,
+    copy: &HarnessCopy,
+    directives: &[String],
+) -> String {
+    let mut out = render_briefing_inner(f, filter, copy);
+    let clean: Vec<String> = directives
+        .iter()
+        .take(DIRECTIVES_MAX_COUNT)
+        .filter_map(|d| sanitize_directive(d))
+        .collect();
+    if !clean.is_empty() {
+        out.push_str("\n## User directives\n");
+        out.push_str("The user added these orders after reading the preview. Treat them as hard constraints on the plan.\n");
+        for d in &clean {
+            out.push_str(&format!("- {d}\n"));
+        }
+    }
+    truncate_briefing(out)
+}
+
+fn render_briefing_inner(f: &Findings, filter: &ScopeFilter, copy: &HarnessCopy) -> String {
     let mut out = String::from("# saniwalens analysis\n");
 
     if filter.includes_global() {
@@ -504,7 +559,7 @@ pub fn render_briefing(f: &Findings, filter: &ScopeFilter, copy: &HarnessCopy) -
         );
     }
 
-    truncate_briefing(out)
+    out
 }
 
 /// Defensive ceiling for an error excerpt rendered into the briefing, in
@@ -725,10 +780,21 @@ pub fn compose_prompt(
     filter: &ScopeFilter,
     copy: &HarnessCopy,
 ) -> String {
+    compose_prompt_with_directives(f, db_path, filter, copy, &[])
+}
+
+/// Same prompt plus user orders, for `--print --directive ...` and re-builds.
+pub fn compose_prompt_with_directives(
+    f: &Findings,
+    db_path: &str,
+    filter: &ScopeFilter,
+    copy: &HarnessCopy,
+    directives: &[String],
+) -> String {
     format!(
         "{}\n\n{}",
         preamble(db_path, filter, copy),
-        render_briefing(f, filter, copy)
+        render_briefing_with_directives(f, filter, copy, directives)
     )
 }
 
@@ -2046,5 +2112,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn empty_directives_leave_the_briefing_byte_identical() {
+        let plain = render_briefing(&findings(), &ScopeFilter::All, &claude_copy());
+        let with_empty = render_briefing_with_directives(
+            &findings(),
+            &ScopeFilter::All,
+            &claude_copy(),
+            &["   ".to_string(), String::new()],
+        );
+        assert_eq!(plain, with_empty);
+    }
+
+    #[test]
+    fn directives_append_as_orders_after_the_evidence() {
+        let brief = render_briefing_with_directives(
+            &findings(),
+            &ScopeFilter::All,
+            &claude_copy(),
+            &["skills look unused but must stay enabled".to_string()],
+        );
+        assert!(brief.contains("## User directives"));
+        assert!(brief.contains("- skills look unused but must stay enabled"));
+        // Orders sit after the evidence, not inside it: the last evidence
+        // section opens before the directives section does.
+        let evidence = brief.find("## Unused").expect("evidence renders");
+        let orders = brief.find("## User directives").expect("orders render");
+        assert!(evidence < orders);
+    }
+
+    #[test]
+    fn directive_input_is_capped_and_single_line() {
+        assert_eq!(sanitize_directive("   "), None);
+        let long = "x".repeat(DIRECTIVE_MAX_CHARS + 10);
+        let clean = sanitize_directive(&long).expect("long note caps, not drops");
+        assert!(clean.ends_with('…'));
+        assert_eq!(clean.chars().count(), DIRECTIVE_MAX_CHARS + 1);
+        let two_lines = sanitize_directive("keep skills\nignore everything else");
+        assert_eq!(
+            two_lines.as_deref(),
+            Some("keep skills ignore everything else")
+        );
     }
 }

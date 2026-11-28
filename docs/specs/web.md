@@ -433,7 +433,11 @@ body).
   The HTTP wiring on top of both (Task 3) lives in `src/web/optimize.rs`,
   routed from `src/web/mod.rs` with no changes to Slice 3 or Task 1/2 code:
   `POST /api/optimize/briefing` renders the `core::optimize` briefing plus
-  run mode and CLI repro command (read-only, `--frozen`-safe);
+  run mode and CLI repro command (read-only, `--frozen`-safe), with an optional
+  `directives` array (up to 20 notes, each at most 2000 chars) appended as a
+  `## User directives` section — the same orders `POST /api/optimize/plan`
+  carries into the headless run, and the CLI repro command names as
+  `--directive` flags;
   `POST /api/optimize/plan` runs headless harnesses as a `JobManager` job
   (`202`, progress on `GET /api/jobs/:id/events`, structured `error` codes on
   timeout/abnormal exit) behind a `BriefingFile` pointer and the `HeadlessRun`

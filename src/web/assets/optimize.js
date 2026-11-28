@@ -37,19 +37,21 @@ function throwApiError(res, payload) {
 
 /* ---- API client (token header only, never the query string) ---- */
 
-export function postBriefing({ harness, scope, language }) {
+export function postBriefing({ harness, scope, language, directives }) {
   const body = {};
   if (harness) body.harness = harness;
   if (scope) body.scope = scope;
   if (language) body.language = language;
+  if (Array.isArray(directives) && directives.length > 0) body.directives = directives;
   return apiPostJson("/api/optimize/briefing", body);
 }
 
-export function startPlan({ harness, scope, language }) {
+export function startPlan({ harness, scope, language, directives }) {
   const body = {};
   if (harness) body.harness = harness;
   if (scope) body.scope = scope;
   if (language) body.language = language;
+  if (Array.isArray(directives) && directives.length > 0) body.directives = directives;
   return apiPostJson("/api/optimize/plan", body);
 }
 
@@ -199,6 +201,8 @@ export function defaultOptimizeDraft(filter, lang) {
     harness: (filter && filter.harness) || "",
     scope: (filter && filter.scope) || "",
     language: lang === "ja" ? "ja" : "en",
+    directives: [],
+    directiveInput: "",
   };
 }
 
@@ -245,6 +249,51 @@ function scopeOptions(state) {
   return out;
 }
 
+function renderDirectivesEditor(state, actions) {
+  const { lang } = state;
+  const opt = state.optimize;
+  const draft = opt.draft || defaultOptimizeDraft(state.filter, lang);
+  const list = Array.isArray(draft.directives) ? draft.directives : [];
+  const box = el("div", "directives-box");
+  box.append(el("h3", "settings-subhead", t(lang, "optimize.directives_title")));
+  box.append(el("p", "section-desc", t(lang, "optimize.directives_desc")));
+  if (list.length > 0) {
+    const ul = el("ul", "mono directives-list");
+    list.forEach((item, idx) => {
+      const li = el("li", "directive-row");
+      li.append(el("span", "directive-text", item));
+      const del = el("button", "btn-secondary directive-del", t(lang, "optimize.directives_remove"));
+      del.type = "button";
+      del.setAttribute("aria-label", `${t(lang, "optimize.directives_remove")}: ${item.slice(0, 40)}`);
+      del.addEventListener("click", () => actions.onOptimizeRemoveDirective(idx));
+      li.append(del);
+      ul.append(li);
+    });
+    box.append(ul);
+  }
+  const row = el("div", "filter-row directives-row");
+  const input = el("input", "control-input directive-input");
+  input.type = "text";
+  input.value = draft.directiveInput || "";
+  input.setAttribute("placeholder", t(lang, "optimize.directives_placeholder"));
+  input.setAttribute("aria-label", t(lang, "optimize.directives_title"));
+  input.setAttribute("maxlength", "2000");
+  input.addEventListener("input", () => actions.onOptimizeDraftChange("directiveInput", input.value));
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      actions.onOptimizeAddDirective();
+    }
+  });
+  const add = el("button", "btn-secondary", t(lang, "optimize.directives_add"));
+  add.type = "button";
+  add.disabled = !(draft.directiveInput || "").trim() || list.length >= 20;
+  add.addEventListener("click", () => actions.onOptimizeAddDirective());
+  row.append(input, add);
+  box.append(row);
+  return box;
+}
+
 function renderBriefingCard(state, actions) {
   const { lang } = state;
   const opt = state.optimize;
@@ -258,6 +307,8 @@ function renderBriefingCard(state, actions) {
     note.textContent = t(lang, "optimize.frozen");
     sec.append(note);
   }
+
+  sec.append(renderDirectivesEditor(state, actions));
 
   const run = el(
     "button",

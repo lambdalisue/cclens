@@ -3,6 +3,7 @@ pub(crate) mod failures;
 pub(crate) mod guide;
 pub(crate) mod inventory;
 pub(crate) mod models;
+pub(crate) mod optimize_run;
 pub(crate) mod overhead;
 pub(crate) mod prompts;
 pub(crate) mod sessions;

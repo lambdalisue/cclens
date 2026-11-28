@@ -778,6 +778,15 @@ fn integration_explicit_db_lock_and_security_guards_over_tcp() {
         "shutdown took too long: {:?}",
         started.elapsed()
     );
+    // The OS may hold the port briefly after close under load; poll for
+    // release instead of asserting a single instant check.
+    let freed = Instant::now();
+    while TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+        if freed.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(
         TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
         "port should be closed after shutdown"

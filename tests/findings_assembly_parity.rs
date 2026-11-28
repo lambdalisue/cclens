@@ -288,8 +288,11 @@ fn prompts_view_reads_transcripts_only_through_the_adapter() {
     // prompt_text_at, clustering through core::prompt. No direct FS read, no
     // inline transcript parse in the view.
     let view = read_src("src/cli/views/prompts.rs");
+    // Only production code is in scope: the `#[cfg(test)]` helper below it
+    // writes synthetic fixtures with `std::fs::write` as test setup.
+    let production = view.split("#[cfg(test)]").next().unwrap_or(view.as_str());
     assert!(
-        !view.contains("std::fs"),
+        !production.contains("std::fs"),
         "the prompts view must not touch the filesystem directly"
     );
     assert!(

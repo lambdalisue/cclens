@@ -423,6 +423,13 @@ body).
   predicate, manifest round-trip with validation, restore precondition,
   strict plan-text parser (applicable vs proposal-only), and line diff —
   pinned by `tests/web_optimize_safety.rs` with synthetic fixtures only.
+  The backup-backed apply/rollback transaction on top of that core (Task 2)
+  lives in `src/web/optimize_transact.rs`: private `0700` generation dirs
+  with `0600` backup copies and manifest, atomic same-dir temp-plus-rename
+  writes with mode preservation, automatic rollback of the applied prefix on
+  a mid-apply failure, deletion support with recreation on rollback, and a
+  confirm-flagged restore gate over externally modified files — all against
+  synthetic scratch fixtures, with no HTTP or UI code.
 
 ## Vertical Slice Roadmap
 

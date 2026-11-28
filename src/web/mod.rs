@@ -19,6 +19,7 @@ pub mod assets;
 pub mod auth;
 pub mod http;
 pub mod jobs;
+pub mod optimize_transact;
 pub mod query;
 pub mod server;
 

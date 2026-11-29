@@ -352,6 +352,7 @@ fn synthetic_config_with_analyze(
         dev_assets_dir: None,
         analyze,
         now: Instant::now,
+        timeouts: Default::default(),
     }
 }
 

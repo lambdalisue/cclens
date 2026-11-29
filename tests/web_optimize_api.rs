@@ -12,6 +12,8 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use saniwalens::adapter::harness::Harness;
@@ -19,7 +21,8 @@ use saniwalens::core::optimize::AdvisorLanguage;
 use saniwalens::core::optimize_apply::sha256_hex;
 use saniwalens::session_env::{EnvRoots, LanguageSource};
 use saniwalens::store::{IngestBatch, OpenMode, SessionMeta, Store};
-use saniwalens::web::{ServerHandle, WebStateConfig, default_analyze_hook};
+use saniwalens::web::jobs::{JobEvent, MAX_SSE_CONNECTIONS};
+use saniwalens::web::{ServerHandle, WebStateConfig, WebTimeouts, default_analyze_hook};
 
 mod common;
 use common::ScratchDir;
@@ -234,6 +237,7 @@ fn test_config(
         dev_assets_dir: None,
         analyze: default_analyze_hook(),
         now: Instant::now,
+        timeouts: Default::default(),
     }
 }
 
@@ -242,6 +246,55 @@ fn extract_exchange_code(url: &str) -> String {
         .split_once("#exchange=")
         .unwrap_or_else(|| panic!("missing #exchange= fragment in launch URL: {url}"));
     code.trim().to_string()
+}
+
+/// Bounded, non-panicking GET used to probe a server that may be stalled or
+/// hold an open SSE stream: returns the response status parsed from whatever
+/// arrived before the read timeout (`None` when nothing arrived).
+fn try_get_status(
+    addr: SocketAddr,
+    target: &str,
+    extra_headers: &[(&str, &str)],
+    read_timeout: Duration,
+) -> Option<u16> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    stream.set_read_timeout(Some(read_timeout)).ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .ok()?;
+    let mut req = format!(
+        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
+        addr.port()
+    );
+    for (name, value) in extra_headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    // An open SSE stream only ends in a read timeout; the bytes read so far
+    // still carry the status line.
+    let _ = stream.read_to_end(&mut raw);
+    let head = std::str::from_utf8(&raw).ok()?;
+    let status_line = head.split("\r\n").next()?;
+    status_line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Open one SSE stream and never read a byte of it: the raw subscriber that
+/// stalls the server-side stream writer once frames flow.
+fn open_sse_no_read(addr: SocketAddr, token: &str, job_id: &str) -> TcpStream {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .expect("connect stalled SSE reader");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set write timeout");
+    let req = format!(
+        "GET /api/jobs/{job_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Saniwalens-Token: {token}\r\n\r\n",
+        addr.port()
+    );
+    stream.write_all(req.as_bytes()).expect("write SSE request");
+    let _ = stream.flush();
+    stream
 }
 
 fn exchange_token(addr: SocketAddr, launch_url: &str) -> String {
@@ -1259,4 +1312,198 @@ fn briefing_carries_user_directives_and_rejects_overflow() {
     assert_eq!(resp.status, 400, "{}", String::from_utf8_lossy(&resp.body));
 
     handle.shutdown();
+}
+
+/// PBI 11: headers-only clients must not pin the worker pool. All four
+/// workers stall on declared-but-unsent large bodies (a Content-Length above
+/// 1024 is read by the worker, smaller ones are buffered inside tiny_http)
+/// while the queue fills, and with the old unbounded read the accept loop
+/// itself then blocks on the full queue. A normal request must still be
+/// answered within a bounded time once the injected read deadline frees the
+/// workers.
+#[test]
+fn stalled_body_clients_do_not_starve_other_requests() {
+    let dir = ScratchDir::new("saniwalens-web-opt", "stall-body");
+    std::fs::create_dir_all(dir.join(".claude").join("projects")).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &dir.join("work").join("repo"));
+
+    let mut config = test_config(&dir, Some(db), false, Harness::Opencode);
+    config.timeouts = WebTimeouts {
+        body_read: Duration::from_millis(200),
+        ..Default::default()
+    };
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+
+    // Fill every worker and the whole queue with headers-only clients.
+    let mut stalled = Vec::new();
+    for _ in 0..(4 + 16) {
+        let mut stream =
+            TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect("connect staller");
+        let head = format!(
+            "POST /api/auth/exchange HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 65536\r\n\r\n",
+            addr.port()
+        );
+        stream.write_all(head.as_bytes()).expect("write head");
+        let _ = stream.flush();
+        stalled.push(stream);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let started = Instant::now();
+    let mut answered = None;
+    while started.elapsed() < Duration::from_secs(10) {
+        if let Some(status) = try_get_status(addr, "/", &[], Duration::from_secs(2)) {
+            answered = Some(status);
+            break;
+        }
+    }
+    assert_eq!(
+        answered,
+        Some(200),
+        "server never answered a normal request while stalled clients existed"
+    );
+    handle.shutdown();
+}
+
+/// PBI 11: SSE readers that never drain must not hold stream slots forever
+/// once frames flow: the per-write handoff deadline abandons the stalled
+/// streams and frees the slots for the next subscriber.
+#[test]
+fn stalled_sse_readers_release_stream_slots() {
+    let dir = ScratchDir::new("saniwalens-web-opt", "stall-sse");
+    std::fs::create_dir_all(dir.join(".claude").join("projects")).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &dir.join("work").join("repo"));
+
+    let mut config = test_config(&dir, Some(db), false, Harness::Opencode);
+    config.timeouts = WebTimeouts {
+        sse_write: Duration::from_millis(150),
+        ..Default::default()
+    };
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+    let state = Arc::clone(handle.state());
+    let job_id = "job-stall-test".to_string();
+    assert!(state.jobs.try_start(&job_id, Harness::Opencode));
+
+    // Four subscribers that never read a byte take every slot.
+    let mut stalled = Vec::new();
+    for _ in 0..MAX_SSE_CONNECTIONS {
+        stalled.push(open_sse_no_read(addr, &token, &job_id));
+    }
+    let started = Instant::now();
+    while state.jobs.sse_in_use() < MAX_SSE_CONNECTIONS {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the stalled readers never took all {} stream slots",
+            MAX_SSE_CONNECTIONS
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Drive frames until the writers back up, the per-write deadline fires,
+    // and the slots free up; then a new subscriber must get 200 instead of
+    // the 429 the old code returned forever.
+    let frame = JobEvent::progress(&job_id, Harness::Opencode, &"x".repeat(80));
+    let started = Instant::now();
+    let mut freed = None;
+    while started.elapsed() < Duration::from_secs(15) {
+        for _ in 0..1000 {
+            state.jobs.push_event(&job_id, frame.clone());
+        }
+        // A 429 means the stalled readers still hold every slot: keep
+        // storming until the per-write deadline abandons their streams and
+        // a subscription succeeds again.
+        if try_get_status(
+            addr,
+            &format!("/api/jobs/{job_id}/events"),
+            &[("X-Saniwalens-Token", &token)],
+            Duration::from_secs(2),
+        ) == Some(200)
+        {
+            freed = Some(200);
+            break;
+        }
+    }
+    assert_eq!(
+        freed,
+        Some(200),
+        "a new SSE subscription stayed locked out behind stalled readers"
+    );
+    handle.shutdown();
+}
+
+/// PBI 11: shutdown must complete with a stalled SSE reader whose writer is
+/// blocked mid-frame and a job that never finishes: the per-write deadline
+/// (or the shutdown flag) ends the stream instead of hanging the join.
+#[test]
+fn shutdown_completes_with_stalled_sse_and_running_job() {
+    let dir = ScratchDir::new("saniwalens-web-opt", "stall-shutdown");
+    std::fs::create_dir_all(dir.join(".claude").join("projects")).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &dir.join("work").join("repo"));
+
+    let mut config = test_config(&dir, Some(db), false, Harness::Opencode);
+    config.timeouts = WebTimeouts {
+        sse_write: Duration::from_millis(150),
+        ..Default::default()
+    };
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+    let state = Arc::clone(handle.state());
+    let job_id = "job-stall-shutdown".to_string();
+    assert!(state.jobs.try_start(&job_id, Harness::Opencode));
+    let stalled = open_sse_no_read(addr, &token, &job_id);
+    let started = Instant::now();
+    while state.jobs.sse_in_use() < 1 {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the stalled reader never took its stream slot"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Saturate the stalled stream's socket path: 100 x 32 KiB frames per tick
+    // (~3.2 MB / 20 ms) dwarfs every OS socket buffer, so the stream writer is
+    // genuinely blocked mid-write — not idling on a quiet stream — by the time
+    // shutdown runs. The storm stops first; the backlog it queued keeps the
+    // writer blocked for the whole assertion.
+    let stop = Arc::new(AtomicBool::new(false));
+    let storm = {
+        let stop = Arc::clone(&stop);
+        let state = Arc::clone(&state);
+        let job_id = job_id.clone();
+        std::thread::spawn(move || {
+            let frame = JobEvent::progress(&job_id, Harness::Opencode, &"y".repeat(32 * 1024));
+            while !stop.load(Ordering::Relaxed) {
+                for _ in 0..100 {
+                    state.jobs.push_event(&job_id, frame.clone());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    };
+    std::thread::sleep(Duration::from_millis(400));
+    stop.store(true, Ordering::Relaxed);
+    storm.join().unwrap();
+
+    // Bounded shutdown: run it on a thread so a regression fails the test
+    // instead of hanging the whole suite.
+    let shutdowner = std::thread::spawn(move || handle.shutdown());
+    let started = Instant::now();
+    while !shutdowner.is_finished() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "shutdown hung on a stalled SSE stream with a running job"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    shutdowner.join().unwrap();
+    drop(stalled);
 }

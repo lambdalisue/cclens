@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -32,6 +32,44 @@ const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// How long an SSE stream waits for the next job event before re-checking the
 /// shared shutdown flag: `SIGINT`/`SIGTERM` ends every stream within one tick.
 const SSE_RECV_TIMEOUT: Duration = Duration::from_millis(250);
+/// Default deadline for reading one request body. Local browsers post at most
+/// `MAX_BODY_BYTES` instantly, so this is generous yet finite: a client that
+/// sends headers and stalls frees its worker at the deadline instead of
+/// pinning it forever (`tiny_http 0.12` exposes no socket timeouts).
+pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default deadline for handing one write unit (head or frame) to an SSE
+/// stream's writer thread. Per single write, never per frame interval, so a
+/// quiet stream waiting for its next job event is never misread as a stall.
+pub const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many write units may sit in the hand-off channel to an SSE stream's
+/// writer before the producer counts the reader as not draining.
+const SSE_WRITE_CHANNEL_BOUND: usize = 4;
+/// Poll interval while the SSE writer hand-off channel is full: coarse enough
+/// to cost nothing, fine enough that the write deadline stays honest.
+const HAND_OFF_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Wait budgets that bound every blocking wait the HTTP adapter can sit in.
+/// Defaults are generous for local browsers; tests inject millisecond budgets
+/// so stall scenarios stay fast and deterministic.
+#[derive(Debug, Clone, Copy)]
+pub struct WebTimeouts {
+    /// Deadline for reading one request body before the worker abandons the
+    /// connection (a body that arrives late is answered with `408`).
+    pub body_read: Duration,
+    /// Deadline for handing one write unit to an SSE stream writer; a reader
+    /// that stops draining stalls the hand-off and the stream is abandoned,
+    /// freeing its SSE slot.
+    pub sse_write: Duration,
+}
+
+impl Default for WebTimeouts {
+    fn default() -> Self {
+        Self {
+            body_read: BODY_READ_TIMEOUT,
+            sse_write: SSE_WRITE_TIMEOUT,
+        }
+    }
+}
 
 /// Command-line flags for `saniwalens web`.
 #[derive(Debug, Clone, clap::Args)]
@@ -53,30 +91,37 @@ pub struct WebArgs {
 /// Running local HTTP server handle for `saniwalens web` and integration tests.
 ///
 /// Dropping or calling [`ServerHandle::shutdown`] signals all background threads
-/// to exit cleanly and closes the listening socket.
+/// to exit cleanly and closes the listening socket. The listener itself is
+/// owned by the accept loop, which rebuilds it on the same loopback address
+/// after a temporary accept error (see `accept_loop`).
 pub struct ServerHandle {
     addr: SocketAddr,
     state: Arc<WebState>,
-    server: Arc<tiny_http::Server>,
     shutdown: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
     workers: Vec<JoinHandle<()>>,
     sse_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
+/// Bind `127.0.0.1:<port>` ourselves and hand the listener to `tiny_http`:
+/// the explicit listener is what lets the accept loop rebuild the socket on
+/// the same (OS-assigned) address after an accept error.
+fn bind_server(bind_addr: SocketAddrV4) -> Result<(tiny_http::Server, SocketAddr)> {
+    let addr = SocketAddr::from(bind_addr);
+    let listener =
+        TcpListener::bind(addr).map_err(|err| anyhow::anyhow!("bind http://{addr}: {err}"))?;
+    let bound = listener.local_addr().context("read bound HTTP address")?;
+    let server = tiny_http::Server::from_listener(listener, None)
+        .map_err(|err| anyhow::anyhow!("start http server on {bound}: {err}"))?;
+    Ok((server, bound))
+}
+
 impl ServerHandle {
     /// Bind strictly to `127.0.0.1:<port>`, construct [`WebState`] with the
     /// OS-assigned port, and start the accept loop + bounded worker pool.
     pub fn spawn(config: WebStateConfig, port: u16) -> Result<Self> {
-        let bind_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
-        let server = tiny_http::Server::http(bind_addr)
-            .map_err(|err| anyhow::anyhow!("bind http://{bind_addr}: {err}"))?;
-        let addr = server
-            .server_addr()
-            .to_ip()
-            .context("HTTP server bound a non-IP address")?;
+        let (server, addr) = bind_server(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
         let state = Arc::new(config.into_state(addr.port())?);
-        let server = Arc::new(server);
         // The shutdown flag lives on the shared state so the dedicated SSE
         // stream readers observe the same signal as the accept loop.
         let shutdown = Arc::clone(&state.shutdown);
@@ -99,19 +144,17 @@ impl ServerHandle {
             workers.push(join);
         }
 
-        let accept_server = Arc::clone(&server);
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_thread = thread::Builder::new()
             .name("saniwalens-web-accept".to_string())
             .spawn(move || {
-                accept_loop(&accept_server, &accept_shutdown, tx);
+                accept_loop(server, addr, &accept_shutdown, tx);
             })
             .context("spawn HTTP accept thread")?;
 
         Ok(Self {
             addr,
             state,
-            server,
             shutdown,
             accept_thread: Some(accept_thread),
             workers,
@@ -157,7 +200,8 @@ impl ServerHandle {
 
     fn stop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        self.server.unblock();
+        // No `unblock()` here: the accept loop owns the listener now and
+        // wakes within one `ACCEPT_POLL_INTERVAL` tick to see the flag.
         self.join_threads();
     }
 
@@ -200,7 +244,8 @@ impl Drop for ServerHandle {
 }
 
 fn accept_loop(
-    server: &tiny_http::Server,
+    mut server: tiny_http::Server,
+    addr: SocketAddr,
     shutdown: &AtomicBool,
     tx: mpsc::SyncSender<tiny_http::Request>,
 ) {
@@ -215,7 +260,25 @@ fn accept_loop(
                 }
             }
             Ok(None) => continue,
-            Err(_) => break,
+            Err(err) => {
+                // tiny_http 0.12's internal accept thread stops on the first
+                // accept error (it records the error and exits), so the only
+                // ways forward are a rebuilt listener or an explicit stop.
+                // Record the error content and rebuild on the same loopback
+                // address: temporary failures (ECONNABORTED, EMFILE) then
+                // delay acceptance instead of silently ending it.
+                eprintln!("saniwalens web: accept error: {err}; rebuilding listener");
+                drop(server);
+                thread::sleep(ACCEPT_POLL_INTERVAL);
+                match bind_server(SocketAddrV4::new(Ipv4Addr::LOCALHOST, addr.port())) {
+                    Ok((rebuilt, _)) => server = rebuilt,
+                    Err(rebuild) => {
+                        eprintln!("saniwalens web: listener rebuild failed: {rebuild:#}; stopping");
+                        shutdown.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
         }
     }
     drop(tx);
@@ -251,21 +314,168 @@ fn single_header<'a>(headers: &'a [tiny_http::Header], name: &'static str) -> Op
     found
 }
 
+/// Outcome of the deadline-bounded body read in [`read_body_with_deadline`].
+enum BodyOutcome {
+    Complete {
+        req: tiny_http::Request,
+        body: Vec<u8>,
+        body_too_large: bool,
+    },
+    ReadFailed {
+        req: tiny_http::Request,
+    },
+    /// The deadline fired: the worker is freed and never touches the
+    /// connection again (the reader thread owns it until the client acts).
+    TimedOut,
+}
+
+impl BodyOutcome {
+    /// Debug-friendly one-line description for assertions (test-only: the
+    /// struct holds a `tiny_http::Request`, which has no `Debug`).
+    #[cfg(test)]
+    fn describe(&self) -> &'static str {
+        match self {
+            Self::Complete { .. } => "complete",
+            Self::ReadFailed { .. } => "read_failed",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+fn read_body_inline(mut req: tiny_http::Request) -> BodyOutcome {
+    let mut body = Vec::new();
+    let read_cap = (MAX_BODY_BYTES + 1) as u64;
+    if req
+        .as_reader()
+        .take(read_cap)
+        .read_to_end(&mut body)
+        .is_err()
+    {
+        return BodyOutcome::ReadFailed { req };
+    }
+    let body_too_large = body.len() > MAX_BODY_BYTES;
+    if body_too_large {
+        body.truncate(MAX_BODY_BYTES);
+    }
+    BodyOutcome::Complete {
+        req,
+        body,
+        body_too_large,
+    }
+}
+
+/// Read one request body with an injected deadline.
+///
+/// `tiny_http 0.12` exposes no socket timeouts, so the read runs on a helper
+/// thread the worker waits on for at most `deadline`: a client that sends
+/// headers and then stalls frees its worker instead of pinning it forever.
+/// The helper keeps the connection until the read unblocks — a body that
+/// arrives late is answered with `408` and the socket is closed. Note that a
+/// declared body above [`MAX_BODY_BYTES`] takes the fast path and is never
+/// read (the router answers `413`), and that a stalled small body
+/// (Content-Length ≤ 1024) never reaches this code: `tiny_http` buffers it
+/// while building the request.
+fn read_body_with_deadline(req: tiny_http::Request, deadline: Duration) -> BodyOutcome {
+    if req.body_length().is_some_and(|len| len > MAX_BODY_BYTES) {
+        return BodyOutcome::Complete {
+            req,
+            body: Vec::new(),
+            body_too_large: true,
+        };
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    let reader = thread::Builder::new()
+        .name("saniwalens-web-body".to_string())
+        .spawn(move || {
+            let outcome = read_body_inline(req);
+            if let Err(mpsc::SendError(outcome)) = tx.send(outcome)
+                && let BodyOutcome::Complete {
+                    req,
+                    body_too_large: false,
+                    ..
+                } = outcome
+            {
+                // The worker gave up after its deadline and this thread still
+                // owns the connection: tell the late client why, then drop it.
+                respond_request_timeout(req);
+            }
+        });
+    match reader {
+        Ok(_detached) => match rx.recv_timeout(deadline) {
+            Ok(outcome) => outcome,
+            // Deadline hit, or the reader thread died: either way the worker
+            // must not wait any longer and the connection is on its own.
+            Err(_) => BodyOutcome::TimedOut,
+        },
+        Err(err) => {
+            // Thread spawn failure means the process is out of resources. The
+            // failed closure is dropped with the request inside, tiny_http
+            // answers it with its built-in 500, and the worker is freed
+            // exactly like a deadline hit.
+            eprintln!("saniwalens web: failed to spawn body reader thread: {err}");
+            BodyOutcome::TimedOut
+        }
+    }
+}
+
+fn respond_request_timeout(req: tiny_http::Request) {
+    let url = req.url();
+    let path = url.split_once('?').map_or(url, |(p, _)| p);
+    let mut resp = WebError::RequestTimeout {
+        code: "body_read_timeout",
+        message: "the request body was not sent in time".to_string(),
+    }
+    .into_response();
+    apply_security_headers(&mut resp, is_api_path(path));
+    respond_raw(req, resp);
+}
+
 fn handle_tiny_request(
     state: &Arc<WebState>,
     sse_threads: &Arc<Mutex<Vec<JoinHandle<()>>>>,
-    mut req: tiny_http::Request,
+    req: tiny_http::Request,
 ) {
-    let mut body = Vec::new();
-    let mut body_too_large = req.body_length().is_some_and(|len| len > MAX_BODY_BYTES);
-    if !body_too_large {
-        let read_cap = (MAX_BODY_BYTES + 1) as u64;
-        if req
-            .as_reader()
-            .take(read_cap)
-            .read_to_end(&mut body)
-            .is_err()
-        {
+    // Job-event streams run on dedicated bounded threads, never on the normal
+    // request workers: hand the request off and free this worker immediately.
+    let sse_job = {
+        let url = req.url();
+        let (path, _) = url.split_once('?').unwrap_or((url, ""));
+        (Method::parse(req.method().as_str()) == Method::Get)
+            .then(|| job_events_path_suffix(path).map(str::to_owned))
+            .flatten()
+    };
+    if let Some(job_id) = sse_job {
+        handle_sse_request(state, sse_threads, req, &job_id);
+        return;
+    }
+
+    match read_body_with_deadline(req, state.timeouts.body_read) {
+        BodyOutcome::Complete {
+            req,
+            body,
+            body_too_large,
+        } => {
+            let url = req.url();
+            let (path, query) = url.split_once('?').unwrap_or((url, ""));
+            let method = Method::parse(req.method().as_str());
+            let headers = req.headers();
+            let host = single_header(headers, "Host");
+            let origin = single_header(headers, "Origin");
+            let token = single_header(headers, "X-Saniwalens-Token");
+            let raw_req = RawRequest {
+                method,
+                path,
+                query,
+                host,
+                origin,
+                token,
+                body: &body,
+                body_too_large,
+            };
+            let raw_resp = handle_request(state, &raw_req);
+            respond_raw(req, raw_resp);
+        }
+        BodyOutcome::ReadFailed { req } => {
             let url = req.url();
             let path = url.split_once('?').map_or(url, |(p, _)| p);
             let mut resp = WebError::BadRequest {
@@ -275,44 +485,11 @@ fn handle_tiny_request(
             .into_response();
             apply_security_headers(&mut resp, is_api_path(path));
             respond_raw(req, resp);
-            return;
         }
-        if body.len() > MAX_BODY_BYTES {
-            body_too_large = true;
-            body.truncate(MAX_BODY_BYTES);
-        }
+        // The worker is freed; the reader thread answers `408` if the body
+        // shows up late, and drops the connection otherwise.
+        BodyOutcome::TimedOut => {}
     }
-
-    let url = req.url();
-    let (path, query) = url.split_once('?').unwrap_or((url, ""));
-    let method = Method::parse(req.method().as_str());
-    let headers = req.headers();
-    let host = single_header(headers, "Host");
-    let origin = single_header(headers, "Origin");
-    let token = single_header(headers, "X-Saniwalens-Token");
-
-    // Job-event streams run on dedicated bounded threads, never on the normal
-    // request workers: hand the request off and free this worker immediately.
-    let sse_job = (method == Method::Get)
-        .then(|| job_events_path_suffix(path).map(str::to_owned))
-        .flatten();
-    if let Some(job_id) = sse_job {
-        handle_sse_request(state, sse_threads, req, &job_id);
-        return;
-    }
-
-    let raw_req = RawRequest {
-        method,
-        path,
-        query,
-        host,
-        origin,
-        token,
-        body: &body,
-        body_too_large,
-    };
-    let raw_resp = handle_request(state, &raw_req);
-    respond_raw(req, raw_resp);
 }
 
 /// Serve one `GET /api/jobs/:id/events` stream on its own bounded thread.
@@ -367,11 +544,12 @@ fn handle_sse_request(
     };
 
     let shutdown = Arc::clone(&state.shutdown);
+    let write_budget = state.timeouts.sse_write;
     match thread::Builder::new()
         .name(format!("saniwalens-web-sse-{job_id}"))
         .spawn(move || {
             let _permit = permit;
-            stream_sse(req, history, rx, shutdown);
+            stream_sse(req, history, rx, shutdown, write_budget);
         }) {
         Ok(handle) => {
             sse_threads
@@ -452,14 +630,22 @@ impl SseEventSource {
 /// Stream one job's events over the raw connection with an explicit flush per
 /// frame: headers arrive immediately and every event its own chunk (HTTP/1.1)
 /// or its own flushed write (HTTP/1.0, framed by connection close).
+///
+/// Every blocking write happens on a dedicated writer thread that owns the
+/// connection; this producer thread only hands pre-encoded units to it within
+/// [`WebTimeouts::sse_write`] per unit. A subscriber that stops draining backs
+/// the writer up, the hand-off deadline fires, and the producer abandons the
+/// stream — freeing its SSE slot instead of holding it forever. A quiet
+/// stream (no frames to write) is never misread as a stall: the deadline is
+/// per write, never per frame interval.
 fn stream_sse(
     req: tiny_http::Request,
     history: Vec<JobEvent>,
     rx: mpsc::Receiver<JobEvent>,
     shutdown: Arc<AtomicBool>,
+    write_budget: Duration,
 ) {
     let chunked = req.http_version() == &tiny_http::HTTPVersion(1, 1);
-    let mut writer = req.into_writer();
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nContent-Security-Policy: {}\r\nX-Content-Type-Options: nosniff\r\n{}{}\r\n",
         super::http::CSP_HEADER_VALUE,
@@ -470,37 +656,74 @@ fn stream_sse(
         },
         "Connection: close\r\n",
     );
-    if writer
-        .write_all(head.as_bytes())
-        .and_then(|()| writer.flush())
-        .is_err()
-    {
+    let (unit_tx, unit_rx) = mpsc::sync_channel::<Vec<u8>>(SSE_WRITE_CHANNEL_BOUND);
+    let spawned_writer = thread::Builder::new()
+        .name("saniwalens-web-sse-write".to_string())
+        .spawn(move || {
+            let mut writer = req.into_writer();
+            for unit in unit_rx {
+                if writer
+                    .write_all(&unit)
+                    .and_then(|()| writer.flush())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            // Dropping the writer releases the connection; `Connection: close`
+            // (HTTP/1.0 framing) or the zero chunk (HTTP/1.1) already marked
+            // the end of the stream.
+        });
+    if spawned_writer.is_err() {
+        // Thread spawn failure means the process is out of resources; there
+        // is no usable writer to answer with.
+        eprintln!("saniwalens web: failed to spawn SSE writer thread");
+        return;
+    }
+    if !hand_off(&unit_tx, head.into_bytes(), write_budget) {
         return;
     }
     let mut source = SseEventSource::new(history, rx, shutdown);
     while let Some(frame) = source.next_frame() {
-        let ok = if chunked {
-            writer
-                .write_all(format!("{:X}\r\n", frame.len()).as_bytes())
-                .and_then(|()| writer.write_all(frame.as_bytes()))
-                .and_then(|()| writer.write_all(b"\r\n"))
-                .and_then(|()| writer.flush())
-                .is_ok()
+        // One hand-off per frame: the size prefix and terminator ride with
+        // the frame so a flush lands exactly at frame boundaries.
+        let unit = if chunked {
+            format!("{:X}\r\n{frame}\r\n", frame.len())
         } else {
-            writer
-                .write_all(frame.as_bytes())
-                .and_then(|()| writer.flush())
-                .is_ok()
+            frame
         };
-        if !ok {
+        if !hand_off(&unit_tx, unit.into_bytes(), write_budget) {
             return;
         }
     }
     if chunked {
-        let _ = writer.write_all(b"0\r\n\r\n").and_then(|()| writer.flush());
+        let _ = hand_off(&unit_tx, b"0\r\n\r\n".to_vec(), write_budget);
     }
-    // Dropping the writer releases the connection; `Connection: close` (HTTP/1.0
-    // framing) or the zero chunk (HTTP/1.1) already marked the end.
+}
+
+/// Hand one write unit to the stream writer within `budget`. `false` means
+/// the writer did not drain in time — the reader stopped consuming — so the
+/// caller abandons the stream and frees its SSE slot.
+///
+/// Polls [`SyncSender::try_send`]: `SyncSender::send_timeout` is still
+/// unstable, and on a healthy stream the first `try_send` succeeds anyway, so
+/// the poll interval only ever delays an already-stalled stream.
+fn hand_off(tx: &mpsc::SyncSender<Vec<u8>>, unit: Vec<u8>, budget: Duration) -> bool {
+    let started = Instant::now();
+    let mut unit = unit;
+    loop {
+        match tx.try_send(unit) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(again)) => {
+                if started.elapsed() >= budget {
+                    return false;
+                }
+                thread::sleep(HAND_OFF_POLL_INTERVAL);
+                unit = again;
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
 }
 
 fn respond_raw(req: tiny_http::Request, raw: RawResponse) {
@@ -593,6 +816,7 @@ pub fn run_web(
         dev_assets_dir,
         analyze: default_analyze_hook(),
         now: Instant::now,
+        timeouts: WebTimeouts::default(),
     };
 
     let handle = ServerHandle::spawn(config, args.port)?;
@@ -600,10 +824,8 @@ pub fn run_web(
     // Install signal shutdown BEFORE printing the launch URL so a caller or
     // test signaling immediately after reading stderr exits cleanly with code 0.
     let signal_shutdown = Arc::clone(&handle.shutdown);
-    let signal_server = Arc::clone(&handle.server);
     ctrlc::set_handler(move || {
         signal_shutdown.store(true, Ordering::Release);
-        signal_server.unblock();
     })
     .context("install SIGINT/SIGTERM handler")?;
 
@@ -705,5 +927,157 @@ mod tests {
         let frame = source.next_frame().expect("live frame");
         assert!(started.elapsed() < SSE_RECV_TIMEOUT);
         assert!(frame.starts_with("event: started\n"), "{frame}");
+    }
+
+    #[test]
+    fn timeout_defaults_are_explicit_and_finite() {
+        let timeouts = WebTimeouts::default();
+        // Generous for local browsers posting at most 64 KiB, yet finite so a
+        // stalled client resolves within bounded time.
+        assert!(
+            timeouts.body_read >= Duration::from_secs(5)
+                && timeouts.body_read <= Duration::from_secs(60),
+            "body read deadline must be explicit and bounded: {:?}",
+            timeouts.body_read
+        );
+        assert!(
+            timeouts.sse_write >= Duration::from_secs(1)
+                && timeouts.sse_write <= Duration::from_secs(60),
+            "SSE write deadline must be explicit and bounded: {:?}",
+            timeouts.sse_write
+        );
+    }
+
+    #[test]
+    fn sse_hand_off_times_out_when_the_writer_is_backed_up() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        tx.send(b"head".to_vec()).expect("first unit queued");
+
+        // The writer is still busy with the first unit: the next hand-off
+        // must time out (stall detected) instead of blocking forever.
+        let started = Instant::now();
+        assert!(!hand_off(&tx, b"frame".to_vec(), Duration::from_millis(50)));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+
+        // Once the writer drains, the hand-off succeeds immediately.
+        assert_eq!(rx.recv().expect("first unit"), b"head");
+        let started = Instant::now();
+        assert!(hand_off(&tx, b"frame".to_vec(), Duration::from_millis(50)));
+        assert!(started.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn body_read_deadline_frees_the_worker_and_answers_late_bodies_with_408() {
+        let server = tiny_http::Server::http(("127.0.0.1", 0)).expect("bind");
+        let addr = server.server_addr().to_ip().expect("bound addr");
+        let client = thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+            stream
+                .write_all(
+                    b"POST /api/x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 8192\r\n\r\n",
+                )
+                .expect("write head");
+            std::thread::sleep(Duration::from_millis(200));
+            stream.write_all(&[b'a'; 8192]).expect("late body");
+            let mut raw = Vec::new();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let _ = stream.read_to_end(&mut raw);
+            raw
+        });
+        // A Content-Length above 1024 yields the request before its body, so
+        // the worker holds it while the body never arrives.
+        let req = server.recv().expect("request with pending body");
+        let started = Instant::now();
+        let outcome = read_body_with_deadline(req, Duration::from_millis(100));
+        assert_eq!(
+            outcome.describe(),
+            "timed_out",
+            "a stalled body must hit the deadline"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "the worker must be freed by the deadline, not by the client"
+        );
+        let raw = client.join().expect("client finishes");
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 408"),
+            "late body must be answered with 408: {text}"
+        );
+    }
+
+    #[test]
+    fn body_read_returns_complete_bodies_within_the_deadline() {
+        let server = tiny_http::Server::http(("127.0.0.1", 0)).expect("bind");
+        let addr = server.server_addr().to_ip().expect("bound addr");
+        let client = thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+            stream
+                .write_all(
+                    b"POST /api/x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 8192\r\n\r\n",
+                )
+                .expect("write head");
+            stream.write_all(&[b'b'; 8192]).expect("write body");
+            let mut raw = Vec::new();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let _ = stream.read_to_end(&mut raw);
+            raw
+        });
+        let req = server.recv().expect("request");
+        let outcome = read_body_with_deadline(req, Duration::from_secs(5));
+        assert_eq!(outcome.describe(), "complete");
+        let BodyOutcome::Complete {
+            req,
+            body,
+            body_too_large,
+        } = outcome
+        else {
+            unreachable!("described complete above");
+        };
+        assert_eq!(body, vec![b'b'; 8192]);
+        assert!(!body_too_large);
+        // The deadline read only consumes the body; tiny_http answers an
+        // unanswered, dropped request with its built-in empty 500.
+        drop(req);
+        let raw = client.join().expect("client finishes");
+        assert!(
+            String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 500"),
+            "expected tiny_http's unanswered-request close: {raw:?}"
+        );
+    }
+
+    #[test]
+    fn body_read_reports_oversized_bodies_without_reading_them() {
+        let server = tiny_http::Server::http(("127.0.0.1", 0)).expect("bind");
+        let addr = server.server_addr().to_ip().expect("bound addr");
+        let client = thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+            stream
+                .write_all(
+                    b"POST /api/x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999\r\n\r\n",
+                )
+                .expect("write head");
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        let req = server.recv().expect("request");
+        let started = Instant::now();
+        let outcome = read_body_with_deadline(req, Duration::from_secs(5));
+        assert_eq!(outcome.describe(), "complete");
+        let BodyOutcome::Complete {
+            body_too_large,
+            body,
+            ..
+        } = outcome
+        else {
+            unreachable!("described complete above");
+        };
+        assert!(body_too_large);
+        assert!(body.is_empty(), "no bytes of an oversized body are read");
+        assert!(started.elapsed() < Duration::from_millis(1000));
+        client.join().expect("client finishes");
     }
 }

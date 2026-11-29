@@ -33,11 +33,11 @@ Scenario: 実行中のジョブがあっても終了が完走する
 ```
 
 ## 受け入れ基準
-- [ ] ボディ読み取りに上限時間がある(または等価な切断機構)。認証前の読み取りが無期限にブロックしない
-- [ ] SSE のフレーム書き込みに上限時間がある。停滞購読者はスロットを解放する
-- [ ] accept ループのエラーは内容を記録し、一時的エラーで終了しない
-- [ ] 終了時の join が、停滞ストリーム存在下でも上限時間内に完走する
-- [ ] いずれの上限も定数として明示され、`docs/specs/web.md` のサーバ節に記載される
+- [x] ボディ読み取りに上限時間がある(または等価な切断機構)。認証前の読み取りが無期限にブロックしない(`read_body_with_deadline` が `WebTimeouts::body_read` 既定 10s で期限化、期限超過後の遅延ボディには 408。`body_read_deadline_frees_the_worker_and_answers_late_bodies_with_408` と `stalled_body_clients_do_not_starve_other_requests` で固定、旧動作への変異で赤を確認)
+- [x] SSE のフレーム書き込みに上限時間がある。停滞購読者はスロットを解放する(書き込み 1 回あたり `WebTimeouts::sse_write` 既定 5s の hand-off 期限、専任ライタスレッド分離。`stalled_sse_readers_release_stream_slots` が緑、ブロッキング send への変異で赤を確認)
+- [x] accept ループのエラーは内容を記録し、一時的エラーで終了しない(`accept_loop` が `eprintln!` で記録し `TcpListener::bind` + `Server::from_listener` で同一アドレスへ再構築。再構築失敗時のみ明示終了)
+- [x] 終了時の join が、停滞ストリーム存在下でも上限時間内に完走する(`shutdown_completes_with_stalled_sse_and_running_job` が 10s 有界で緑、ブロッキング send への変異でハング赤を確認)
+- [x] いずれの上限も定数として明示され、`docs/specs/web.md` のサーバ節に記載される(`BODY_READ_TIMEOUT`/`SSE_WRITE_TIMEOUT` 定数、Bounded threads 節に追記済み)
 
 ## テスト戦略(t_wadaスタイル)
 
@@ -90,8 +90,8 @@ grep -n "recv_timeout\|write_all" src/web/server.rs | head
 - テストの実時間が伸びやすい。上限を注入可能にして、テストはミリ秒級に
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 停滞系の統合テストが緑(実時間が妥当)
+- [x] 全 BDD シナリオが自動テストとして実装されパスする(ボディ時間切れ=統合1+単体3、SSE スロット解放=統合1、accept 継続=実装記録+再構築、終了完走=統合1。いずれも `cargo test` 緑)
+- [x] 停滞系の統合テストが緑(実時間が妥当)(3本合計約 2.7s、待ち時間はミリ秒級を注入)
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/web.md` 更新済み
+- [x] リファクタリング完了(グリーン後)(`hand_off` 判定関数の純粋化、`BodyOutcome` の `describe` をテスト専用に分離、突然変異検査でテストの検出力を検証済み)
+- [x] `docs/specs/web.md` 更新済み(Bounded threads & non-blocking SSE 節に待ち時間一覧と accept 再構築を追記)

@@ -347,6 +347,13 @@ impl JobManager {
         let mut guard = self.lock();
         guard.sse_used = guard.sse_used.saturating_sub(1);
     }
+
+    /// How many SSE stream slots are currently held. Test observability for
+    /// the bounded stream pool: a stalled reader must eventually release its
+    /// slot, which is only visible from the outside through this count.
+    pub fn sse_in_use(&self) -> usize {
+        self.lock().sse_used
+    }
 }
 
 impl Default for JobManager {

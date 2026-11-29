@@ -189,7 +189,17 @@ unjustified dependency cost.
   - `src/web/server.rs` dispatches normal HTTP requests to a bounded worker
     pool (`4` worker threads, queue bound `16`, `200 ms` accept poll interval)
     so one slow query cannot stall others, with `SIGINT`/`SIGTERM` handlers
-    installed before printing the launch URL on stderr.
+    installed before printing the launch URL on stderr. Every remaining
+    blocking wait is bounded by an injected `WebTimeouts` budget (`body_read`
+    default `10 s`, `sse_write` default `5 s`; tests inject millisecond
+    budgets), because `tiny_http 0.12` exposes no socket timeouts and an
+    unbounded wait lets one client pin a thread forever.
+  - Request bodies are read on a helper thread under a `body_read` deadline
+    (`read_body_with_deadline`): a client that sends headers and stalls frees
+    its worker at the deadline, and a body that arrives late is answered with
+    `408 Request Timeout` (`code: body_read_timeout`) and a closed socket. A
+    declared body above `MAX_BODY_BYTES` takes the fast path (the router
+    answers `413`); bodies `tiny_http` already buffered are unaffected.
   - Long-lived SSE streams (`GET /api/jobs/:id/events`, Slice 3 Task 1 ―
     Landed) run on a separate bounded pool (max 4 concurrent streams, enforced
     by the registry; excess streams get `429 Too Many Requests`) and pull one
@@ -200,7 +210,21 @@ unjustified dependency cost.
     `tiny_http`'s `respond` buffers the whole chunked body before flushing,
     the SSE thread instead takes `into_writer` and frames chunks itself,
     flushing headers and every event (`text/event-stream`, `no-store`,
-    `X-Accel-Buffering: no`) as they arrive.
+    `X-Accel-Buffering: no`) as they arrive. The connection write itself runs
+    on a dedicated writer thread per stream; the producer hands pre-encoded
+    units to it through a bounded channel and abandons the stream when one
+    hand-off exceeds the `sse_write` deadline, freeing the stream slot. The
+    deadline is per write unit, never per frame interval, so a quiet stream
+    waiting for its next job event is never misread as a stall.
+  - The accept loop records accept errors and rebuilds the listener on the
+    same loopback address (explicit `TcpListener::bind` + `Server::from_listener`,
+    so the socket is OS-assigned once and re-bound after failures) instead of
+    ending acceptance: `tiny_http 0.12`'s internal accept thread stops on the
+    first accept error, so swallowing `Err` would leave the port closed with
+    the process still running. Only a failed rebuild stops the server
+    explicitly. Shutdown joins all threads and completes within bounded time
+    even with stalled SSE readers and a running job (the shutdown flag plus
+    the per-write deadline end every stream).
 
 ## Security Model
 

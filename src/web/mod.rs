@@ -35,7 +35,7 @@ pub use http::{
     apply_security_headers,
 };
 pub use jobs::{AnalyzeHook, JobManager, default_analyze_hook};
-pub use server::{ServerHandle, WebArgs, run_web};
+pub use server::{ServerHandle, WebArgs, WebTimeouts, run_web};
 
 /// Startup configuration used to construct [`WebState`] once the HTTP listener
 /// binds its local port.
@@ -51,6 +51,9 @@ pub struct WebStateConfig {
     pub dev_assets_dir: Option<PathBuf>,
     pub analyze: AnalyzeHook,
     pub now: fn() -> Instant,
+    /// Wait budgets for the HTTP adapter (body read, SSE write hand-off).
+    /// Defaults are production values; tests inject shorter ones.
+    pub timeouts: WebTimeouts,
 }
 
 impl WebStateConfig {
@@ -76,6 +79,7 @@ impl WebStateConfig {
             plan_threads: Arc::new(Mutex::new(Vec::new())),
             dev_assets_dir: self.dev_assets_dir,
             now: self.now,
+            timeouts: self.timeouts,
         })
     }
 }
@@ -108,6 +112,9 @@ pub struct WebState {
     pub plan_threads: Arc<Mutex<Vec<JoinHandle<()>>>>,
     pub dev_assets_dir: Option<PathBuf>,
     pub now: fn() -> Instant,
+    /// Wait budgets bounding every blocking wait in the HTTP adapter
+    /// (`src/web/server.rs`); injected through `WebStateConfig`.
+    pub timeouts: crate::web::server::WebTimeouts,
 }
 
 impl fmt::Debug for WebState {
@@ -299,6 +306,7 @@ mod tests {
             dev_assets_dir: None,
             analyze: default_analyze_hook(),
             now: Instant::now,
+            timeouts: Default::default(),
         }
         .into_state(4567)
         .unwrap();

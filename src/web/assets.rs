@@ -165,6 +165,7 @@ mod tests {
             plan_threads: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             dev_assets_dir: dev_dir,
             now: Instant::now,
+            timeouts: Default::default(),
         }
     }
 

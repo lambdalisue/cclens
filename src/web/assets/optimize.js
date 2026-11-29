@@ -422,6 +422,14 @@ function renderPlanCard(state, actions) {
           : t(lang, "optimize.plan_elapsed", { seconds: elapsed, events: plan.events || 0 }),
       ),
     );
+    if (Array.isArray(plan.liveLog) && plan.liveLog.length > 0) {
+      const tail = el("ul", "mono plan-live-log");
+      tail.setAttribute("aria-label", t(lang, "optimize.plan_live_label"));
+      for (const line of plan.liveLog) {
+        tail.append(el("li", "", line));
+      }
+      sec.append(tail);
+    }
   }
 
   if (plan && plan.status === "error") {

@@ -549,6 +549,9 @@ fn read_capped(path: &Path, cap: usize) -> std::io::Result<(String, bool)> {
 /// completes before shutdown takes byte-for-byte the normal path.
 struct ShutdownAwareAdvisor {
     stop: Arc<AtomicBool>,
+    jobs: Arc<crate::web::JobManager>,
+    job_id: String,
+    harness: crate::adapter::harness::Harness,
 }
 
 impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
@@ -569,7 +572,10 @@ impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
         render: Option<crate::adapter::harness::RunLineRenderer>,
         timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<(std::process::ExitStatus, PathBuf)> {
-        headless::run_headless_abortable(
+        let jobs = Arc::clone(&self.jobs);
+        let job_id = self.job_id.clone();
+        let harness = self.harness;
+        headless::run_headless_abortable_with_progress(
             binary,
             leading,
             prompt,
@@ -578,6 +584,9 @@ impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
             timeout,
             headless::keep_run_log(),
             &self.stop,
+            Some(&|text: &str| {
+                jobs.push_event(&job_id, JobEvent::progress(&job_id, harness, text));
+            }),
         )
     }
 }
@@ -788,7 +797,12 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
             // Server-owned run: the same `HeadlessRun` guard as every CLI
             // launch, but the wait bails on shutdown so the guard drops —
             // killing and reaping the child — instead of running to timeout.
-            let mut advisor = ShutdownAwareAdvisor { stop: worker_stop };
+            let mut advisor = ShutdownAwareAdvisor {
+                stop: worker_stop,
+                jobs: Arc::clone(&jobs),
+                job_id: worker_job_id.clone(),
+                harness: params.harness,
+            };
             match run_plan_once(&mut advisor, &params) {
                 Ok(plan_path) => {
                     eprintln!(

@@ -444,7 +444,12 @@ body).
   guard — the plan worker watches the server shutdown flag through the
   abortable wait in `src/cli/headless.rs`, so `SIGINT` mid-plan kills and reaps
   the advisor child instead of waiting out the deadline (pinned by
-  `tests/web_optimize_api.rs` via a pid file plus a `kill -0` reap assertion),
+  `tests/web_optimize_api.rs` via a pid file plus a `kill -0` reap assertion).
+  The wait defaults to `5m` (`DEFAULT_BRIEFING_TIMEOUT`, shared with the CLI).
+  Every rendered progress marker (`→ tool`) the terminal shows also streams as
+  a non-terminal `progress` SSE frame, so the plan tab shows a live tail of
+  what the advisor is doing (`src/web/jobs.rs` `JobEvent::progress`, capped
+  like the event replay history);
   saving `plans/plan-<job_id>.md` (`0600`) for
   `GET /api/optimize/plans/:job_id` (strict-parse result with line diffs);
   interactive harnesses get `409` with the CLI alternative;

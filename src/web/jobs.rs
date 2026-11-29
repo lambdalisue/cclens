@@ -81,6 +81,14 @@ pub enum JobEvent {
         code: &'static str,
         message: String,
     },
+    /// One advisor progress line of a running plan job (the same short text
+    /// the terminal shows). Never terminal: a burst of tool calls must not
+    /// end the stream, and the replay cap keeps only the recent tail.
+    Progress {
+        job_id: String,
+        harness: String,
+        text: String,
+    },
 }
 
 impl JobEvent {
@@ -113,6 +121,15 @@ impl JobEvent {
         }
     }
 
+    /// One advisor progress line for a running plan job's SSE tail.
+    pub fn progress(job_id: &str, harness: Harness, text: &str) -> Self {
+        Self::Progress {
+            job_id: job_id.to_string(),
+            harness: harness.label().to_string(),
+            text: text.to_string(),
+        }
+    }
+
     /// Whether this event ends the stream: the reader returns EOF after it.
     pub fn is_terminal(&self) -> bool {
         matches!(self, Self::Done { .. } | Self::Error { .. })
@@ -123,6 +140,7 @@ impl JobEvent {
             Self::Started { .. } => "started",
             Self::Done { .. } => "done",
             Self::Error { .. } => "error",
+            Self::Progress { .. } => "progress",
         }
     }
 
@@ -453,6 +471,42 @@ mod tests {
         let live = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         assert!(matches!(live, JobEvent::Done { .. }));
         assert_eq!(jobs.is_done("job-1"), Some(true));
+    }
+
+    #[test]
+    fn progress_lines_stream_as_non_terminal_frames_and_keep_a_capped_tail() {
+        let jobs = manager();
+        assert!(jobs.try_start("job-1", Harness::Opencode));
+        jobs.push_event("job-1", JobEvent::started("job-1", Harness::Opencode));
+        for i in 0..(MAX_JOB_EVENTS + 5) {
+            jobs.push_event(
+                "job-1",
+                JobEvent::progress("job-1", Harness::Opencode, &format!("→ tool-{i}")),
+            );
+        }
+        let frame = JobEvent::progress("job-1", Harness::Opencode, "→ read").sse_text();
+        assert!(
+            frame.starts_with("event: progress\ndata: "),
+            "unexpected frame: {frame}"
+        );
+        let body: serde_json::Value = serde_json::from_str(
+            frame
+                .strip_prefix("event: progress\ndata: ")
+                .unwrap()
+                .trim_end(),
+        )
+        .expect("progress frame carries JSON");
+        assert_eq!(body["text"], "→ read");
+        assert!(!JobEvent::progress("job-1", Harness::Opencode, "→ read").is_terminal());
+
+        let (history, _) = jobs.subscribe("job-1").expect("known job");
+        assert_eq!(history.len(), MAX_JOB_EVENTS);
+        assert!(
+            history
+                .iter()
+                .all(|e| matches!(e, JobEvent::Progress { .. })),
+            "the capped tail keeps the newest progress lines"
+        );
     }
 
     #[test]

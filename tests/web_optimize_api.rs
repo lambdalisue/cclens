@@ -377,6 +377,72 @@ fn strict_block(path: &Path, before: &str, after: &str) -> String {
     )
 }
 
+/// A stub advisor that first emits two tool-use lines (the terminal's
+/// `→ read` / `→ shell` markers) and then the plan text, so the plan run's
+/// SSE tail can be asserted frame by frame.
+fn write_progress_stub(dir: &Path, name: &str, plan_text: &str, pid_file: &Path) -> PathBuf {
+    assert!(
+        !plan_text.contains('\''),
+        "stub plan text must avoid single quotes"
+    );
+    let path = dir.join(name);
+    let mut script = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\nprintf '{{\"type\":\"tool_use\",\"part\":{{\"type\":\"tool\",\"tool\":\"read\"}}}}\\n'\nprintf '{{\"type\":\"tool_use\",\"part\":{{\"type\":\"tool\",\"tool\":\"shell\"}}}}\\n'\nwhile IFS= read -r line; do\n  printf '{{\"type\":\"text\",\"timestamp\":1,\"sessionID\":\"stub\",\"part\":{{\"id\":\"p\",\"type\":\"text\",\"text\":\"%s\"}}}}\\n' \"$line\"\ndone <<'STUB_PLAN_EOF'\n",
+        pid_file.display()
+    );
+    script.push_str(plan_text);
+    if !plan_text.ends_with('\n') {
+        script.push('\n');
+    }
+    script.push_str("STUB_PLAN_EOF\n");
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+    path
+}
+
+/// Read every SSE frame of a plan job in order, without constraining the
+/// event names, so progress lines can be asserted ahead of the terminal one.
+fn read_sse_all(addr: SocketAddr, token: &str, job_id: &str) -> Vec<(String, String)> {
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let req = format!(
+        "GET /api/jobs/{job_id}/events HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Saniwalens-Token: {token}\r\nConnection: close\r\n\r\n",
+        addr.port()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let _ = stream.flush();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let resp = parse_http_response(&raw);
+    assert_eq!(resp.status, 200, "SSE stream failed: {resp:?}");
+    let text = String::from_utf8(resp.body).expect("SSE frames are UTF-8");
+    let mut frames = Vec::new();
+    for frame in text.split("\n\n") {
+        let mut event = None;
+        let mut data = None;
+        for line in frame.lines() {
+            if let Some(name) = line.strip_prefix("event: ") {
+                event = Some(name.trim().to_string());
+            } else if let Some(payload) = line.strip_prefix("data: ") {
+                data = Some(payload.trim().to_string());
+            }
+        }
+        if let (Some(event), Some(data)) = (event, data) {
+            frames.push((event, data));
+        }
+    }
+    assert!(!frames.is_empty(), "SSE stream ended without any frame");
+    frames
+}
+
 fn pid_is_dead(pid_file: &Path) -> bool {
     let pid = std::fs::read_to_string(pid_file)
         .expect("stub wrote its pid")
@@ -732,6 +798,82 @@ fn full_flow_briefing_plan_sse_apply_rollback() {
 
     // 6. The stub child was reaped, not left as a zombie.
     assert!(pid_is_dead(&pid_file), "stub child survived the run");
+
+    handle.shutdown();
+}
+
+#[test]
+fn plan_streams_progress_lines_before_done() {
+    let _stub_guard = STUB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = ScratchDir::new("saniwalens-web-opt", "plan-progress");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let target = dir.join("config").join("opencode").join("opencode.json");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "before\n").unwrap();
+
+    let plan_text = strict_block(&target, "before\n", "after\n");
+    let pid_file = dir.join("stub.pid");
+    let stub = write_progress_stub(&dir, "progress-advisor.sh", &plan_text, &pid_file);
+    let _stub_env = StubEnvGuard::set(&stub);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let plan = post_optimize(
+        addr,
+        &token,
+        "/api/optimize/plan",
+        &serde_json::json!({ "harness": "opencode" }),
+    );
+    assert_eq!(plan.status, 202, "{}", String::from_utf8_lossy(&plan.body));
+    let job_id = plan.json()["job_id"].as_str().unwrap().to_string();
+
+    let frames = read_sse_all(addr, &token, &job_id);
+    assert_eq!(frames[0].0, "started");
+    assert_eq!(frames.last().expect("frames").0, "done");
+    let progress: Vec<&(String, String)> = frames
+        .iter()
+        .filter(|(event, _)| event == "progress")
+        .collect();
+    assert!(
+        !progress.is_empty(),
+        "no progress frames streamed: {frames:?}"
+    );
+    let texts: Vec<String> = progress
+        .iter()
+        .map(|(_, data)| {
+            serde_json::from_str::<serde_json::Value>(data).expect("progress data is JSON")["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    assert!(
+        texts.iter().any(|text| text.contains("read")),
+        "progress tail names no tool: {texts:?}"
+    );
+    for (_, data) in &progress {
+        let value: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(value["job_id"], job_id);
+        assert_eq!(value["harness"], "opencode");
+    }
+
+    // The plan still extracts after the progress burst.
+    let got = send_http(
+        addr,
+        "GET",
+        &format!("/api/optimize/plans/{job_id}"),
+        &[("X-Saniwalens-Token", &token)],
+        &[],
+    );
+    assert_eq!(got.status, 200, "{}", String::from_utf8_lossy(&got.body));
 
     handle.shutdown();
 }

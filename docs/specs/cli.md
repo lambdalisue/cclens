@@ -535,7 +535,7 @@ The private log lives for the whole run. A failure keeps it and names it in the
 error; a success removes it (the raw stream may echo secrets) unless
 `SANIWALENS_KEEP_RUN_LOG=1`. The child and heartbeat thread are torn down on
 every exit path (`cli/headless.rs`). `--timeout <DURATION>` (e.g. `30s`, `2m`,
-`500ms`) bounds a headless run: on expiry the child is killed and reaped and
+`500ms`) bounds a headless run (default `5m` when the flag is absent): on expiry the child is killed and reaped and
 the error names the raw log. The bound applies to the streamed quiet route and
 to the `--verbose` route alike; an explicit value is never silently discarded.
 The interactive direct route (which hands the terminal to the agent) carries no

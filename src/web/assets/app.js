@@ -1029,7 +1029,7 @@ const actions = {
     opt.planLoading = false;
     const jobId = accepted && accepted.job_id;
     const startedAt = Date.now();
-    opt.plan = { jobId, status: "running", events: 0, startedAt, elapsedMs: 0, error: null };
+    opt.plan = { jobId, status: "running", events: 0, liveLog: [], startedAt, elapsedMs: 0, error: null };
     opt.result = null;
     opt.selected = [];
     rerender();
@@ -1038,10 +1038,18 @@ const actions = {
     try {
       await subscribePlanEvents(jobId, {
         signal: controller.signal,
-        onEvent: () => {
+        onEvent: (frame) => {
           if (opt.plan && opt.plan.jobId === jobId && opt.plan.status === "running") {
             opt.plan.events += 1;
             opt.plan.elapsedMs = Date.now() - startedAt;
+            const text = frame && frame.data && typeof frame.data.text === "string" ? frame.data.text : "";
+            if (frame && frame.event === "progress" && text) {
+              if (!Array.isArray(opt.plan.liveLog)) opt.plan.liveLog = [];
+              opt.plan.liveLog.push(text);
+              if (opt.plan.liveLog.length > 30) {
+                opt.plan.liveLog.splice(0, opt.plan.liveLog.length - 30);
+              }
+            }
             rerender();
           }
         },

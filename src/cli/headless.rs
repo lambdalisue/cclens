@@ -200,7 +200,7 @@ impl Drop for HeadlessRun {
 /// The headless wait when `--timeout` is absent: a hung advisor is an error,
 /// not an indefinite wait. An explicit `--timeout 0` opts back into no
 /// deadline, with a warning on stderr.
-pub(crate) const DEFAULT_BRIEFING_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_BRIEFING_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Parse `--timeout`: a positive number with an optional `ms`, `s`, or `m`
 /// suffix; a bare number is seconds. Zero (any unit) disables the deadline —
@@ -313,6 +313,7 @@ pub(crate) fn run_headless(
         timeout,
         keep_log,
         None,
+        None,
     )
 }
 
@@ -322,8 +323,13 @@ pub(crate) fn run_headless(
 /// waiting out the deadline. The kill itself stays in `HeadlessRun`'s `Drop` —
 /// this only shortens the wait, so normal completion is byte-for-byte the
 /// same path.
+/// `run_headless_abortable_with_progress`: the server-owned run whose child
+/// wait also watches `stop`, plus a progress tap: every rendered progress line
+/// (the same short text the terminal shows) is handed to `emit` as it
+/// streams, so a server-owned run can forward advisor activity to SSE without
+/// touching the CLI's stderr rendering. The tap runs on the worker thread.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_headless_abortable(
+pub(crate) fn run_headless_abortable_with_progress(
     binary: &str,
     leading: &[&str],
     prompt: &str,
@@ -332,6 +338,7 @@ pub(crate) fn run_headless_abortable(
     timeout: Option<Duration>,
     keep_log: bool,
     stop: &AtomicBool,
+    progress: Option<&dyn Fn(&str)>,
 ) -> Result<(ExitStatus, PathBuf)> {
     run_logged(
         binary,
@@ -342,6 +349,7 @@ pub(crate) fn run_headless_abortable(
         timeout,
         keep_log,
         Some(stop),
+        progress,
     )
 }
 
@@ -370,6 +378,7 @@ pub(crate) fn run_headless_streaming(
         timeout,
         keep_log,
         None,
+        None,
     )
 }
 
@@ -396,6 +405,7 @@ fn run_logged(
     timeout: Option<Duration>,
     keep_log: bool,
     stop: Option<&AtomicBool>,
+    progress: Option<&dyn Fn(&str)>,
 ) -> Result<(ExitStatus, PathBuf)> {
     let mut run = HeadlessRun::start(beat)?;
     let log_path = run.log_path().to_path_buf();
@@ -409,6 +419,7 @@ fn run_logged(
             render_line,
             deadline,
             stop,
+            progress,
         ),
         RawSink::Stream(relay) => {
             drive_stream(&mut run, binary, leading, prompt, relay, deadline, stop)
@@ -473,6 +484,7 @@ fn spawn_piped(
 /// The I/O half of the quiet run: spawn, adopt, stream, render, and wait.
 /// Every `?` here returns to `run_logged`, whose guard does the teardown on
 /// the way out.
+#[allow(clippy::too_many_arguments)]
 fn drive_render(
     run: &mut HeadlessRun,
     binary: &str,
@@ -481,6 +493,7 @@ fn drive_render(
     render_line: Option<RunLineRenderer>,
     deadline: Option<Instant>,
     stop: Option<&AtomicBool>,
+    progress: Option<&dyn Fn(&str)>,
 ) -> Result<(ExitStatus, bool)> {
     let stdout = spawn_piped(run, binary, leading, prompt)?;
 
@@ -522,6 +535,9 @@ fn drive_render(
             }
             RunLine::Progress(tool) => {
                 eprintln!("{}", Style::stderr().dim(&format!("  → {tool}")));
+                if let Some(emit) = progress {
+                    emit(&format!("→ {tool}"));
+                }
             }
             RunLine::Silent => {}
         }

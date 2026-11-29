@@ -73,6 +73,8 @@ const state = {
   },
   loading: false,
   bootPhase: null,
+  bootStart: 0,
+  bootLog: [],
   errorMsg: null,
   authError: null,
   selectedKey: null,
@@ -132,6 +134,25 @@ let planStreamController = null;
 function apiDetail(err) {
   if (err && err.message) return err.message;
   return String(err);
+}
+
+/// One tail line for the boot banner: what just happened and how long since
+/// boot started. Capped so the banner never sprawls; the newest line wins.
+function bootLog(key, params) {
+  const at = state.bootStart > 0 ? (performance.now() - state.bootStart) / 1000 : 0;
+  state.bootLog.push({ key, params: params || {}, at });
+  if (state.bootLog.length > 12) {
+    state.bootLog.splice(0, state.bootLog.length - 12);
+  }
+}
+
+/// Tap a boot fetch so its completion lands in the tail as it happens.
+function tapBoot(promise, name) {
+  return promise.then((value) => {
+    bootLog("boot.log_view_done", { name });
+    rerender();
+    return value;
+  });
 }
 
 function optimizeDraft() {
@@ -269,7 +290,9 @@ async function initializeSession() {
   state.errorMsg = null;
   rerender();
   try {
+    bootLog("boot.log_meta");
     const meta = await fetchMeta(state.filter.harness || undefined);
+    bootLog("boot.log_meta_done");
     state.meta = meta;
     state.filter.harness = meta.harness;
     if (meta.language === "en" || meta.language === "ja") {
@@ -294,12 +317,13 @@ async function loadAllViews() {
   rerender();
 
   try {
+    bootLog("boot.log_views");
     const [meta, doctor, overhead, waste, inventory] = await Promise.all([
-      fetchMeta(state.filter.harness || undefined, controller.signal),
-      fetchDoctor(state.filter, controller.signal),
-      fetchOverhead(state.filter, controller.signal),
-      fetchWaste(state.filter, controller.signal),
-      fetchInventory(state.filter, controller.signal),
+      tapBoot(fetchMeta(state.filter.harness || undefined, controller.signal), "meta"),
+      tapBoot(fetchDoctor(state.filter, controller.signal), "doctor"),
+      tapBoot(fetchOverhead(state.filter, controller.signal), "overhead"),
+      tapBoot(fetchWaste(state.filter, controller.signal), "waste"),
+      tapBoot(fetchInventory(state.filter, controller.signal), "inventory"),
     ]);
     if (seq !== requestSeq) return;
     state.meta = meta;
@@ -312,6 +336,7 @@ async function loadAllViews() {
     if (state.tab !== "overview") {
       await ensureTabData(state.tab, controller.signal);
       if (seq !== requestSeq) return;
+      bootLog("boot.log_tab");
     }
     state.loading = false;
     state.errorMsg = null;
@@ -1170,16 +1195,23 @@ document.addEventListener("keydown", (ev) => {
 });
 
 async function boot() {
+  state.bootStart = performance.now();
   const code = extractAndScrubExchangeCode();
   if (code) {
     state.bootPhase = "exchange";
+    bootLog("boot.log_exchange");
     rerender();
     try {
       await exchangeCode(code);
+      bootLog("boot.log_exchanged");
       state.bootPhase = "views";
       rerender();
       await initializeSession();
+      bootLog("boot.log_done", {
+        seconds: ((performance.now() - state.bootStart) / 1000).toFixed(1),
+      });
       state.bootPhase = null;
+      rerender();
       return;
     } catch (err) {
       state.bootPhase = null;

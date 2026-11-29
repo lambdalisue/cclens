@@ -101,6 +101,23 @@ body {
   color: var(--ink-muted);
 }
 
+.boot-banner {
+  align-items: flex-start;
+}
+
+.boot-phase {
+  font-weight: 600;
+}
+
+.boot-log {
+  margin: 0.5rem 0 0;
+  padding-left: 0;
+  list-style: none;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  opacity: 0.9;
+}
+
 /* ---- Top Control Bar ---- */
 
 .topbar {

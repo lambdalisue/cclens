@@ -829,18 +829,27 @@ export function renderDashboard(root, state, actions) {
   const { meta, doctor, overhead, waste, inventory, lang, loading, errorMsg } = state;
 
   if (loading || state.bootPhase) {
-    const bar = el("div", "banner banner-info");
+    const bar = el("div", "banner banner-info boot-banner");
     bar.setAttribute("role", "status");
     if (state.bootPhase === "exchange") {
-      bar.textContent = t(lang, "boot.exchanging");
+      bar.append(el("div", "boot-phase", t(lang, "boot.exchanging")));
     } else if (state.bootPhase === "views") {
-      bar.textContent = t(lang, "boot.views");
+      bar.append(el("div", "boot-phase", t(lang, "boot.views")));
     } else if (state.bootPhase === "finishing") {
-      bar.textContent = t(lang, "boot.finishing");
+      bar.append(el("div", "boot-phase", t(lang, "boot.finishing")));
     } else if (state.bootPhase) {
-      bar.textContent = t(lang, "boot.connecting");
+      bar.append(el("div", "boot-phase", t(lang, "boot.connecting")));
     } else {
-      bar.textContent = t(lang, "controls.loading");
+      bar.append(el("div", "boot-phase", t(lang, "controls.loading")));
+    }
+    if (Array.isArray(state.bootLog) && state.bootLog.length > 0) {
+      const tail = el("ul", "mono boot-log");
+      tail.setAttribute("aria-label", t(lang, "boot.log_label"));
+      for (const line of state.bootLog) {
+        const secs = typeof line.at === "number" ? line.at.toFixed(1) : "0.0";
+        tail.append(el("li", "", `+${secs}s ${t(lang, line.key, line.params || {})}`));
+      }
+      bar.append(tail);
     }
     main.append(bar);
   }

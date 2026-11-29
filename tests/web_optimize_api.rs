@@ -1062,11 +1062,17 @@ fn rollback_refuses_external_edit_without_confirm_and_restores_with_it() {
     );
     assert_eq!(missing.status, 404);
 
+    // The boundary refusal (403) needs a path that is a real directory on
+    // every platform but outside the backups root; `/tmp` does not exist on
+    // Windows, where the friendlier 404 would win the ordering instead.
     let escape = post_optimize(
         handle.addr(),
         &token,
         "/api/optimize/rollback",
-        &serde_json::json!({ "harness": "opencode", "generation": "/tmp" }),
+        &serde_json::json!({
+            "harness": "opencode",
+            "generation": std::env::temp_dir().display().to_string()
+        }),
     );
     assert_eq!(escape.status, 403);
 

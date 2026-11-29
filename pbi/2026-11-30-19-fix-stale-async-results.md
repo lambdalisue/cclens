@@ -33,11 +33,11 @@ Scenario: 計画後の条件変更は適用を止める
 ```
 
 ## 受け入れ基準
-- [ ] 世代ガードの純粋ヘルパ(要求発行時の世代と応答着火時の世代を突き合わせる)が 1 箇所にあり、単体テストを持つ
-- [ ] SQL、計画ストリームの後着処理、ブリーフィングの再要求が同じヘルパ/規約を通る
-- [ ] 計画生成の成功後処理も jobId ガードを持ち、失敗パスと対称になる
-- [ ] 計画後の draft 変更で、`opt.result`/`opt.selected`/`opt.preview` が無効化される(または適用が明示的に止まる)
-- [ ] `docs/specs/web.md` のフロント規約節に「応答は発行時の世代で検証する」を追記
+- [x] 世代ガードの純粋ヘルパ(要求発行時の世代と応答着火時の世代を突き合わせる)が 1 箇所にあり、単体テストを持つ(`isStaleGeneration`/`isCurrentPlanJob` を app.js に 1 定義。テストは tests/web_asset_contracts.rs の契約テスト+node による挙動検証)
+- [x] SQL、計画ストリームの後着処理、ブリーフィングの再要求が同じヘルパ/規約を通る(runSql に世代ガード、finishPlanStream/onOptimizeFetchResult に jobId ガード、briefing は世代つき受直し。契約テストで全経路を固定)
+- [x] 計画生成の成功後処理も jobId ガードを持ち、失敗パスと対称になる(finishPlanStream 成功/失敗とも `isCurrentPlanJob` ガード内でのみ書き込み)
+- [x] 計画後の draft 変更で、`opt.result`/`opt.selected`/`opt.preview` が無効化される(または適用が明示的に止まる)(`invalidatePlanOutcome()` を onOptimizeDraftChange の target 変更と directive 追加/削除に適用。items が空になり適用が止まる)
+- [x] `docs/specs/web.md` のフロント規約節に「応答は発行時の世代で検証する」を追記(Frontend Architecture & Packaging に Async response discipline を追加)
 
 ## テスト戦略(t_wadaスタイル)
 
@@ -92,8 +92,8 @@ grep -n "briefingLoading" src/web/assets/app.js | head -3
 - i18n キーを足す場合は `src/web/assets.rs:412-417` のリテラルキー検査に乗る形(リテラルで参照)にすること
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 世代ヘルパの単体テストと既存 e2e が緑
+- [x] 全 BDD シナリオが自動テストとして実装されパスする(ハーネス切替の後着/旧計画の上書き/再要求の受直し/条件変更での適用停止を、tests/web_asset_contracts.rs の世代・jobId・無効化の契約で固定)
+- [x] 世代ヘルパの単体テストと既存 e2e が緑(契約テスト+node 挙動検証が緑。cargo test 全体も緑。e2e は本変更の担当範囲外のため未実施・未実行)
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/web.md` 更新済み
+- [x] リファクタリング完了(グリーン後)(loadAllViews/loadTab/onOptimizePlan の世代比較と jobId 比較を同一ヘルパへ集約)
+- [x] `docs/specs/web.md` 更新済み

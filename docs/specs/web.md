@@ -283,6 +283,22 @@ DNS rebinding) and local argv snooping:
   `src/web/assets/views_extra.js` (including curated SQL presets and a schema
   drawer), interactive glossary `?` popovers, and keyboard accessibility
   (`Escape` / click-outside dismissal). Zero external libraries or CDNs.
+- **Async response discipline (`src/web/assets/app.js`)**: The screen must
+  only ever be a response to the *current* conditions, because a late reply
+  for an older harness/condition that repaints a newer screen destroys trust
+  in every number shown. Every async route (view loads, SQL runs, plan
+  streams, briefing fetches) therefore verifies, before writing state or
+  repainting, that it still belongs to the newest request generation —
+  through one pure helper pair (`isStaleGeneration`, `isCurrentPlanJob`) so
+  the rule has exactly one home and no route can quietly skip it. A response
+  under a superseded generation, or a plan result whose jobId is no longer
+  the current plan, is dropped, never rendered (fetches are not aborted; the
+  guard sits before the write). Re-issuing a briefing while one is in flight
+  queues the re-request and supersedes the in-flight response instead of
+  discarding it, and changing the optimize target (harness, scope, language,
+  directives) invalidates the previous plan's result/selection/preview so old
+  diffs can never be applied against new conditions. Pinned by
+  `tests/web_asset_contracts.rs`.
 - **Export (`src/web/assets/export.js`)**:
   - **SQL results**: Download query results as RFC 4180 CSV (CRLF rows, with
     spreadsheet formula-injection neutralization prefixing leading `=`, `+`,

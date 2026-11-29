@@ -308,6 +308,19 @@ DNS rebinding) and local argv snooping:
     (`saniwalens-<harness>-<YYYY-MM-DD>.html`). Every string entering the
     snapshot is redacted to strip session tokens, exchange codes, token header
     names, loopback hosts, and absolute URLs so the file is safe to share.
+  - **Shareable project names**: Project strings are transcript-derived —
+    absolute/`~`/drive-letter paths (opencode session directories) or
+    home-folded dash slugs (`-Users-<user>-…`, claude) — and both carry the
+    local user name. One pure rule (`shareableProjectName`) owns the
+    share-safe form applied at every project emit point (waste wedges,
+    failures, stuck episodes, sessions): concrete paths collapse to their
+    final segment (separators are unambiguous), home-folded slugs lose only
+    their home prefix (`-Users-alice-p-my-repo` → `p-my-repo`), and anything
+    else passes through untouched — the slug remainder is never re-split,
+    because dashes double as in-name characters and splitting would invent a
+    name that was never the project's. (Limit: a user whose home directory
+    name contains dashes can leave a dash-joined residue; the remainder is
+    never guessed.)
 
 ## Language & Explanation Model (`en` | `ja`)
 

@@ -78,13 +78,36 @@ const REDACTIONS = [
 ];
 
 /** Strip anything that could leak a credential or a loopback endpoint. */
-export function redact(value, secrets = []) {
+export function redact(value) {
   let s = String(value ?? "");
-  for (const secret of secrets) {
-    if (typeof secret === "string" && secret.length > 0) s = s.split(secret).join("[redacted]");
-  }
   for (const re of REDACTIONS) s = s.replace(re, "[redacted]");
   return s;
+}
+
+// What a project string looks like on the export path: a concrete path
+// (absolute, drive-letter, or ~-rooted) or a Claude slug that folds the home
+// directory into dashes. Both carry the local user name, so the snapshot
+// owns their share-safe form below; anything else is already shareable.
+const SHARE_PATH = /^(?:[A-Za-z]:[\\/]|~[\\/]|\/)/;
+const SHARE_HOME_SLUG = /^-(?:Users|home)-[^-]+-?/;
+const SHARE_ROOT_SLUG = /^-root-/;
+
+/**
+ * The share-safe form of a project name: no user name, no home hierarchy.
+ * Concrete paths are unambiguous, so they collapse to their final segment;
+ * home-folded slugs only lose their home prefix, because dashes double as
+ * in-name characters — splitting the remainder would invent a name that was
+ * never the project's.
+ */
+export function shareableProjectName(raw) {
+  const s = String(raw ?? "");
+  if (!s) return s;
+  const stripped = s.replace(SHARE_HOME_SLUG, "").replace(SHARE_ROOT_SLUG, "");
+  if (SHARE_PATH.test(stripped)) {
+    const segments = stripped.split(/[\\/]/).filter(Boolean);
+    if (segments.length > 0) return segments[segments.length - 1];
+  }
+  return stripped;
 }
 
 function escapeHtml(s) {
@@ -124,9 +147,9 @@ function tag(name, inner, attrs = "") {
  * doctor / overhead / waste / inventory / trend / failures / stuck / usage /
  * models / sessions / prompts; missing or null views are skipped.
  */
-export function buildHtmlSnapshot({ meta, views = {}, filter = {}, lang = "en", now = new Date(), secrets = [] }) {
+export function buildHtmlSnapshot({ meta, views = {}, filter = {}, lang = "en", now = new Date() }) {
   lang = lang === "ja" ? "ja" : "en";
-  const esc = (v) => escapeHtml(redact(v, secrets));
+  const esc = (v) => escapeHtml(redact(v));
   const num = (v) => (v === null || v === undefined ? "?" : esc(Number.isInteger(Number(v)) ? String(v) : Number(v).toFixed(1)));
   const th = (label, isNum = false) => tag("th", esc(label), isNum ? ' class="num"' : "");
   const td = (value, isNum = false) => tag("td", isNum ? num(value) : esc(value ?? ""), isNum ? ' class="num"' : "");
@@ -168,7 +191,7 @@ export function buildHtmlSnapshot({ meta, views = {}, filter = {}, lang = "en", 
   const wedges = (v.waste && Array.isArray(v.waste.wedges) ? v.waste.wedges : []).slice(0, 10);
   const wasteTable = table(
     [[t(lang, "explorer.col_surface")], [t(lang, "explorer.col_scope")], [t(lang, "explorer.col_mode")]],
-    wedges.map((w) => [td(`${w.kind}: ${w.id}`), td(w.scope === "project" && w.project ? `project:${w.project}` : w.scope), td(localizeWedge(lang, w.wedge))]),
+    wedges.map((w) => [td(`${w.kind}: ${w.id}`), td(w.scope === "project" && w.project ? `project:${shareableProjectName(w.project)}` : w.scope), td(localizeWedge(lang, w.wedge))]),
   );
   const invCount = v.inventory && Array.isArray(v.inventory.surfaces) ? v.inventory.surfaces.length : null;
   out.push(
@@ -205,11 +228,11 @@ export function buildHtmlSnapshot({ meta, views = {}, filter = {}, lang = "en", 
       t(lang, "friction.title"),
       table(
         [[t(lang, "friction.col_category")], [t(lang, "friction.col_project")], [t(lang, "friction.col_count"), true]],
-        failures.map((f) => [td(f.category), td(f.project || t(lang, "friction.project_all")), td(f.count, true)]),
+        failures.map((f) => [td(f.category), td(shareableProjectName(f.project) || t(lang, "friction.project_all")), td(f.count, true)]),
       ),
       table(
         [[t(lang, "friction.col_file")], [t(lang, "friction.col_project")], [t(lang, "friction.col_edits"), true], [t(lang, "friction.col_span"), true]],
-        episodes.map((e) => [td(e.file), td(e.project), td(e.edits, true), td(e.span_secs, true)]),
+        episodes.map((e) => [td(e.file), td(shareableProjectName(e.project)), td(e.edits, true), td(e.span_secs, true)]),
       ),
     ),
   );
@@ -231,7 +254,7 @@ export function buildHtmlSnapshot({ meta, views = {}, filter = {}, lang = "en", 
   const modelRows = [];
   for (const m of (v.models && v.models.main) || []) modelRows.push([td(m.model === "unknown" ? t(lang, "models.unknown") : m.model), td(t(lang, "models.main")), td(m.out_tokens, true)]);
   for (const m of (v.models && v.models.subagents) || []) modelRows.push([td(m.model === "unknown" ? t(lang, "models.unknown") : m.model), td(t(lang, "models.sub")), td(m.out_tokens, true)]);
-  const sessionRows = ((v.sessions && v.sessions.sessions) || []).slice(0, 20).map((s) => [td(s.slug || s.project), td(s.started_at), td(s.out_tokens, true), td(s.friction, true)]);
+  const sessionRows = ((v.sessions && v.sessions.sessions) || []).slice(0, 20).map((s) => [td(shareableProjectName(s.slug || s.project)), td(s.started_at), td(s.out_tokens, true), td(s.friction, true)]);
   out.push(
     section(
       t(lang, "usage.title"),

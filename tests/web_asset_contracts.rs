@@ -238,7 +238,7 @@ fn snapshot_export_scrubs_project_paths_and_drops_the_dead_secrets_argument() {
         1,
         "the share-safe rule must be defined exactly once"
     );
-    for constant in ["SHARE_PATH", "SHARE_HOME_SLUG", "SHARE_BARE_HOME_SLUG"] {
+    for constant in ["SHARE_PATH", "SHARE_HOME_SLUG", "SHARE_ROOT_SLUG"] {
         assert!(
             src.contains(constant),
             "the share-safe rules must be enumerated as constants ({constant})"
@@ -253,7 +253,10 @@ fn snapshot_export_scrubs_project_paths_and_drops_the_dead_secrets_argument() {
         "shareableProjectName(e.project)",
         "shareableProjectName(s.slug || s.project)",
     ] {
-        assert!(src.contains(marker), "project emit point must scrub: {marker}");
+        assert!(
+            src.contains(marker),
+            "project emit point must scrub: {marker}"
+        );
     }
 
     // The dead `secrets` parameter is gone: the only caller never passed it,
@@ -269,5 +272,3 @@ fn snapshot_export_scrubs_project_paths_and_drops_the_dead_secrets_argument() {
         "esc must still run redact before escaping"
     );
 }
-
-

@@ -319,3 +319,159 @@ fn diff_marks_added_removed_and_kept_lines() {
     assert!(kinds.contains(&("add", "B\n")));
     assert!(kinds.contains(&("add", "d\n")));
 }
+
+// ---- PBI 2026-11-30-16: applying never replaces a symlink ----
+//
+// The decision level allows a link seated inside a root (pinned by
+// `symlink_pointing_inside_the_root_stays_allowed` above — that check follows
+// the link before comparing, and reading through it is fine). The write level
+// is different: the apply's atomic write is a same-dir rename, and a rename
+// replaces the link *path itself* with a plain file, silently unwinding
+// stow-style dotfiles management. These tests pin the write-time refusal.
+// Unix-gated: creating symlinks needs privileges on Windows.
+#[cfg(unix)]
+mod symlink_write_safety {
+    use std::path::{Path, PathBuf};
+
+    use saniwalens::core::optimize_apply::sha256_hex;
+    use saniwalens::web::optimize_transact::{
+        ApplyError, PendingWrite, apply_selected, dry_run_apply,
+    };
+
+    use crate::Fixture;
+
+    /// The decision fixture plus a scratch backups root handed to the
+    /// transaction layer. The backups dir is deliberately not created here:
+    /// a refusal must not create anything, so `!backups.exists()` is the
+    /// zero-disk-change assertion.
+    struct Transact {
+        fix: Fixture,
+        backups: PathBuf,
+    }
+
+    impl Transact {
+        fn new(tag: &str) -> Self {
+            let fix = Fixture::new(tag);
+            let backups = fix._scratch.join("backups");
+            Self { fix, backups }
+        }
+    }
+
+    fn write_item(path: &Path, expected: &str, body: &str) -> PendingWrite {
+        PendingWrite {
+            path: path.to_path_buf(),
+            expected_sha256: sha256_hex(expected.as_bytes()),
+            new_body: Some(body.as_bytes().to_vec()),
+        }
+    }
+
+    #[test]
+    fn applying_over_an_internal_symlink_is_refused_and_touches_nothing() {
+        // Scenario: the default behavior refuses explicitly; the link stays a
+        // link, its referent keeps its bytes, and no backup generation — not
+        // even the backups root — is created.
+        let t = Transact::new("link-refused");
+        let real = t.fix.global.join("real.json");
+        std::fs::write(&real, "before\n").unwrap();
+        let link = t.fix.global.join("opencode.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let err = apply_selected(
+            &t.backups,
+            &t.fix.roots(),
+            &[write_item(&link, "before\n", "after\n")],
+            false,
+        )
+        .unwrap_err();
+        match &err {
+            ApplyError::SymlinkTarget(paths) => assert_eq!(paths, std::slice::from_ref(&link)),
+            other => panic!("expected the symlink refusal, got {other:?}"),
+        }
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link is still a link"
+        );
+        assert_eq!(
+            std::fs::read(&real).unwrap(),
+            b"before\n",
+            "the referent is unchanged"
+        );
+        assert!(
+            !t.backups.exists(),
+            "a refusal creates neither a generation nor the backups root"
+        );
+    }
+
+    #[test]
+    fn the_dry_run_refuses_a_symlink_target_the_same_way() {
+        // The dry-run runs the shared ladder, so the preview refuses before
+        // the user ever clicks apply for real.
+        let t = Transact::new("link-dryrun");
+        let real = t.fix.global.join("real.json");
+        std::fs::write(&real, "before\n").unwrap();
+        let link = t.fix.global.join("opencode.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let err = dry_run_apply(
+            &t.fix.roots(),
+            &[write_item(&link, "before\n", "after\n")],
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ApplyError::SymlinkTarget(_)),
+            "the dry-run refuses by the same kind: {err:?}"
+        );
+    }
+
+    #[test]
+    fn a_regular_file_applies_after_a_symlink_refusal() {
+        // Scenario: the same session's recovery path — remove the link, put
+        // a real file in its place, and the existing apply flow works
+        // unchanged. The refusal never locked anything in.
+        let t = Transact::new("link-recovery");
+        let real = t.fix.global.join("real.json");
+        std::fs::write(&real, "before\n").unwrap();
+        let link = t.fix.global.join("opencode.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let items = vec![write_item(&link, "before\n", "after\n")];
+        assert!(
+            apply_selected(&t.backups, &t.fix.roots(), &items, false).is_err(),
+            "the link target refuses first"
+        );
+
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "before\n").unwrap();
+        let outcome = apply_selected(&t.backups, &t.fix.roots(), &items, false).unwrap();
+        assert_eq!(outcome.applied, vec![link.clone()]);
+        assert_eq!(std::fs::read(&link).unwrap(), b"after\n");
+    }
+
+    #[test]
+    fn the_refusal_names_the_next_step() {
+        // Scenario: the guidance tells the user what to do — remove the link
+        // (keeping the real file) and apply to it, or apply by hand — so the
+        // refusal is actionable, not a dead end.
+        let t = Transact::new("link-guidance");
+        let real = t.fix.global.join("real.json");
+        std::fs::write(&real, "before\n").unwrap();
+        let link = t.fix.global.join("opencode.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = apply_selected(
+            &t.backups,
+            &t.fix.roots(),
+            &[write_item(&link, "before\n", "after\n")],
+            false,
+        )
+        .unwrap_err();
+        let rendered = err.to_string();
+        assert!(rendered.contains(&link.display().to_string()), "{rendered}");
+        assert!(
+            rendered.contains("remove the link") && rendered.contains("by hand"),
+            "the guidance names the next step: {rendered}"
+        );
+    }
+}

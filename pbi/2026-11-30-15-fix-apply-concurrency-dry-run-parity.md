@@ -33,11 +33,11 @@ Scenario: dry-run の判定は本番と同じ源から来る
 ```
 
 ## 受け入れ基準
-- [ ] apply と rollback が同一の相互排除下で動く(プロセス内で十分。ファイルロックは対象外と明記)
-- [ ] rollback の復元は、失敗時に既復元分を巻き戻す(apply 側の逆順ロールバックと対称)
-- [ ] dry-run の拒否判定が本番と同一の関数を呼ぶ(手写しの廃止)
-- [ ] 拒否マトリクスの property/表駆動テストで、dry-run と本番の一致を固定
-- [ ] `docs/specs/web.md` の適用節に、逐次化と dry-run=本番の規約を追記
+- [x] apply と rollback が同一の相互排除下で動く(プロセス内で十分。ファイルロックは対象外と明記) [`mutation_lock()` を `apply_selected`/`rollback_generation` の本体全体で取得(`src/web/optimize_transact.rs`)。spec に「in-process locking is the whole scope; cross-process file locking is out of scope」と明記]
+- [x] rollback の復元は、失敗時に既復元分を巻き戻す(apply 側の逆順ロールバックと対称) [`current_of` に復元直前のバイト+モードを記録し、復元失敗時に逆順で `atomic_write_with_mode`/削除で巻き戻し。巻き戻し自体の失敗は新設 `RollbackError::UnwindFailed`(`500`、`map_rollback_error` に追加)]
+- [x] dry-run の拒否判定が本番と同一の関数を呼ぶ(手写しの廃止) [`check_refusals` 共通化+`dry_run_apply` 新設。`handle_apply` の dry-run 分岐の手写し 4 段(`optimize.rs` ~1030-1075)を削除し `dry_run_apply`+`map_apply_error` に一本化]
+- [x] 拒否マトリクスの property/表駆動テストで、dry-run と本番の一致を固定 [`refusal_ladder_orders_the_checks`(ラダー優先位 6 ケース表駆動)、`dry_run_matches_production_across_the_refusal_matrix`(7 シナリオで拒否種別一致)、`concurrent_applies_to_one_target_leave_one_consistent_generation`(バリア同期 2 スレッド、成功 1 件+勝者世代 after_sha256==ディスク)、`rollback_concurrent_with_apply_stays_record_consistent`、`a_failed_restore_rolls_the_already_restored_entries_back`]
+- [x] `docs/specs/web.md` の適用節に、逐次化と dry-run=本番の規約を追記 [Action Endpoints 節の Slice 4 Task 2 段落に逐次化・共通ラダー・巻き戻しを追記し、apply/rollback の誤り対応記述に dry_run の同一判定を追記]
 
 ## テスト戦略(t_wadaスタイル)
 
@@ -72,10 +72,10 @@ Scenario: dry-run の判定は本番と同じ源から来る
 grep -n "pub(crate) fn apply_selected\|fn restore_generation\|RestoreFailed" src/web/optimize_transact.rs
 grep -n "dry_run" src/web/optimize.rs | head
 ```
-- `src/web/optimize.rs:986-1119`(apply)、`:1169-1237`(rollback) — ロックなし。`server.rs:29` の 4 ワーカーで並行実行可能
-- `src/web/optimize.rs:1030-1075` — dry-run が `src/web/optimize_transact.rs:374-424` の 4 段拒否を順番ごと再実装
-- `src/web/optimize_transact.rs:566-584` — rollback は `RestoreFailed` で即 return、済み分の巻き戻しなし(apply 側の `:467-489` は逆順ロールバックあり、非対称)
-- 復元済み項目は以後 `ExternallyModified` に拦され confirm で回収可能 — 現行の緩和策。PBI ではこれを**保証に変える**
+- `src/web/optimize.rs:986-1119`(apply)、`:1169-1237`(rollback) ― ロックなし。`server.rs:29` の 4 ワーカーで並行実行可能
+- `src/web/optimize.rs:1030-1075` ― dry-run が `src/web/optimize_transact.rs:374-424` の 4 段拒否を順番ごと再実装
+- `src/web/optimize_transact.rs:566-584` ― rollback は `RestoreFailed` で即 return、済み分の巻き戻しなし(apply 側の `:467-489` は逆順ロールバックあり、非対称)
+- 復元済み項目は以後 `ExternallyModified` に弾かれ confirm で回収可能 ― 現行の緩和策。PBI ではこれを**保証に変える**
 
 ### 実装手順
 1. 拒否ラダーを transact の共通関数に切り出し、dry-run から呼ぶ(手写し廃止)
@@ -90,8 +90,8 @@ grep -n "dry_run" src/web/optimize.rs | head
 - dry-run と本番で見え方が違う値(エラーコードは同じ、ボディは差し替え)を壊さないこと。既存 e2e の期待値を先に読む
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 同時実行・巻き戻し・拒否マトリクスのテストが緑
+- [x] 全 BDD シナリオが自動テストとして実装されパスする [同時 apply=1 成功+記録一致 / apply×rollback 競合 / 復元巻き戻し / dry-run マトリクス一致を `src/web/optimize_transact.rs` の `mod tests` で実装]
+- [x] 同時実行・巻き戻し・拒否マトリクスのテストが緑 [`cargo test` 1344 passed(45 suites)、`cargo fmt --check` 0、`cargo clippy --all-targets --all-features -- -D warnings` 0]
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/web.md` 更新済み
+- [x] リファクタリング完了(グリーン後) [ラダー共通化・`LadderResult` 型エイリアス・pending 変換の前倒しで重複排除]
+- [x] `docs/specs/web.md` 更新済み

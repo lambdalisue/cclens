@@ -28,11 +28,11 @@ Scenario: リンクでない普通のファイルは今までどおり適用で�
 ```
 
 ## 受け入れ基準
-- [ ] 書き込み直前に symlink かを検出し、既定では明示的な拒否(新しい拒否種別)を返す
-- [ ] 拒否時のディスク変更はゼロ(バックアップも世代も作らない)
-- [ ] 拒否文言に次の一手が書かれている
-- [ ] 普通のファイル・外向きリンク・dangling リンクの既存挙動は変わらない(回帰)
-- [ ] `docs/specs/web.md` の適用節に symlink の扱いを追記
+- [x] 書き込み直前に symlink かを検出し、既定では明示的な拒否(新しい拒否種別)を返す [`check_refusals` の読み取り後・TOCTOU 前に `path_is_symlink`(`symlink_metadata`、リンクを追わない)で全対象を検出し `ApplyError::SymlinkTarget(Vec<PathBuf>)` で拒否。HTTP は `409` `symlink_target`]
+- [x] 拒否時のディスク変更はゼロ(バックアップも世代も作らない) [検出は `create_generation_dir` より前の共通ラダー内。`applying_over_an_internal_symlink_is_refused_and_touches_nothing` が `!backups.exists()` を断言]
+- [x] 拒否文言に次の一手が書かれている [`Display` と HTTP メッセージに「remove the link (keeping the real file) and apply to it directly, or apply the change by hand」。`the_refusal_names_the_next_step` が断言]
+- [x] 普通のファイル・外向きリンク・dangling リンクの既存挙動は変わらない(回帰) [普通のファイル=既存 e2e 全緑、外向きリンク=NotAllowed(`symlink_pointing_outside_the_root_is_denied` が pin)、dangling=読み取り段で `target_unreadable`。`path_is_symlink_distinguishes_links_from_plain_files` で検出の境界を pin]
+- [x] `docs/specs/web.md` の適用節に symlink の扱いを追記 [ラダー記述に symlink 段と 409/次の一手、判定許可と書き込み拒否の非矛盾、dangling/外向き/親ディレクトリリンクの扱いを追記]
 
 ## テスト戦略(t_wadaスタイル)
 
@@ -66,9 +66,9 @@ Scenario: リンクでない普通のファイルは今までどおり適用で�
 grep -n "symlink" src/core/optimize_apply.rs tests/web_optimize_safety.rs | head
 grep -n "fs::rename" src/web/optimize_transact.rs
 ```
-- `src/core/optimize_apply.rs:176-181` — canonicalize して比較するため、root 内へ向く symlink は許可される(`tests/web_optimize_safety.rs:129-137` が pin)
-- `src/web/optimize_transact.rs:329-348` — 同 dir temp → `fs::rename`。rename はリンク経由でなく**リンクパス自体**を置換する
-- `src/web/optimize_transact.rs:575` — rollback の再作成も普通のファイル(`write_private_bytes`)
+- `src/core/optimize_apply.rs:176-181` ― canonicalize して比較するため、root 内へ向く symlink は許可される(`tests/web_optimize_safety.rs:129-137` が pin)
+- `src/web/optimize_transact.rs:329-348` ― 同 dir temp → `fs::rename`。rename はリンク経由でなく**リンクパス自体**を置換する
+- `src/web/optimize_transact.rs:575` ― rollback の再作成も普通のファイル(`write_private_bytes`)
 - 設計判断の分岐: (a) 既定で拒否(推奨。安全で説明が簡単) (b) リンク先へ書く(dotfiles には優しいが、リンク先の所有・権限問題が増える)。spec で決めてから実装
 
 ### 実装手順
@@ -83,8 +83,8 @@ grep -n "fs::rename" src/web/optimize_transact.rs
 - 既存テスト `symlink_pointing_inside_the_root_stays_allowed` は「**判定**は allowed」を pin している。書き込み拒否と判定許可は矛盾しない(判定は読みの許可)。テスト名と文言で混乱しないこと
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] unix 統合テストが緑
+- [x] 全 BDD シナリオが自動テストとして実装されパスする [リンク保護=refuse+無変更、文言=次の一手、普通のファイル=回復導線テスト+既存 e2e 回帰]
+- [x] unix 統合テストが緑 [`tests/web_optimize_safety.rs` `mod symlink_write_safety` 4 テスト+単体(`path_is_symlink`、ラダー優先位、拒否マトリクスに symlink シナリオ)。`cargo test` 全緑]
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/web.md` 更新済み
+- [x] リファクタリング完了(グリーン後) [検出は PBI 15 の共通ラダーに一段として組み込み、本番/dry-run で自動的に同一判定]
+- [x] `docs/specs/web.md` 更新済み

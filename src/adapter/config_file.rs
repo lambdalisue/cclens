@@ -177,8 +177,11 @@ pub(crate) enum InsertStrategy {
 /// `line`, otherwise insert `line` at the strategy's position. Everything
 /// else — comments, blank lines, other sections, header spelling — is
 /// preserved verbatim, so re-saving an unchanged value leaves the file
-/// byte-identical. No Serialize round-trip: `FileConfig` is
-/// Deserialize-only, and a rewrite would eat the user's comments.
+/// byte-identical, line endings included: the output keeps the file's
+/// majority line ending (`dominant_eol`) and its trailing-newline presence,
+/// so a CRLF or newline-less config is never rewritten. No Serialize
+/// round-trip: `FileConfig` is Deserialize-only, and a rewrite would eat the
+/// user's comments.
 ///
 /// A same-named table spelled in a form the section matcher cannot align
 /// (array-of-tables or exotic spellings) refuses the append with a stderr
@@ -195,8 +198,16 @@ pub(crate) fn upsert_toml_line(
     let Some(text) = existing else {
         return fresh_file;
     };
+    // The endings the re-render keeps: the file's own majority ending and
+    // whether it ended with a newline at all (`lines()` strips both, so the
+    // information must be captured before the scan).
+    let eol = dominant_eol(text);
+    let trailing_newline = text.ends_with('\n');
     let mut out: Vec<String> = Vec::new();
     let mut done = false;
+    // Whether a line was inserted rather than replaced: an insertion is new
+    // content, and it always ends up newline-terminated.
+    let mut inserted = false;
     // Whether the scan sits in the region the key may live in: outside
     // every table (`BeforeFirstTable`) or inside the target section
     // (`SectionEnd`).
@@ -242,6 +253,7 @@ pub(crate) fn upsert_toml_line(
                     .position(|l| l.trim_start().starts_with('['))
                     .unwrap_or(out.len());
                 out.insert(pos, line);
+                inserted = true;
             }
             InsertStrategy::SectionEnd { path } => {
                 if out.iter().any(|l| starts_same_named_table(l, &path)) {
@@ -260,15 +272,30 @@ pub(crate) fn upsert_toml_line(
                     }
                     out.push(format!("[{path}]"));
                     out.push(line);
+                    inserted = true;
                 }
             }
         }
     } else if let Some(pos) = insert_at {
         out.insert(pos, line);
+        inserted = true;
     }
-    let mut rendered = out.join("\n");
-    rendered.push('\n');
+    let mut rendered = out.join(eol);
+    if inserted || trailing_newline {
+        rendered.push_str(eol);
+    }
     rendered
+}
+
+/// The line ending a re-render keeps: the file's majority ending, counted
+/// over the whole text (a `\r\n` is one ending). A tie — and an ending-free
+/// text — normalizes to LF, the tool's own convention, so a mixed file
+/// normalizes to its majority side. That boundary is the documented rule:
+/// byte-for-byte preservation applies to unchanged saves of uniform files.
+fn dominant_eol(text: &str) -> &'static str {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count() - crlf;
+    if crlf > lf { "\r\n" } else { "\n" }
 }
 
 /// A `[table]` header's dotted path, tolerant of the legal spellings a
@@ -373,17 +400,104 @@ pub(crate) fn render_profile(existing: Option<&str>, name: &str, harness: &str) 
     )
 }
 
+/// The bytes this process last saved — or last observed while refusing — per
+/// config path: the baseline the next save compares the disk against, so a
+/// cross-process write is refused instead of silently clobbered. First-save
+/// false negatives (no baseline yet) are the accepted gap, documented in the
+/// spec; in-process saves serialize on `save_lock` instead.
+fn last_saved() -> &'static std::sync::Mutex<HashMap<PathBuf, Vec<u8>>> {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<HashMap<PathBuf, Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    LAST.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// The in-process save serialization: two overlapping saves in one process
+/// hold this lock for their whole write, so a rename never interleaves with
+/// another save's read-check-write. Cross-process races are the baseline
+/// check's business (`last_saved`).
+fn save_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// Exclusive `0600` creation for the save's temp file: `create_new` (a
+/// pre-created or pre-planted path fails instead of capturing whatever is
+/// there) with owner-only permissions on unix. The same procedure as
+/// `write_private_file` (`deliver.rs`) and the apply layer's backup copies;
+/// those helpers live above this layer, so the few lines repeat here.
+fn write_private_file(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(text.as_bytes())?;
+    Ok(())
+}
+
 /// Atomically replace `path` with `text`: create parents, write to a
-/// pid-unique sibling temp file, then rename into place — so a mid-write
-/// kill leaves either the old or the new config, never a truncation.
-/// A crash leaves the unique `.toml.tmp` sibling behind (deliberate residue,
-/// self-evident on next run; unique names never collide across processes).
-/// Mirrors the guided TUI's save helper without its dialog snapshot check
-/// (the Web request is itself the fresh read).
+/// pid-unique sibling temp file created exclusively at `0600`, chmod the
+/// temp to the existing file's mode (a first creation stays `0600` — there
+/// is nothing to inherit), then rename into place — so a mid-write kill
+/// leaves either the old or the new config, never a truncation, and a save
+/// never widens or narrows the user's permissions. A crash leaves the unique
+/// `.toml.tmp` sibling behind (deliberate residue, self-evident on next run;
+/// unique names never collide across processes).
+///
+/// Three saves safety nets sit around the rename: a symlink at the config
+/// path refuses (the rename would replace the link with a plain file, and a
+/// planted link must not capture the write); the process serializes saves on
+/// one lock; and the disk is compared against the bytes this process last
+/// saved, refusing with an explicit conflict when another writer changed the
+/// file — the observed bytes become the new baseline, so the caller's retry
+/// (whose fresh read includes the external change) is a merge. An absent
+/// file proceeds: a save recreates, and there is nothing on disk to clobber.
 pub(crate) fn write_config_file_atomically(path: &Path, text: &str) -> Result<()> {
+    let _serial = save_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        anyhow::bail!(
+            "refusing to save {}: it is a symlink; remove the link (keeping the real file) and save again, or edit it by hand",
+            path.display()
+        );
+    }
+    let baseline = last_saved()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = std::fs::read(path).ok();
+    if let (Some(expected), Some(bytes)) = (baseline.get(path), current.as_deref())
+        && bytes != expected
+    {
+        // Adopt what was observed: the refusing save records the other
+        // writer's bytes, so the retry after the caller's fresh read
+        // compares clean and merges instead of refusing forever.
+        drop(baseline);
+        last_saved()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.to_path_buf(), bytes.to_vec());
+        anyhow::bail!(
+            "refusing to save {}: it changed since this process last saved it; re-run the save to merge",
+            path.display()
+        );
+    }
+    drop(baseline);
+    // The mode the renamed file must carry: the existing file's own, or the
+    // `0600` the temp was created with when nothing exists yet.
+    #[cfg(unix)]
+    let inherited_mode = std::fs::metadata(path).ok().map(|meta| {
+        use std::os::unix::fs::PermissionsExt;
+
+        meta.permissions().mode() & 0o7777
+    });
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -391,14 +505,31 @@ pub(crate) fn write_config_file_atomically(path: &Path, text: &str) -> Result<()
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let sibling = format!("{}.{}.{}.toml.tmp", std::process::id(), nanos, seq);
     let tmp = path.with_extension(sibling);
-    std::fs::write(&tmp, text)?;
+    write_private_file(&tmp, text)?;
+    #[cfg(unix)]
+    if let Some(mode) = inherited_mode {
+        fs_set_mode(&tmp, mode)?;
+    }
     // Unix rename replaces atomically, so no remove-first window exists in
     // which a crash would leave no config at all. Windows rename cannot
     // replace, so the remove stays there (documented platform gap).
     #[cfg(windows)]
     let _ = std::fs::remove_file(path);
     std::fs::rename(&tmp, path)?;
+    last_saved()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(path.to_path_buf(), text.as_bytes().to_vec());
     Ok(())
+}
+
+/// `fs::set_permissions` with a mode number, so the chmod site reads like
+/// the create-with-mode site above.
+#[cfg(unix)]
+fn fs_set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
 #[cfg(test)]
@@ -409,6 +540,9 @@ fn load_str(content: &str) -> Result<FileConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn example_dir() -> PathBuf {
         PathBuf::from("/tmp/example/config/saniwalens")
@@ -581,5 +715,263 @@ db = "work.db"
             toml::from_str("language = \"ja\"\n[profiles.work]\nharness = \"claude\"").unwrap();
         assert_eq!(file.language.as_deref(), Some("ja"));
         assert_eq!(resolve_language(None, Some(&file)), Some("ja".to_string()));
+    }
+
+    // ---- PBI 2026-11-30-17: the save keeps endings, permissions, and
+    // concurrent edits intact ----
+
+    #[test]
+    fn an_unchanged_crlf_save_stays_byte_identical() {
+        // BDD: a config with CRLF endings and comments survives an unchanged
+        // save byte for byte — the "byte-identical" promise cannot be
+        // LF-only. The lines() scan used to strip every `\r` and rejoin with
+        // `\n`, silently rewriting the whole file.
+        let text = "default_harness = \"claude\"\r\n# a comment\r\n\r\n[profiles.work]\r\nharness = \"claude\"\r\n";
+        assert_eq!(render_default_harness(Some(text), "claude"), text);
+    }
+
+    #[test]
+    fn an_unchanged_save_without_a_trailing_newline_stays_byte_identical() {
+        // Same contract for the trailing newline: the join used to append one
+        // unconditionally.
+        let text = "default_harness = \"claude\"";
+        assert_eq!(render_default_harness(Some(text), "claude"), text);
+    }
+
+    #[test]
+    fn a_change_keeps_the_file_s_dominant_eol() {
+        // Editing a CRLF file renders every line ending CRLF — the other
+        // lines' endings are the user's, not the renderer's.
+        let text = "default_harness = \"claude\"\r\n[profiles.work]\r\nharness = \"claude\"\r\n";
+        let out = render_default_harness(Some(text), "kilocode");
+        assert_eq!(
+            out.matches("\r\n").count(),
+            out.matches('\n').count(),
+            "every newline is a CRLF: {out:?}"
+        );
+        assert!(out.contains("default_harness = \"kilocode\"\r\n"));
+        assert!(out.ends_with("\r\n"));
+    }
+
+    #[test]
+    fn a_mixed_file_normalizes_to_its_majority_eol() {
+        // The documented boundary: a mixed file normalizes to its majority
+        // side, and a tie falls to LF (the tool's own convention).
+        let crlf_majority = "a = 1\r\nb = 2\r\nc = 3\n";
+        let out = render_language(Some(crlf_majority), "ja");
+        assert_eq!(
+            out.matches("\r\n").count(),
+            out.matches('\n').count(),
+            "CRLF majority normalizes to CRLF: {out:?}"
+        );
+        let lf_majority = "a = 1\nb = 2\nc = 3\r\n";
+        let out = render_language(Some(lf_majority), "ja");
+        assert_eq!(
+            out.matches("\r\n").count(),
+            0,
+            "LF majority normalizes to LF: {out:?}"
+        );
+    }
+
+    struct SaveFixture {
+        _scratch: crate::scratch::ScratchDir,
+        path: PathBuf,
+    }
+
+    impl SaveFixture {
+        fn new(tag: &str) -> Self {
+            let scratch = crate::scratch::ScratchDir::new("saniwalens-config-save", tag);
+            let path = scratch
+                .join("config")
+                .join("saniwalens")
+                .join("config.toml");
+            Self {
+                _scratch: scratch,
+                path,
+            }
+        }
+
+        #[cfg(unix)]
+        fn mode(&self) -> u32 {
+            use std::os::unix::fs::PermissionsExt;
+
+            std::fs::metadata(&self.path).unwrap().permissions().mode() & 0o7777
+        }
+
+        fn parent(&self) -> &Path {
+            self.path.parent().unwrap()
+        }
+    }
+
+    #[test]
+    fn a_save_keeps_the_file_s_own_mode() {
+        // BDD: the owner-only mode a user set is not widened back to the
+        // umask default by a save — the mode travels through the temp file
+        // and the rename.
+        let fix = SaveFixture::new("mode-kept");
+        std::fs::create_dir_all(fix.parent()).unwrap();
+        std::fs::write(&fix.path, "default_harness = \"claude\"\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&fix.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_config_file_atomically(&fix.path, "default_harness = \"kilocode\"\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&fix.path).unwrap(),
+            "default_harness = \"kilocode\"\n"
+        );
+        #[cfg(unix)]
+        assert_eq!(fix.mode(), 0o600, "the save preserves the file's mode");
+    }
+
+    #[test]
+    fn a_save_keeps_a_wider_mode_when_it_was_there() {
+        // The rule is "inherit", not "tighten": whatever the user had stands.
+        let fix = SaveFixture::new("mode-wide");
+        std::fs::create_dir_all(fix.parent()).unwrap();
+        std::fs::write(&fix.path, "default_harness = \"claude\"\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&fix.path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_config_file_atomically(&fix.path, "default_harness = \"kilocode\"\n").unwrap();
+        #[cfg(unix)]
+        assert_eq!(fix.mode(), 0o644, "the save preserves a wider mode too");
+    }
+
+    #[test]
+    fn a_first_save_creates_the_config_owner_only() {
+        // No file yet, so there is no mode to inherit: the convention fixes
+        // the first creation at 0600 (spec'd; same as every other save path).
+        let fix = SaveFixture::new("mode-first");
+        write_config_file_atomically(&fix.path, "language = \"ja\"\n").unwrap();
+        #[cfg(unix)]
+        assert_eq!(fix.mode(), 0o600, "the first creation is owner-only");
+        assert_eq!(
+            std::fs::read_to_string(&fix.path).unwrap(),
+            "language = \"ja\"\n"
+        );
+    }
+
+    #[test]
+    fn a_successful_save_leaves_no_temp_sibling_behind() {
+        let fix = SaveFixture::new("no-residue");
+        write_config_file_atomically(&fix.path, "language = \"ja\"\n").unwrap();
+        let residue: Vec<String> = std::fs::read_dir(fix.parent())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".toml.tmp"))
+            .collect();
+        assert!(residue.is_empty(), "no temp residue: {residue:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_refuses_to_replace_a_symlink_with_a_plain_file() {
+        // BDD: a symlink planted at the config path is neither followed nor
+        // replaced — the save refuses, and the link and its referent are
+        // exactly as they were. The old plain `fs::write` would have
+        // truncated through the link.
+        let fix = SaveFixture::new("symlink");
+        std::fs::create_dir_all(fix.parent()).unwrap();
+        let referent = fix.parent().join("elsewhere.toml");
+        std::fs::write(&referent, "seed\n").unwrap();
+        std::os::unix::fs::symlink(&referent, &fix.path).unwrap();
+
+        let err = write_config_file_atomically(&fix.path, "language = \"ja\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert!(
+            std::fs::symlink_metadata(&fix.path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link is still a link"
+        );
+        assert_eq!(std::fs::read(&referent).unwrap(), b"seed\n");
+    }
+
+    #[test]
+    fn a_save_after_an_external_edit_refuses_instead_of_clobbering() {
+        // BDD: another process wrote after this process's last save — the
+        // next save refuses loudly and leaves the disk untouched, instead of
+        // silently dropping the other writer's edit. The caller's retry (its
+        // re-read includes the external change) merges and succeeds.
+        let fix = SaveFixture::new("conflict");
+        std::fs::create_dir_all(fix.parent()).unwrap();
+        std::fs::write(&fix.path, "language = \"en\"\n").unwrap();
+        write_config_file_atomically(&fix.path, "language = \"en\"\n").unwrap();
+        let external = "# someone else was here\nlanguage = \"en\"\n";
+        std::fs::write(&fix.path, external).unwrap();
+
+        let err = write_config_file_atomically(&fix.path, "language = \"ja\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("changed since"), "{err:#}");
+        assert_eq!(
+            std::fs::read_to_string(&fix.path).unwrap(),
+            external,
+            "the refusal leaves the disk exactly as the other writer left it"
+        );
+        // The merge retry: the render now includes the external line, and the
+        // save proceeds.
+        write_config_file_atomically(&fix.path, "# someone else was here\nlanguage = \"ja\"\n")
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&fix.path).unwrap(),
+            "# someone else was here\nlanguage = \"ja\"\n"
+        );
+    }
+
+    #[test]
+    fn a_save_recreates_a_file_that_was_deleted_outside() {
+        // A file deleted since this process's last save has nothing on disk
+        // to clobber: the save recreates it (the request's read saw it
+        // absent) instead of refusing forever.
+        let fix = SaveFixture::new("recreate");
+        std::fs::create_dir_all(fix.parent()).unwrap();
+        std::fs::write(&fix.path, "language = \"en\"\n").unwrap();
+        write_config_file_atomically(&fix.path, "language = \"en\"\n").unwrap();
+        std::fs::remove_file(&fix.path).unwrap();
+        write_config_file_atomically(&fix.path, "language = \"ja\"\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&fix.path).unwrap(),
+            "language = \"ja\"\n"
+        );
+    }
+
+    #[test]
+    fn a_first_save_cannot_detect_a_pre_existing_external_edit() {
+        // The spec'd false negative, pinned as intended behavior: this
+        // process has never saved the file, so there is no baseline to
+        // compare against — the save proceeds (every save path's read is its
+        // own fresh observation).
+        let fix = SaveFixture::new("no-baseline");
+        std::fs::create_dir_all(fix.parent()).unwrap();
+        std::fs::write(&fix.path, "# someone else was here\n").unwrap();
+        write_config_file_atomically(&fix.path, "language = \"ja\"\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&fix.path).unwrap(),
+            "language = \"ja\"\n"
+        );
+    }
+
+    #[test]
+    fn concurrent_saves_serialize_and_land_one_whole_text() {
+        // BDD: overlapping saves never interleave — the final file is exactly
+        // one of the saved texts (in-process saves hold one lock).
+        let fix = SaveFixture::new("concurrent");
+        std::fs::create_dir_all(fix.parent()).unwrap();
+        let path = fix.path.clone();
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    write_config_file_atomically(&path, &format!("language = \"v{i}\"\n")).unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            (0..4).any(|i| final_text == format!("language = \"v{i}\"\n")),
+            "the final file is exactly one saved text: {final_text:?}"
+        );
     }
 }

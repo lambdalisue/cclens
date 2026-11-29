@@ -1025,54 +1025,24 @@ pub(crate) fn handle_apply(
     let env = state.session_env();
     let backups_root = crate::cli::handoff::backups_dir(env.state_home, env.home.map(Path::new))
         .map_err(WebError::Internal)?;
+    let pending: Vec<crate::web::optimize_transact::PendingWrite> = body
+        .items
+        .iter()
+        .map(|item| crate::web::optimize_transact::PendingWrite {
+            path: PathBuf::from(&item.path),
+            expected_sha256: item.expected_sha256.clone(),
+            new_body: item.new_body.as_ref().map(|text| text.as_bytes().to_vec()),
+        })
+        .collect();
 
     if body.dry_run {
-        // Validate-only: every pre-write refusal the real apply would raise,
-        // without creating a generation or touching a target.
-        {
-            let mut seen = std::collections::HashSet::new();
-            for item in &body.items {
-                if !seen.insert(item.path.clone()) {
-                    return Err(WebError::BadRequest {
-                        code: "duplicate_target",
-                        message: "one path is named twice in one batch".to_string(),
-                    });
-                }
-            }
-        }
-        let denied: Vec<String> = body
-            .items
-            .iter()
-            .filter(|item| !apply_core::is_allowed_path(Path::new(&item.path), &roots))
-            .map(|item| item.path.clone())
-            .collect();
-        if !denied.is_empty() {
-            return Err(WebError::Forbidden(
-                "not_allowed: paths fall outside the allowed config roots",
-            ));
-        }
-        let mut preview = Vec::with_capacity(body.items.len());
-        for item in &body.items {
-            let bytes = std::fs::read(&item.path).map_err(|_| WebError::Conflict {
-                code: "target_unreadable",
-                message: "a target cannot be read, so its preview cannot be verified".to_string(),
-            })?;
-            preview.push((
-                PathBuf::from(&item.path),
-                item.expected_sha256.clone(),
-                bytes,
-            ));
-        }
-        let borrowed: Vec<(PathBuf, String, &[u8])> = preview
-            .iter()
-            .map(|(path, hash, bytes)| (path.clone(), hash.clone(), bytes.as_slice()))
-            .collect();
-        if !apply_core::check_toctou(&borrowed).is_empty() {
-            return Err(WebError::Conflict {
-                code: "file_changed_since_preview",
-                message: "a file changed since the preview; nothing was written".to_string(),
-            });
-        }
+        // Validate-only: the real apply's own refusal ladder, run without a
+        // generation or a target write. Re-spelling the checks here is what
+        // let a new production refusal surface only in production, so the
+        // dry-run now calls the same `check_refusals` the apply calls and
+        // borrows the same error mapping for identical codes.
+        crate::web::optimize_transact::dry_run_apply(&roots, &pending, state.frozen)
+            .map_err(map_apply_error)?;
         #[derive(serde::Serialize)]
         struct DryRunResponse {
             dry_run: bool,
@@ -1084,15 +1054,6 @@ pub(crate) fn handle_apply(
         });
     }
 
-    let pending: Vec<crate::web::optimize_transact::PendingWrite> = body
-        .items
-        .iter()
-        .map(|item| crate::web::optimize_transact::PendingWrite {
-            path: PathBuf::from(&item.path),
-            expected_sha256: item.expected_sha256.clone(),
-            new_body: item.new_body.as_ref().map(|text| text.as_bytes().to_vec()),
-        })
-        .collect();
     match crate::web::optimize_transact::apply_selected(
         &backups_root,
         &roots,
@@ -1137,6 +1098,11 @@ fn map_apply_error(err: crate::web::optimize_transact::ApplyError) -> WebError {
         E::Unreadable(_) => WebError::Conflict {
             code: "target_unreadable",
             message: "a target cannot be read, so its preview cannot be verified".to_string(),
+        },
+        E::SymlinkTarget(_) => WebError::Conflict {
+            code: "symlink_target",
+            message: "a target is a symlink, and applying would replace the link itself with a plain file; remove the link (keeping the real file) and apply to it directly, or apply the change by hand"
+                .to_string(),
         },
         E::BackupFailed { .. } | E::ManifestInvalid(_) => {
             WebError::Internal(anyhow::anyhow!("apply backup failed: {err}"))
@@ -1264,6 +1230,9 @@ fn map_rollback_error(err: crate::web::optimize_transact::RollbackError) -> WebE
         },
         E::RestoreFailed { .. } => {
             WebError::Internal(anyhow::anyhow!("rollback restore failed: {err}"))
+        }
+        E::UnwindFailed { .. } => {
+            WebError::Internal(anyhow::anyhow!("rollback left files half-restored: {err}"))
         }
     }
 }

@@ -1099,6 +1099,11 @@ fn map_apply_error(err: crate::web::optimize_transact::ApplyError) -> WebError {
             code: "target_unreadable",
             message: "a target cannot be read, so its preview cannot be verified".to_string(),
         },
+        E::SymlinkTarget(_) => WebError::Conflict {
+            code: "symlink_target",
+            message: "a target is a symlink, and applying would replace the link itself with a plain file; remove the link (keeping the real file) and apply to it directly, or apply the change by hand"
+                .to_string(),
+        },
         E::BackupFailed { .. } | E::ManifestInvalid(_) => {
             WebError::Internal(anyhow::anyhow!("apply backup failed: {err}"))
         }

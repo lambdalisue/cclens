@@ -97,6 +97,14 @@ pub enum ApplyError {
     /// A target that is missing or unreadable at apply time: fail closed
     /// before any write.
     Unreadable(PathBuf),
+    /// One or more targets are themselves symlinks: the apply's atomic write
+    /// is a same-dir rename, and a rename replaces the link *path itself*
+    /// with a plain file — silently unwinding stow-style dotfiles management.
+    /// Refusing the whole batch before any write; the guidance says to
+    /// remove the link (keeping the real file) and apply to it directly, or
+    /// make the change by hand. Only the write target is detected: a
+    /// symlinked parent directory is not the rename's replacement target.
+    SymlinkTarget(Vec<PathBuf>),
     /// The backup generation or its manifest could not be written: nothing
     /// was mutated yet.
     BackupFailed { path: PathBuf, detail: String },
@@ -146,6 +154,16 @@ impl std::fmt::Display for ApplyError {
                 f,
                 "refusing to apply: {} cannot be read, so its preview cannot be verified",
                 path.display()
+            ),
+            Self::SymlinkTarget(paths) => write!(
+                f,
+                "refusing to apply: applying would replace the symlink at {} with a plain file ({} path(s) affected); remove the link — keeping the real file — and apply to it directly, or make the change by hand",
+                paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                paths.len()
             ),
             Self::BackupFailed { path, detail } => write!(
                 f,
@@ -332,6 +350,16 @@ fn file_mode(path: &Path) -> std::io::Result<u32> {
     Ok(fs::metadata(path)?.permissions().mode() & 0o7777)
 }
 
+/// Whether `path` itself is a symlink: `symlink_metadata` never follows the
+/// link, so a link that resolves happily still reports true. A missing or
+/// dangling path reports false — the read loop upstream refuses the dangling
+/// case as unreadable, and a missing path has nothing to replace.
+fn path_is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
 /// Overwrite `path` with `bytes` atomically, leaving it with `mode`: write a
 /// fresh `0600` temp file in the same directory (so the rename never crosses
 /// filesystems), chmod it, then rename over the target. The temp file is
@@ -382,10 +410,10 @@ fn mutation_lock() -> &'static std::sync::Mutex<()> {
 
 /// The pre-write refusal ladder every apply — the real one and the dry-run —
 /// runs, in one place so the two can never drift: frozen gate, duplicate
-/// target, allowlist, unreadable target, checksum drift. Each check covers
-/// the whole batch before the next begins, and every refusal happens before
-/// any filesystem mutation. Returns the freshly read originals (bytes plus
-/// unix mode) the caller backs up and writes with.
+/// target, allowlist, unreadable target, symlink target, checksum drift.
+/// Each check covers the whole batch before the next begins, and every
+/// refusal happens before any filesystem mutation. Returns the freshly read
+/// originals (bytes plus unix mode) the caller backs up and writes with.
 fn check_refusals(
     roots: &apply_core::AllowRoots,
     items: &[PendingWrite],
@@ -424,6 +452,21 @@ fn check_refusals(
         let mode = 0o600;
         originals.push((bytes, mode));
     }
+    // Symlink protection, collected over the whole batch after the reads and
+    // refused before the checksum comparison: the atomic write below is a
+    // same-dir rename, and a rename replaces the link *path itself* with a
+    // plain file — silently unwinding stow-style dotfiles management. Only
+    // the write target is detected: a symlinked parent directory is not the
+    // rename's replacement target, so writing through it keeps the link. A
+    // dangling link never gets here — its read already refused as unreadable.
+    let links: Vec<PathBuf> = items
+        .iter()
+        .filter(|item| path_is_symlink(&item.path))
+        .map(|item| item.path.clone())
+        .collect();
+    if !links.is_empty() {
+        return Err(ApplyError::SymlinkTarget(links));
+    }
     // TOCTOU, re-validated immediately before the backup: the preview bytes
     // must still match, or nothing is written. Paths only — bodies never
     // travel in the refusal.
@@ -459,8 +502,8 @@ pub fn dry_run_apply(
 
 /// Apply the selected `items` with a backup generation, refusing the whole
 /// batch before writing anything when the shared refusal ladder says no
-/// (frozen gate, duplicate target, allowlist, unreadable target, checksum
-/// drift). The whole body runs under the process-wide mutation lock, so two
+/// (frozen gate, duplicate target, allowlist, unreadable target, symlink
+/// target, checksum drift). The whole body runs under the process-wide mutation lock, so two
 /// concurrent applies serialize and only one can hold a consistent
 /// generation against the disk. On success every target is replaced
 /// atomically (same-dir temp file plus rename, mode kept) or deleted, and
@@ -1270,6 +1313,7 @@ mod tests {
             ApplyError::DuplicateTarget(_) => "duplicate",
             ApplyError::NotAllowed(_) => "not_allowed",
             ApplyError::Unreadable(_) => "unreadable",
+            ApplyError::SymlinkTarget(_) => "symlink_target",
             ApplyError::ChangedSincePreview(_) => "changed",
             ApplyError::BackupFailed { .. } => "backup",
             ApplyError::ManifestInvalid(_) => "manifest",
@@ -1348,6 +1392,18 @@ mod tests {
             fs::write(&a, "tampered\n").unwrap();
             vec![item]
         }
+        #[cfg(unix)]
+        fn symlink_items(fix: &TransactFixture) -> Vec<PendingWrite> {
+            let real = fix.global.join("real.json");
+            fs::write(&real, "{}\n").unwrap();
+            let link = fix.global.join("settings.json");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            vec![PendingWrite {
+                path: link,
+                expected_sha256: apply_core::sha256_hex(b"definitely-not\n"),
+                new_body: Some(b"after\n".to_vec()),
+            }]
+        }
         fn clean_items(fix: &TransactFixture) -> Vec<PendingWrite> {
             let a = fix.global.join("settings.json");
             fs::write(&a, "before\n").unwrap();
@@ -1388,6 +1444,14 @@ mod tests {
                 frozen: false,
                 expect: |result| matches!(result, Err(ApplyError::ChangedSincePreview(_))),
                 why: "checksum drift is the last refusal before any write",
+            },
+            #[cfg(unix)]
+            Case {
+                tag: "ladder-symlink",
+                items: symlink_items,
+                frozen: false,
+                expect: |result| matches!(result, Err(ApplyError::SymlinkTarget(_))),
+                why: "a symlink target beats the checksum comparison: the write would replace the link itself",
             },
             Case {
                 tag: "ladder-clean",
@@ -1452,6 +1516,16 @@ mod tests {
         fn empty_case(_fix: &TransactFixture) -> Vec<PendingWrite> {
             Vec::new()
         }
+        #[cfg(unix)]
+        fn symlink_case(fix: &TransactFixture) -> Vec<PendingWrite> {
+            let real = fix.global.join("real.json");
+            fs::write(&real, "before\n").unwrap();
+            let link = fix.global.join("settings.json");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            // The preview hashes what the link resolves to, exactly like the
+            // real preview path would.
+            vec![write_item(&link, "after\n")]
+        }
         for (tag, build, frozen) in [
             (
                 "matrix-duplicate",
@@ -1464,6 +1538,8 @@ mod tests {
             ("matrix-clean", clean_case, false),
             ("matrix-empty", empty_case, false),
             ("matrix-frozen", empty_case, true),
+            #[cfg(unix)]
+            ("matrix-symlink", symlink_case, false),
         ] {
             let fix = TransactFixture::new(tag);
             let items = build(&fix);
@@ -1656,5 +1732,29 @@ mod tests {
             b"after-b\n",
             "the failing entry's restore never landed"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_is_symlink_distinguishes_links_from_plain_files() {
+        // The write-time detector: a link is a link even when it resolves
+        // happily (symlink_metadata never follows it). A plain file and a
+        // missing path are not; a dangling link still is — its refusal then
+        // comes out as unreadable upstream, which is the pre-existing
+        // behavior and stays.
+        let fix = TransactFixture::new("detect-link");
+        let real = fix.global.join("real.json");
+        fs::write(&real, "{}").unwrap();
+        let link = fix.global.join("linked.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let dangling = fix.global.join("dangling.json");
+        std::os::unix::fs::symlink(fix.global.join("no-such-file"), &dangling).unwrap();
+        assert!(path_is_symlink(&link), "a resolving link is a link");
+        assert!(
+            path_is_symlink(&dangling),
+            "a dangling link is still a link"
+        );
+        assert!(!path_is_symlink(&real));
+        assert!(!path_is_symlink(&fix.global.join("missing.json")));
     }
 }

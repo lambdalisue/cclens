@@ -439,11 +439,22 @@ body).
   file locking is out of scope (each apply names its own fresh generation
   dir, so two processes never share one to corrupt).
   The pre-write refusals live in one shared ladder, `check_refusals`
-  (frozen gate → duplicate target → allowlist → unreadable target → checksum
-  drift, each check over the whole batch before the next, every refusal
-  before any filesystem mutation and before a generation dir exists), and
-  `dry_run_apply` is that ladder without the writes: the real apply and the
-  dry-run cannot disagree because they run the same function.
+  (frozen gate → duplicate target → allowlist → unreadable target → symlink
+  target → checksum drift, each check over the whole batch before the next,
+  every refusal before any filesystem mutation and before a generation dir
+  exists), and `dry_run_apply` is that ladder without the writes: the real
+  apply and the dry-run cannot disagree because they run the same function.
+  The symlink step (PBI 2026-11-30-16) refuses ― via
+  `ApplyError::SymlinkTarget`, HTTP `409` with `symlink_target` and next-step
+  guidance ― when a write target is itself a symlink: the atomic write is a
+  same-dir rename, which replaces the link path itself with a plain file and
+  would silently unwind stow-style dotfiles management. The decision-level
+  allowlist is unchanged (a link resolving inside a root still reads as
+  allowed, so reading through it works); only the write refuses. A dangling
+  link keeps its pre-existing refusal as `target_unreadable`, and a link
+  escaping the root keeps `not_allowed`. A symlinked parent directory is
+  never refused ― it is not the rename's replacement target, so writing
+  through it keeps the link.
   A restore that fails mid-generation unwinds the already-restored entries
   first ― reverse order, each back to the bytes and mode captured before the
   rollback touched it ― so the disk keeps matching the manifest's post-apply
@@ -479,7 +490,7 @@ body).
   validates through the same shared refusal ladder the real apply runs and
   maps its errors through the same `map_apply_error`, so a dry-run refusal
   is identical to the production refusal: `duplicate_target` `400`,
-  `not_allowed` `403`, `target_unreadable` `409`,
+  `not_allowed` `403`, `target_unreadable` `409`, `symlink_target` `409`,
   `file_changed_since_preview` `409`, `frozen_mode` `409` ― never a
   `would_apply` for a batch the real apply would refuse. The `Harness → AllowRoots` mapping
   is finalized here: `claude` → `$CLAUDE_CONFIG_DIR` else `~/.claude`,

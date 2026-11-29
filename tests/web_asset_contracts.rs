@@ -31,6 +31,7 @@ fn asset(path: &str) -> String {
         dev_assets_dir: None,
         analyze: default_analyze_hook(),
         now: Instant::now,
+        timeouts: Default::default(),
     }
     .into_state(4567)
     .expect("web state materializes");

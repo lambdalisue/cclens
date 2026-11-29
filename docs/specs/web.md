@@ -147,7 +147,7 @@ Global flags (`--harness`, `--profile`, `--language`) resolve through the exact
 same precedence chain as every other command (`cli.md`).
 
 - **`--port <PORT>`**: Optional loopback port (default `0`, meaning OS-assigned
-  ephemeral port). Always binds to `127.0.0.1:<port>` — never `0.0.0.0`.
+  ephemeral port). Always binds to `127.0.0.1:<port>` ― never `0.0.0.0`.
 - **`--no-open`**: Start the server and print the launch URL on stderr without
   launching the system browser (essential for SSH/headless/CI/tests).
 - **`--frozen`**: Skip startup auto-refresh and open the store read-only;
@@ -395,8 +395,8 @@ body).
   `409 Conflict` under `--frozen`) validates every value before writing
   (known harness / known language / `profile_name_is_valid` names, `400`
   otherwise) and persists through the shared line-based TOML upsert in
-  `src/adapter/config_file.rs` — the same implementation the guided TUI
-  (`src/cli/views/guide.rs`) uses — so comments and unknown keys survive.
+  `src/adapter/config_file.rs` ― the same implementation the guided TUI
+  (`src/cli/views/guide.rs`) uses ― so comments and unknown keys survive.
   The header language toggle offers one-click "save this language as
   default" (`src/web/assets/views.js`, `src/web/assets/app.js`).
 - `GET /api/cleanup` & `POST /api/cleanup` (Slice 3 Task 3 ― Landed): List
@@ -421,27 +421,47 @@ body).
   `src/core/optimize_apply.rs` (Task 1): allowlist predicate over resolved
   paths, dependency-free SHA-256, pre-write checksum comparison, frozen-mode
   predicate, manifest round-trip with validation, restore precondition,
-  strict plan-text parser (applicable vs proposal-only), and line diff —
+  strict plan-text parser (applicable vs proposal-only), and line diff ―
   pinned by `tests/web_optimize_safety.rs` with synthetic fixtures only.
   The backup-backed apply/rollback transaction on top of that core (Task 2)
   lives in `src/web/optimize_transact.rs`: private `0700` generation dirs
   with `0600` backup copies and manifest, atomic same-dir temp-plus-rename
   writes with mode preservation, automatic rollback of the applied prefix on
   a mid-apply failure, deletion support with recreation on rollback, and a
-  confirm-flagged restore gate over externally modified files — all against
+  confirm-flagged restore gate over externally modified files ― all against
   synthetic scratch fixtures, with no HTTP or UI code.
+  The transaction layer serializes every mutation (PBI 2026-11-30-15):
+  `apply_selected` and `rollback_generation` hold one process-wide mutex for
+  their whole body, so two concurrent applies ― or an apply racing a
+  rollback ― cannot interleave their validate-write steps and leave a
+  generation whose record disagrees with the disk. The web server is a
+  single process, so in-process locking is the whole scope; cross-process
+  file locking is out of scope (each apply names its own fresh generation
+  dir, so two processes never share one to corrupt).
+  The pre-write refusals live in one shared ladder, `check_refusals`
+  (frozen gate → duplicate target → allowlist → unreadable target → checksum
+  drift, each check over the whole batch before the next, every refusal
+  before any filesystem mutation and before a generation dir exists), and
+  `dry_run_apply` is that ladder without the writes: the real apply and the
+  dry-run cannot disagree because they run the same function.
+  A restore that fails mid-generation unwinds the already-restored entries
+  first ― reverse order, each back to the bytes and mode captured before the
+  rollback touched it ― so the disk keeps matching the manifest's post-apply
+  hashes; a clean unwind is still `RestoreFailed` (`409`-free internal, the
+  disk state is consistent), an unwind that itself fails surfaces
+  `UnwindFailed` (`500` with the half-restored paths named in the log).
   The HTTP wiring on top of both (Task 3) lives in `src/web/optimize.rs`,
   routed from `src/web/mod.rs` with no changes to Slice 3 or Task 1/2 code:
   `POST /api/optimize/briefing` renders the `core::optimize` briefing plus
   run mode and CLI repro command (read-only, `--frozen`-safe), with an optional
   `directives` array (up to 20 notes, each at most 2000 chars) appended as a
-  `## User directives` section — the same orders `POST /api/optimize/plan`
+  `## User directives` section ― the same orders `POST /api/optimize/plan`
   carries into the headless run, and the CLI repro command names as
   `--directive` flags;
   `POST /api/optimize/plan` runs headless harnesses as a `JobManager` job
   (`202`, progress on `GET /api/jobs/:id/events`, structured `error` codes on
   timeout/abnormal exit) behind a `BriefingFile` pointer and the `HeadlessRun`
-  guard — the plan worker watches the server shutdown flag through the
+  guard ― the plan worker watches the server shutdown flag through the
   abortable wait in `src/cli/headless.rs`, so `SIGINT` mid-plan kills and reaps
   the advisor child instead of waiting out the deadline (pinned by
   `tests/web_optimize_api.rs` via a pid file plus a `kill -0` reap assertion).
@@ -455,11 +475,17 @@ body).
   interactive harnesses get `409` with the CLI alternative;
   `POST /api/optimize/apply` / `rollback` map the transaction errors to
   `403` (allowlist) / `409` (checksum drift, frozen, external edit) and name
-  the backup generation in the response. The `Harness → AllowRoots` mapping
+  the backup generation in the response. The apply route's `dry_run` flag
+  validates through the same shared refusal ladder the real apply runs and
+  maps its errors through the same `map_apply_error`, so a dry-run refusal
+  is identical to the production refusal: `duplicate_target` `400`,
+  `not_allowed` `403`, `target_unreadable` `409`,
+  `file_changed_since_preview` `409`, `frozen_mode` `409` ― never a
+  `would_apply` for a batch the real apply would refuse. The `Harness → AllowRoots` mapping
   is finalized here: `claude` → `$CLAUDE_CONFIG_DIR` else `~/.claude`,
   `opencode` → `$XDG_CONFIG_HOME/opencode` else `~/.config/opencode`,
   `kilocode` → `$XDG_CONFIG_HOME/kilo` else `~/.config/kilo`, plus the
-  store's known project roots — pinned by `tests/web_optimize_api.rs`
+  store's known project roots ― pinned by `tests/web_optimize_api.rs`
   (stub-subprocess E2E through the real `HeadlessRun`, synthetic fixtures).
   The browser surface on top of those endpoints (Task 4) is the Optimize tab
   (`src/web/assets/optimize.js`, rendered through `src/web/assets/views_extra.js`
@@ -470,7 +496,7 @@ body).
   and client-side cancel/wait, diffs render line-by-line through `textContent`
   only, proposal-only items stay checkbox-free, and apply runs behind a
   dry-run preview plus an explicit backup-generation modal with one-click
-  rollback — pinned by `src/web/assets.rs` (dictionary parity, header-token
+  rollback ― pinned by `src/web/assets.rs` (dictionary parity, header-token
   SSE, diff-branch and fence-note markers) and `tests/web_dashboard.rs`.
 
 ## Vertical Slice Roadmap

@@ -195,9 +195,14 @@ pub enum RollbackError {
     /// without the confirm flag so the restore cannot silently discard
     /// someone else's bytes.
     ExternallyModified(Vec<PathBuf>),
-    /// A restore write itself failed: earlier entries in the same generation
-    /// may already be restored.
+    /// A restore write itself failed: the earlier entries in the same
+    /// generation were rolled back to their pre-rollback state first, so the
+    /// disk matches the manifest again and this is a clean refusal.
     RestoreFailed { path: PathBuf, detail: String },
+    /// Rolling an already-restored entry back itself failed: the disk is
+    /// neither fully applied nor fully restored, which is a louder failure
+    /// than a plain restore refusal and says so.
+    UnwindFailed { path: PathBuf, detail: String },
 }
 
 impl std::fmt::Display for RollbackError {
@@ -237,6 +242,11 @@ impl std::fmt::Display for RollbackError {
             Self::RestoreFailed { path, detail } => {
                 write!(f, "restoring {} failed ({detail})", path.display())
             }
+            Self::UnwindFailed { path, detail } => write!(
+                f,
+                "a restore failed and putting {} back also failed ({detail}): the affected files are half-restored, restore them by hand",
+                path.display()
+            ),
         }
     }
 }
@@ -357,20 +367,30 @@ fn atomic_write_preserving_mode(path: &Path, bytes: &[u8]) -> std::io::Result<()
     atomic_write_with_mode(path, bytes, mode)
 }
 
-/// Apply the selected `items` with a backup generation, refusing the whole
-/// batch before writing anything when the frozen gate, the allowlist, the
-/// preview checksums, or the duplicate-target check says no. On success every
-/// target is replaced atomically (same-dir temp file plus rename, mode kept)
-/// or deleted, and the returned [`ApplyOutcome`] names the generation
-/// `rollback_generation` restores from. On a mid-apply write failure the
-/// already-applied items are restored from their pre-apply bytes first, so a
-/// 2-item batch whose 2nd write fails leaves the 1st byte-identical.
-pub fn apply_selected(
-    backups_root: &Path,
+/// The in-process mutual exclusion every mutation holds for its whole body:
+/// `apply_selected` and `rollback_generation` serialize on this one lock, so
+/// two concurrent applies — or an apply racing a rollback — cannot interleave
+/// their read-validate-write steps and leave a generation whose record
+/// disagrees with the disk. One process is the whole scope by design: the
+/// web server is a single process, and file locking across processes is out
+/// of scope (each apply also names its own fresh generation dir, so two
+/// processes never share a generation to corrupt).
+fn mutation_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// The pre-write refusal ladder every apply — the real one and the dry-run —
+/// runs, in one place so the two can never drift: frozen gate, duplicate
+/// target, allowlist, unreadable target, checksum drift. Each check covers
+/// the whole batch before the next begins, and every refusal happens before
+/// any filesystem mutation. Returns the freshly read originals (bytes plus
+/// unix mode) the caller backs up and writes with.
+fn check_refusals(
     roots: &apply_core::AllowRoots,
     items: &[PendingWrite],
     frozen: bool,
-) -> Result<ApplyOutcome, ApplyError> {
+) -> Result<Vec<(Vec<u8>, u32)>, ApplyError> {
     apply_core::require_mutable(frozen).map_err(|_| ApplyError::Frozen)?;
     // Two entries for one path would fork the backup copies the restore is
     // indexed by: refuse before anything is read or written.
@@ -422,6 +442,42 @@ pub fn apply_selected(
     if !changed.is_empty() {
         return Err(ApplyError::ChangedSincePreview(changed));
     }
+    Ok(originals)
+}
+
+/// Validate the selected `items` exactly like [`apply_selected`] would — the
+/// same shared refusal ladder, in the same order — without creating a
+/// generation or touching a target. The dry-run preview calls this, so a
+/// refusal the real apply would raise can never surface only in production.
+pub fn dry_run_apply(
+    roots: &apply_core::AllowRoots,
+    items: &[PendingWrite],
+    frozen: bool,
+) -> Result<(), ApplyError> {
+    check_refusals(roots, items, frozen).map(drop)
+}
+
+/// Apply the selected `items` with a backup generation, refusing the whole
+/// batch before writing anything when the shared refusal ladder says no
+/// (frozen gate, duplicate target, allowlist, unreadable target, checksum
+/// drift). The whole body runs under the process-wide mutation lock, so two
+/// concurrent applies serialize and only one can hold a consistent
+/// generation against the disk. On success every target is replaced
+/// atomically (same-dir temp file plus rename, mode kept) or deleted, and
+/// the returned [`ApplyOutcome`] names the generation `rollback_generation`
+/// restores from. On a mid-apply write failure the already-applied items are
+/// restored from their pre-apply bytes first, so a 2-item batch whose 2nd
+/// write fails leaves the 1st byte-identical.
+pub fn apply_selected(
+    backups_root: &Path,
+    roots: &apply_core::AllowRoots,
+    items: &[PendingWrite],
+    frozen: bool,
+) -> Result<ApplyOutcome, ApplyError> {
+    let _serial = mutation_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let originals = check_refusals(roots, items, frozen)?;
     // Snapshot first: the pre-apply bytes and the manifest land in a fresh
     // private generation before any target is mutated, so even a crash past
     // this point leaves a restorable record. A deletion's post-apply state is
@@ -501,15 +557,22 @@ pub fn apply_selected(
 /// edited, deleted, or recreated after the apply — so the restore cannot
 /// silently discard someone else's bytes. With `confirm_external` the restore
 /// proceeds anyway. A deletion entry (no post-apply bytes) recreates its path
-/// from the backup copy when the path is still absent. Returns the restored
-/// paths in manifest order. The generation itself is kept: `cleanup` prunes
-/// it, like plans.
+/// from the backup copy when the path is still absent. A restore that fails
+/// mid-generation puts the already-restored entries back to the bytes (and
+/// modes) they held before this rollback touched them, reverse order — the
+/// same all-or-nothing shape the apply's own rollback uses — before
+/// returning, so the disk keeps matching the manifest's post-apply hashes.
+/// Returns the restored paths in manifest order. The generation itself is
+/// kept: `cleanup` prunes it, like plans.
 pub fn rollback_generation(
     generation: &Path,
     roots: &apply_core::AllowRoots,
     confirm_external: bool,
     frozen: bool,
 ) -> Result<Vec<PathBuf>, RollbackError> {
+    let _serial = mutation_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     apply_core::require_mutable(frozen).map_err(|_| RollbackError::Frozen)?;
     if !generation.is_dir() {
         return Err(RollbackError::GenerationMissing(generation.to_path_buf()));
@@ -539,14 +602,24 @@ pub fn rollback_generation(
     // file must still hash to its recorded post-apply state, and an absent
     // path is ours only when the apply left no bytes behind (a deletion or an
     // empty write). Collecting every offender first keeps the refusal
-    // all-or-nothing.
+    // all-or-nothing. Each present entry's bytes and mode are captured here —
+    // the exact state the disk must return to if a later restore step fails.
     let empty_hash = apply_core::sha256_hex(b"");
-    let mut current_of: Vec<Option<Vec<u8>>> = Vec::with_capacity(manifest.entries.len());
+    let mut current_of: Vec<Option<(Vec<u8>, u32)>> = Vec::with_capacity(manifest.entries.len());
     let mut modified: Vec<PathBuf> = Vec::new();
     for entry in &manifest.entries {
-        let current = fs::read(&entry.path).ok();
+        let current = match fs::read(&entry.path) {
+            Ok(bytes) => {
+                #[cfg(unix)]
+                let mode = file_mode(&entry.path).unwrap_or(0o600);
+                #[cfg(not(unix))]
+                let mode = 0o600;
+                Some((bytes, mode))
+            }
+            Err(_) => None,
+        };
         let ours = match &current {
-            Some(bytes) => {
+            Some((bytes, _)) => {
                 apply_core::check_rollback(entry, bytes)
                     == apply_core::RollbackCheck::ReadyToRestore
             }
@@ -563,18 +636,48 @@ pub fn rollback_generation(
     // Restore: a present target is replaced atomically keeping its own
     // current mode; an absent one is recreated `0600` (modes are not part of
     // the manifest schema, and private is the safe default for a re-creation).
+    // A step that fails after earlier steps landed unwinds them first — in
+    // reverse order, each back to the bytes and mode captured above, mirroring
+    // the apply's own reverse-order rollback — so the disk keeps matching the
+    // manifest's post-apply hashes instead of sitting half-restored. Only an
+    // unwind that itself fails surfaces `UnwindFailed`; a clean unwind stays
+    // the plain restore refusal it always was.
     let mut restored = Vec::with_capacity(manifest.entries.len());
-    for ((entry, copy), current) in manifest
+    for (index, ((entry, copy), current)) in manifest
         .entries
         .iter()
         .zip(copies.iter())
         .zip(current_of.iter())
+        .enumerate()
     {
         let step = match current {
             Some(_) => atomic_write_preserving_mode(&entry.path, copy),
             None => write_private_bytes(&entry.path, copy),
         };
         if let Err(err) = step {
+            for previous in (0..index).rev() {
+                let undone = &manifest.entries[previous];
+                let unwind = match &current_of[previous] {
+                    // Present before this rollback: put the captured bytes
+                    // and mode back. (A successful create-new above proves
+                    // an absent-before path was truly absent, so its removal
+                    // cannot discard anyone's bytes.)
+                    Some((bytes, mode)) => atomic_write_with_mode(&undone.path, bytes, *mode),
+                    None => fs::remove_file(&undone.path).or_else(|err| {
+                        if err.kind() == std::io::ErrorKind::NotFound {
+                            Ok(())
+                        } else {
+                            Err(err)
+                        }
+                    }),
+                };
+                if let Err(unwind_err) = unwind {
+                    return Err(RollbackError::UnwindFailed {
+                        path: undone.path.clone(),
+                        detail: unwind_err.to_string(),
+                    });
+                }
+            }
             return Err(RollbackError::RestoreFailed {
                 path: entry.path.clone(),
                 detail: err.to_string(),
@@ -1155,5 +1258,403 @@ mod tests {
         let rendered = format!("{err} {err:?}");
         assert!(rendered.contains("elsewhere"), "{rendered}");
         assert!(!rendered.contains(MARKER), "{rendered}");
+    }
+
+    // ---- PBI 2026-11-30-15: one refusal ladder, serialized mutations ----
+
+    /// A coarse discriminator so the dry-run/production parity test can
+    /// compare refusal *kinds* without matching on every variant twice.
+    fn refusal_kind(err: &ApplyError) -> &'static str {
+        match err {
+            ApplyError::Frozen => "frozen",
+            ApplyError::DuplicateTarget(_) => "duplicate",
+            ApplyError::NotAllowed(_) => "not_allowed",
+            ApplyError::Unreadable(_) => "unreadable",
+            ApplyError::ChangedSincePreview(_) => "changed",
+            ApplyError::BackupFailed { .. } => "backup",
+            ApplyError::ManifestInvalid(_) => "manifest",
+            ApplyError::WriteFailed { .. } => "write",
+            ApplyError::RollbackFailed { .. } => "rollback",
+        }
+    }
+
+    /// What [`check_refusals`] hands back: the freshly read originals, or
+    /// the refusal. A named alias keeps the table-driven cases readable.
+    type LadderResult = Result<Vec<(Vec<u8>, u32)>, ApplyError>;
+
+    #[test]
+    fn refusal_ladder_orders_the_checks() {
+        // The shared ladder's precedence, table-driven: each earlier check
+        // wins over every later one, and a clean batch returns the freshly
+        // read originals. Keeping one order is what lets the dry-run and the
+        // real apply answer identically.
+        struct Case {
+            tag: &'static str,
+            items: fn(&TransactFixture) -> Vec<PendingWrite>,
+            frozen: bool,
+            expect: fn(&LadderResult) -> bool,
+            why: &'static str,
+        }
+        fn frozen_items(_fix: &TransactFixture) -> Vec<PendingWrite> {
+            Vec::new()
+        }
+        fn duplicate_items(fix: &TransactFixture) -> Vec<PendingWrite> {
+            let a = fix.global.join("settings.json");
+            fs::write(&a, "before\n").unwrap();
+            let outsider = fix.scratch.join("elsewhere").join("x.md");
+            vec![
+                write_item(&a, "one\n"),
+                write_item(&a, "two\n"),
+                PendingWrite {
+                    path: outsider,
+                    expected_sha256: apply_core::sha256_hex(b""),
+                    new_body: Some(b"pwned\n".to_vec()),
+                },
+            ]
+        }
+        fn outsider_items(fix: &TransactFixture) -> Vec<PendingWrite> {
+            let a = fix.global.join("settings.json");
+            let outsider = fix.scratch.join("elsewhere").join("x.md");
+            vec![
+                PendingWrite {
+                    path: outsider,
+                    expected_sha256: apply_core::sha256_hex(b""),
+                    new_body: Some(b"pwned\n".to_vec()),
+                },
+                PendingWrite {
+                    path: a,
+                    expected_sha256: apply_core::sha256_hex(b""),
+                    new_body: Some(b"after\n".to_vec()),
+                },
+            ]
+        }
+        fn unreadable_items(fix: &TransactFixture) -> Vec<PendingWrite> {
+            let missing = fix.global.join("missing.json");
+            let a = fix.global.join("settings.json");
+            fs::write(&a, "before\n").unwrap();
+            vec![
+                PendingWrite {
+                    path: missing,
+                    expected_sha256: apply_core::sha256_hex(b""),
+                    new_body: Some(b"after\n".to_vec()),
+                },
+                write_item(&a, "stale\n"),
+            ]
+        }
+        fn toctou_items(fix: &TransactFixture) -> Vec<PendingWrite> {
+            let a = fix.global.join("settings.json");
+            fs::write(&a, "before\n").unwrap();
+            let item = write_item(&a, "after\n");
+            fs::write(&a, "tampered\n").unwrap();
+            vec![item]
+        }
+        fn clean_items(fix: &TransactFixture) -> Vec<PendingWrite> {
+            let a = fix.global.join("settings.json");
+            fs::write(&a, "before\n").unwrap();
+            vec![write_item(&a, "after\n")]
+        }
+        let cases = [
+            Case {
+                tag: "ladder-frozen",
+                items: frozen_items,
+                frozen: true,
+                expect: |result| matches!(result, Err(ApplyError::Frozen)),
+                why: "the frozen gate refuses before anything else",
+            },
+            Case {
+                tag: "ladder-duplicate",
+                items: duplicate_items,
+                frozen: false,
+                expect: |result| matches!(result, Err(ApplyError::DuplicateTarget(_))),
+                why: "a doubled path beats the allowlist and the reads",
+            },
+            Case {
+                tag: "ladder-outsider",
+                items: outsider_items,
+                frozen: false,
+                expect: |result| matches!(result, Err(ApplyError::NotAllowed(_))),
+                why: "an outsider beats the per-file reads",
+            },
+            Case {
+                tag: "ladder-unreadable",
+                items: unreadable_items,
+                frozen: false,
+                expect: |result| matches!(result, Err(ApplyError::Unreadable(_))),
+                why: "an unreadable target beats the checksum comparison",
+            },
+            Case {
+                tag: "ladder-toctou",
+                items: toctou_items,
+                frozen: false,
+                expect: |result| matches!(result, Err(ApplyError::ChangedSincePreview(_))),
+                why: "checksum drift is the last refusal before any write",
+            },
+            Case {
+                tag: "ladder-clean",
+                items: clean_items,
+                frozen: false,
+                expect: |result| matches!(result, Ok(originals) if originals.len() == 1),
+                why: "a clean batch yields the originals the caller writes with",
+            },
+        ];
+        for case in cases {
+            let fix = TransactFixture::new(case.tag);
+            let items = (case.items)(&fix);
+            let result = check_refusals(&fix.roots(), &items, case.frozen);
+            assert!(
+                (case.expect)(&result),
+                "{}: {} — got {result:?}",
+                case.tag,
+                case.why
+            );
+        }
+    }
+
+    #[test]
+    fn dry_run_matches_production_across_the_refusal_matrix() {
+        // The parity contract: for every refusal condition the real apply can
+        // raise before writing, the dry-run returns the same kind for the
+        // same input. Re-spelling the ladder on one side makes a new refusal
+        // surface only in production, which is exactly what this pins shut.
+        fn duplicate_case(fix: &TransactFixture) -> Vec<PendingWrite> {
+            let a = fix.global.join("settings.json");
+            fs::write(&a, "before\n").unwrap();
+            vec![write_item(&a, "one\n"), write_item(&a, "two\n")]
+        }
+        fn outsider_case(fix: &TransactFixture) -> Vec<PendingWrite> {
+            let a = fix.global.join("settings.json");
+            fs::write(&a, "before\n").unwrap();
+            vec![PendingWrite {
+                path: fix.scratch.join("elsewhere").join("x.md"),
+                expected_sha256: apply_core::sha256_hex(b""),
+                new_body: Some(b"pwned\n".to_vec()),
+            }]
+        }
+        fn unreadable_case(fix: &TransactFixture) -> Vec<PendingWrite> {
+            vec![PendingWrite {
+                path: fix.global.join("missing.json"),
+                expected_sha256: apply_core::sha256_hex(b""),
+                new_body: Some(b"after\n".to_vec()),
+            }]
+        }
+        fn toctou_case(fix: &TransactFixture) -> Vec<PendingWrite> {
+            let a = fix.global.join("settings.json");
+            fs::write(&a, "before\n").unwrap();
+            let item = write_item(&a, "after\n");
+            fs::write(&a, "tampered\n").unwrap();
+            vec![item]
+        }
+        fn clean_case(fix: &TransactFixture) -> Vec<PendingWrite> {
+            let a = fix.global.join("settings.json");
+            fs::write(&a, "before\n").unwrap();
+            vec![write_item(&a, "after\n")]
+        }
+        fn empty_case(_fix: &TransactFixture) -> Vec<PendingWrite> {
+            Vec::new()
+        }
+        for (tag, build, frozen) in [
+            (
+                "matrix-duplicate",
+                duplicate_case as fn(&TransactFixture) -> Vec<PendingWrite>,
+                false,
+            ),
+            ("matrix-outsider", outsider_case, false),
+            ("matrix-unreadable", unreadable_case, false),
+            ("matrix-toctou", toctou_case, false),
+            ("matrix-clean", clean_case, false),
+            ("matrix-empty", empty_case, false),
+            ("matrix-frozen", empty_case, true),
+        ] {
+            let fix = TransactFixture::new(tag);
+            let items = build(&fix);
+            let dry = dry_run_apply(&fix.roots(), &items, frozen).map_err(|err| refusal_kind(&err));
+            let production = apply_selected(&fix.backups, &fix.roots(), &items, frozen)
+                .map(|_| ())
+                .map_err(|err| refusal_kind(&err));
+            assert_eq!(dry, production, "{tag}: dry-run and production must agree");
+        }
+    }
+
+    #[test]
+    fn concurrent_applies_to_one_target_leave_one_consistent_generation() {
+        // BDD: two applies with the same expected hash race on one target.
+        // Serializing them admits exactly one; its generation's after-hash
+        // must match the bytes on disk, which is the observation the PBI
+        // prescribes (record vs disk, not thread interleavings).
+        let fix = TransactFixture::new("concurrent");
+        let target = fix.global.join("settings.json");
+        fs::write(&target, "before\n").unwrap();
+        let expected = apply_core::sha256_hex(b"before\n");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|i| {
+                let barrier = barrier.clone();
+                let roots = fix.roots();
+                let backups = fix.backups.clone();
+                let target = target.clone();
+                let expected = expected.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let body = format!("after-{i}\n");
+                    apply_selected(
+                        &backups,
+                        &roots,
+                        &[PendingWrite {
+                            path: target,
+                            expected_sha256: expected,
+                            new_body: Some(body.clone().into_bytes()),
+                        }],
+                        false,
+                    )
+                    .map(|outcome| (outcome, body))
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let winners: Vec<&(ApplyOutcome, String)> = results
+            .iter()
+            .filter_map(|result| result.as_ref().ok())
+            .collect();
+        assert_eq!(winners.len(), 1, "one apply wins the race: {results:?}");
+        for result in &results {
+            if let Err(err) = result {
+                assert!(
+                    matches!(err, ApplyError::ChangedSincePreview(_)),
+                    "the serialized loser refuses by checksum, not by a write failure: {err:?}"
+                );
+            }
+        }
+        let (outcome, body) = &winners[0];
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            body.as_bytes(),
+            "the disk holds the winning body"
+        );
+        let manifest = apply_core::manifest_from_json(
+            &fs::read_to_string(outcome.generation.join("manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.entries[0].after_sha256,
+            apply_core::sha256_hex(body.as_bytes()),
+            "the winning generation's record matches the disk"
+        );
+    }
+
+    #[test]
+    fn rollback_concurrent_with_apply_stays_record_consistent() {
+        // BDD: a rollback racing an apply either waits for the apply to
+        // finish (then refuses as externally modified) or goes first (then
+        // the apply refuses by checksum). Either way exactly one mutation
+        // succeeds and the disk matches its record — never a mid-write
+        // interleaving.
+        let fix = TransactFixture::new("apply-vs-rollback");
+        let target = fix.global.join("settings.json");
+        fs::write(&target, "before\n").unwrap();
+        let earlier = apply_selected(
+            &fix.backups,
+            &fix.roots(),
+            &[write_item(&target, "after-one\n")],
+            false,
+        )
+        .expect("the earlier apply succeeds");
+        // Both race items preview the file as it stands now (after-one), so
+        // only the serialization decides the outcome.
+        let apply_items = vec![write_item(&target, "after-two\n")];
+        let generation = earlier.generation.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let apply_roots = fix.roots();
+        let apply_backups = fix.backups.clone();
+        let apply_barrier = barrier.clone();
+        let apply_handle = std::thread::spawn(move || {
+            apply_barrier.wait();
+            apply_selected(&apply_backups, &apply_roots, &apply_items, false)
+        });
+        let rollback_roots = fix.roots();
+        let rollback_barrier = barrier.clone();
+        let rollback_handle = std::thread::spawn(move || {
+            rollback_barrier.wait();
+            rollback_generation(&generation, &rollback_roots, false, false)
+        });
+        let applied = apply_handle.join().unwrap();
+        let rolled = rollback_handle.join().unwrap();
+        let disk = fs::read(&target).unwrap();
+        match (&applied, &rolled) {
+            (Ok(_), Ok(_)) => panic!("both mutations succeeded: {applied:?} {rolled:?}"),
+            (Err(apply_err), Err(rollback_err)) => {
+                panic!("both mutations failed: {apply_err:?} {rollback_err:?}")
+            }
+            (Ok(_), Err(err)) => {
+                assert!(
+                    matches!(err, RollbackError::ExternallyModified(_)),
+                    "the waiting rollback refuses as externally modified: {err:?}"
+                );
+                assert_eq!(
+                    disk, b"after-two\n",
+                    "the winning apply's record matches the disk"
+                );
+            }
+            (Err(_), Ok(_)) => {
+                assert_eq!(
+                    disk, b"before\n",
+                    "the winning rollback restored the pre-apply bytes"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_restore_rolls_the_already_restored_entries_back() {
+        // BDD: a restore that fails mid-generation leaves no half-restored
+        // state. The second entry's directory is read-only, so its restore
+        // cannot create the same-dir temp file; the first entry — already
+        // restored at that point — must be put back to its post-apply bytes,
+        // mirroring the apply's own reverse-order rollback.
+        use std::os::unix::fs::PermissionsExt;
+
+        let fix = TransactFixture::new("restore-unwind");
+        let a = fix.global.join("settings.json");
+        let locked = fix.global.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        let b = locked.join("other.json");
+        fs::write(&a, "before-a\n").unwrap();
+        fs::write(&b, "before-b\n").unwrap();
+        let outcome = apply_selected(
+            &fix.backups,
+            &fix.roots(),
+            &[write_item(&a, "after-a\n"), write_item(&b, "after-b\n")],
+            false,
+        )
+        .expect("both items apply");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        struct Restore<'a> {
+            path: &'a Path,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.path, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore { path: &locked };
+
+        let err = rollback_generation(&outcome.generation, &fix.roots(), false, false).unwrap_err();
+        assert!(
+            matches!(err, RollbackError::RestoreFailed { .. }),
+            "the failed restore is a typed failure: {err:?}"
+        );
+        assert_eq!(
+            fs::read(&a).unwrap(),
+            b"after-a\n",
+            "the already-restored entry is rolled back to its post-apply bytes"
+        );
+        assert_eq!(
+            fs::read(&b).unwrap(),
+            b"after-b\n",
+            "the failing entry's restore never landed"
+        );
     }
 }

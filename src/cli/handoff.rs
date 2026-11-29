@@ -1135,6 +1135,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     #[test]
     fn capture_headless_log_returns_whether_the_log_was_cut() {
         // The propagation's start: the capped read's cut verdict rides in the

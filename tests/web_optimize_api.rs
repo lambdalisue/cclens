@@ -692,6 +692,9 @@ fn apply_rejects_toctou_mismatch_with_409_and_touches_nothing() {
 
 /// Briefing → plan (SSE to `done`) → apply → backup → rollback, one pass,
 /// with the stub child provably reaped afterwards.
+// The stub advisor is a POSIX shell script, so the run itself is unix-only;
+// the API surface it drives is covered platform-independently elsewhere.
+#[cfg(unix)]
 #[test]
 fn full_flow_briefing_plan_sse_apply_rollback() {
     let _stub_guard = STUB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -802,6 +805,7 @@ fn full_flow_briefing_plan_sse_apply_rollback() {
     handle.shutdown();
 }
 
+#[cfg(unix)]
 #[test]
 fn plan_streams_progress_lines_before_done() {
     let _stub_guard = STUB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -878,6 +882,7 @@ fn plan_streams_progress_lines_before_done() {
     handle.shutdown();
 }
 
+#[cfg(unix)]
 #[test]
 fn advisor_failure_is_a_structured_sse_error_and_no_plan() {
     let _stub_guard = STUB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -1056,6 +1061,7 @@ fn rollback_refuses_external_edit_without_confirm_and_restores_with_it() {
     handle.shutdown();
 }
 
+#[cfg(unix)]
 #[test]
 fn server_shutdown_does_not_hang_on_a_running_plan() {
     let _stub_guard = STUB_LOCK.lock().unwrap_or_else(|p| p.into_inner());

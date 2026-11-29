@@ -861,6 +861,10 @@ fn the_version_guard_waits_for_a_concurrent_writer_before_refusing() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, SCHEMA_VERSION + 1, "the refusal must not stamp");
+    // Windows keeps the store dir undeletable while a connection holds its
+    // file open, so drop every handle before the cleanup.
+    drop(holder);
+    drop(untouched);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -921,6 +925,10 @@ fn migrate_waits_out_a_concurrent_writer_then_migrates_on_release() {
         .query_row("SELECT count(*) FROM surfaces", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 1, "the seeded surface must survive the wait");
+    // Windows keeps the store dir undeletable while a connection holds its
+    // file open, so drop every handle before the cleanup.
+    drop(holder);
+    drop(check);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

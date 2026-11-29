@@ -1421,8 +1421,11 @@ mod tests {
     /// never a harvested line).
     fn text_event(line: &str) -> String {
         assert!(!line.contains('"'), "test lines avoid quotes");
+        // The envelope is JSON, so the line must be JSON-escaped: a Windows
+        // path's raw backslashes would break every consumer's parse.
+        let text = serde_json::to_string(line).unwrap();
         format!(
-            "{{\"type\":\"text\",\"timestamp\":1,\"sessionID\":\"stub\",\"part\":{{\"id\":\"p\",\"type\":\"text\",\"text\":\"{line}\"}}}}"
+            "{{\"type\":\"text\",\"timestamp\":1,\"sessionID\":\"stub\",\"part\":{{\"id\":\"p\",\"type\":\"text\",\"text\":{text}}}}}"
         )
     }
 
@@ -1431,31 +1434,43 @@ mod tests {
         // The finalized Harness → root mapping, pinned without touching the
         // process env: opencode under XDG config, claude under its dir or the
         // home fallback, kilo under its own XDG dir.
-        let config = Path::new("/tmp/synthetic-config");
-        let home = Path::new("/tmp/synthetic-home");
+        // Absolute on every platform: the XDG resolution requires absolute
+        // paths, and a literal `/tmp/...` is relative on Windows.
+        let config = std::env::temp_dir().join("saniwalens-synthetic-config");
+        let home = std::env::temp_dir().join("saniwalens-synthetic-home");
         assert_eq!(
-            global_root_for(Harness::Opencode, None, Some(config), Some(home)),
+            global_root_for(
+                Harness::Opencode,
+                None,
+                Some(config.as_path()),
+                Some(home.as_path())
+            ),
             Some(config.join("opencode"))
         );
         assert_eq!(
-            global_root_for(Harness::Opencode, None, None, Some(home)),
+            global_root_for(Harness::Opencode, None, None, Some(home.as_path())),
             Some(home.join(".config").join("opencode"))
         );
         assert_eq!(
             global_root_for(
                 Harness::Claude,
                 Some(PathBuf::from("/tmp/synthetic-claude-dir")),
-                Some(config),
-                Some(home)
+                Some(config.as_path()),
+                Some(home.as_path())
             ),
             Some(PathBuf::from("/tmp/synthetic-claude-dir"))
         );
         assert_eq!(
-            global_root_for(Harness::Claude, None, None, Some(home)),
+            global_root_for(Harness::Claude, None, None, Some(home.as_path())),
             Some(home.join(".claude"))
         );
         assert_eq!(
-            global_root_for(Harness::Kilocode, None, Some(config), Some(home)),
+            global_root_for(
+                Harness::Kilocode,
+                None,
+                Some(config.as_path()),
+                Some(home.as_path())
+            ),
             Some(config.join("kilo"))
         );
         assert_eq!(global_root_for(Harness::Opencode, None, None, None), None);

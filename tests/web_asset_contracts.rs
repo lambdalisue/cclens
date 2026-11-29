@@ -160,3 +160,114 @@ fn every_async_response_path_verifies_its_generation_before_writing_state() {
         "a draft change must invalidate the plan outcome"
     );
 }
+
+// ---- PBI 2026-11-30-20: the cleanup confirmation matches the real delete ----
+
+/// The confirm banner counts what the preview counted, so a keep change must
+/// retire the shown preview and its armed confirmation, and the apply must
+/// verify the previewed condition before deleting.
+#[test]
+fn cleanup_keep_change_retires_the_stale_preview_and_apply_verifies_the_previewed_keep() {
+    let src = asset("/assets/app.js");
+
+    // keep input: a changed condition drops the stale preview, shows guidance
+    // pointing at the new condition, redraws, and returns focus to the input.
+    let input = between(
+        src.as_str(),
+        "onCleanupKeepInput(value)",
+        "async onCleanupPreview()",
+    );
+    assert!(
+        input.contains("preview = null"),
+        "a keep change must drop the stale preview"
+    );
+    assert!(
+        input.contains("cleanup.stale_preview"),
+        "guidance must point at the new condition (literal i18n key)"
+    );
+    assert!(
+        input.contains("rerender()"),
+        "the invalidated panel must be redrawn"
+    );
+    assert!(
+        input.contains("focus()"),
+        "focus must return to the keep input after the redraw"
+    );
+    assert!(
+        !input.contains("previewing"),
+        "the keep input must not gate on unrelated in-flight state"
+    );
+
+    // apply: the parsed keep must equal the preview's own keep before the
+    // destructive POST goes out, so the banner count always equals the
+    // deleted count.
+    let apply = between(
+        src.as_str(),
+        "async onCleanupApply()",
+        "onSettingsDraftChange",
+    );
+    assert!(
+        apply.contains("keep !== state.cleanup.preview.keep")
+            || apply.contains("keep === state.cleanup.preview.keep"),
+        "apply must verify the armed preview's keep"
+    );
+
+    // The guidance key exists in both dictionaries.
+    let i18n = asset("/assets/i18n.js");
+    assert_eq!(
+        i18n.matches("\"cleanup.stale_preview\":").count(),
+        2,
+        "en and ja must both define the stale-preview guidance"
+    );
+}
+
+// ---- PBI 2026-11-30-21: the exported snapshot is shareable as-is ----
+
+/// Project strings on the export path are transcript-derived paths or
+/// path-derived slugs; the snapshot may not carry a user name or a home
+/// hierarchy, and the dead `secrets` parameter must not linger as a false
+/// safety hook.
+#[test]
+fn snapshot_export_scrubs_project_paths_and_drops_the_dead_secrets_argument() {
+    let src = asset("/assets/export.js");
+
+    // One pure scrubber owns the share-safe rule, with its rules enumerated
+    // as constants.
+    assert_eq!(
+        src.matches("export function shareableProjectName").count(),
+        1,
+        "the share-safe rule must be defined exactly once"
+    );
+    for constant in ["SHARE_PATH", "SHARE_HOME_SLUG", "SHARE_BARE_HOME_SLUG"] {
+        assert!(
+            src.contains(constant),
+            "the share-safe rules must be enumerated as constants ({constant})"
+        );
+    }
+
+    // It runs at every project emit point: waste wedges, failure categories,
+    // stuck episodes, and the sessions table.
+    for marker in [
+        "shareableProjectName(w.project)",
+        "shareableProjectName(f.project)",
+        "shareableProjectName(e.project)",
+        "shareableProjectName(s.slug || s.project)",
+    ] {
+        assert!(src.contains(marker), "project emit point must scrub: {marker}");
+    }
+
+    // The dead `secrets` parameter is gone: the only caller never passed it,
+    // and a safety hook nothing pulls is a trap for the next maintainer.
+    assert!(
+        !src.contains("secrets"),
+        "export.js must not carry the dead secrets parameter"
+    );
+
+    // Redaction order is unchanged: redact before HTML escape.
+    assert!(
+        src.contains("escapeHtml(redact(v))"),
+        "esc must still run redact before escaping"
+    );
+}
+
+

@@ -759,8 +759,30 @@ const actions = {
     if (!state.cleanup) {
       state.cleanup = {};
     }
-    state.cleanup.keepRaw = value;
-    state.cleanup.armed = false;
+    const box = state.cleanup;
+    box.keepRaw = value;
+    box.armed = false;
+    // The confirm banner counts what the preview counted, so a changed keep
+    // must retire it: the shown condition and the typed condition may never
+    // diverge while an armed confirmation is on screen. Only the invalidating
+    // keystroke redraws (a panel without a preview never does), and focus
+    // returns to the input so typing continues uninterrupted.
+    const keep = parseKeepRaw(value);
+    if (box.preview && (keep === null || keep !== box.preview.keep)) {
+      box.preview = null;
+      box.status = { ok: false, text: t(state.lang, "cleanup.stale_preview") };
+      rerender();
+      const input = document.getElementById("cleanup-keep");
+      if (input) {
+        input.focus();
+        const end = input.value.length;
+        try {
+          input.setSelectionRange(end, end);
+        } catch {
+          // type=number inputs forbid selection APIs; focus alone is enough.
+        }
+      }
+    }
   },
   async onCleanupPreview() {
     if (!state.cleanup || state.cleanup.previewing) return;
@@ -804,9 +826,12 @@ const actions = {
       return;
     }
     const keep = parseKeepRaw(state.cleanup.keepRaw);
-    if (keep === null) {
+    if (keep === null || keep !== state.cleanup.preview.keep) {
+      // Defense in depth: only the condition shown by the armed preview may
+      // be deleted, so the banner count always equals the deleted count.
       state.cleanup.armed = false;
-      state.cleanup.status = { ok: false, text: t(state.lang, "cleanup.invalid_keep") };
+      state.cleanup.preview = null;
+      state.cleanup.status = { ok: false, text: t(state.lang, "cleanup.stale_preview") };
       rerender();
       return;
     }

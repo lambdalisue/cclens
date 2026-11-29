@@ -427,7 +427,14 @@ body).
   count and freed size without deleting. The management UI
   (`src/web/assets/views.js`, `src/web/assets/app.js`, `src/web/assets/api.js`)
   renders the generations with a keep-N input, a delete preview, and a
-  two-step confirmed delete flow.
+  two-step confirmed delete flow. The confirmation is bound to the previewed
+  condition, because a destructive banner whose count can outlive the
+  condition it counted would void the whole two-step safety: changing the
+  keep input retires the shown preview and its armed confirmation (a
+  guidance banner points at re-previewing, the input keeps focus through the
+  redraw, and a panel without a preview never redraws while typing), and the
+  apply verifies the parsed keep against the armed preview's own `keep`
+  before deleting — the banner count always equals the deleted count.
 - `POST /api/optimize/briefing`, `POST /api/optimize/plan`,
   `POST /api/optimize/apply`, `POST /api/optimize/rollback` (Slice 4):
   Preview briefings, run headless plan generation with SSE streaming, review

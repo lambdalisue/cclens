@@ -857,6 +857,12 @@ export function renderDashboard(root, state, actions) {
   if (errorMsg) {
     const err = el("div", "banner banner-danger");
     err.append(el("strong", "", t(lang, "error.fetch_title")), el("span", "", errorMsg));
+    if (state.bootFailed) {
+      const retry = el("button", "btn-secondary", t(lang, "controls.retry"));
+      retry.type = "button";
+      retry.addEventListener("click", () => actions.onRetryBoot());
+      err.append(retry);
+    }
     main.append(err);
   }
 

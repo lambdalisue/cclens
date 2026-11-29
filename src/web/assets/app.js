@@ -75,6 +75,7 @@ const state = {
   bootPhase: null,
   bootStart: 0,
   bootLog: [],
+  bootFailed: false,
   errorMsg: null,
   authError: null,
   selectedKey: null,
@@ -300,6 +301,7 @@ async function initializeSession() {
     }
     await loadAllViews();
   } catch (err) {
+    state.bootFailed = true;
     handleError(err);
   }
 }
@@ -340,6 +342,7 @@ async function loadAllViews() {
     }
     state.loading = false;
     state.errorMsg = null;
+    state.bootFailed = false;
 
     if (waste && Array.isArray(waste.wedges) && waste.wedges.length === 0 && state.explorerTab === "waste") {
       state.explorerTab = "inventory";
@@ -847,6 +850,25 @@ const actions = {
   },
   onReload() {
     loadAllViews();
+  },
+  async onRetryBoot() {
+    // The one-time exchange code is already spent: retry only works when the
+    // session survived (failure after exchange). Otherwise reload the tab for
+    // a fresh launch URL.
+    if (!hasSessionToken()) {
+      window.location.reload();
+      return;
+    }
+    state.bootFailed = false;
+    state.errorMsg = null;
+    state.bootPhase = "views";
+    bootLog("boot.log_retry");
+    rerender();
+    await initializeSession();
+    if (!state.errorMsg) {
+      state.bootPhase = null;
+      rerender();
+    }
   },
   onNavChange(tab, opts = {}) {
     state.navFocus = opts.focus ? tab : null;

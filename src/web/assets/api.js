@@ -90,14 +90,29 @@ export function parseExchangeInput(rawInput) {
   return /^[0-9a-fA-F]+$/.test(cleaned) ? cleaned : null;
 }
 
-export async function exchangeCode(code) {
-  const res = await fetch("/api/auth/exchange", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ code }),
-  });
+export async function exchangeCode(code, timeoutMs = 20000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let res;
+  try {
+    res = await fetch("/api/auth/exchange", {
+      method: "POST",
+      // The one-time code must never be answered from cache.
+      cache: "no-store",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ code }),
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new ApiError(504, "exchange_timeout", "Launch exchange timed out");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 
   const payload = await parseJsonSafe(res);
   if (!res.ok) {
@@ -133,6 +148,9 @@ async function apiGet(path, queryObj = {}, signal = undefined) {
   const url = qs ? `${path}?${qs}` : path;
   const res = await fetch(url, {
     method: "GET",
+    // Never serve a stale dashboard from the browser cache: a retry after a
+    // failed boot must hit the server again.
+    cache: "no-store",
     headers: {
       "X-Saniwalens-Token": sessionToken,
     },

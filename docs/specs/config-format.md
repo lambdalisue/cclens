@@ -205,3 +205,48 @@ catalog stores both rows (keyed with `scope`), but the join resolves to the
 **effective surface** ― project shadows global, mirroring Claude Code's own
 override ― so one event never matches two surface rows. The full contract is in
 `storage.md` "Surface identity, scope, and the effective join".
+
+## The tool's own `config.toml` ― save integrity
+
+This section is about saniwalens's **own** config file (`config_file.rs`), not
+the analyzed surfaces above: the same save helpers serve the guided TUI and
+`saniwalens web`, so their contract is pinned once, here (PBI
+2026-11-30-17).
+
+**Line endings.** The line-based upsert preserves the file's majority line
+ending and its trailing-newline presence: re-saving an unchanged value is
+byte-identical for a CRLF or newline-less config, not just an LF one. The
+documented boundary is a mixed file: it normalizes to its majority side, and a
+tie falls to LF (the tool's own convention). Unchanged saves of uniform files
+are the byte-for-byte guarantee; a mixed file is normalized, never silently
+half-rewritten.
+
+**Permissions.** The web save path (`write_config_file_atomically`) creates its
+sibling temp file exclusively (`create_new`) at `0600`, chmods it to the
+existing file's mode before the rename, and never widens or narrows what the
+user had. A first creation ― no file yet to inherit from ― is fixed at `0600`
+by convention. This matches every other private-write path (`src/cli/deliver.rs`,
+the apply backups); the adapter repeats the few lines rather than reach above
+its layer. The temp file's exclusive creation also means a path pre-planted
+under the temp name fails the save instead of capturing the write.
+
+**Symlinks.** A symlink sitting at the config path itself refuses the save
+with a message naming the next step (remove the link, keeping the real file,
+then save again, or edit by hand). The rename would otherwise replace the
+link with a plain file; a planted link must not capture the write. A
+symlinked *parent directory* is not refused: it is not the rename's
+replacement target.
+
+**Concurrent saves.** In-process saves serialize on one lock, so two
+overlapping saves never interleave their temp-write and rename. A save whose
+disk content differs from what this process last saved (or last observed while
+refusing) fails with an explicit conflict instead of silently dropping the
+other writer's edit, and the refusal adopts the observed bytes as the new
+baseline: the caller's retry, whose own fresh read includes the external
+change, merges and succeeds. The accepted gaps, both spec'd: a first save by
+this process has no baseline and cannot detect an edit that predates it, and
+an in-process save whose render was read before another in-process save's
+write still wins (the web handler is the only in-process writer and re-reads
+per request). A file deleted since the last save is recreated, not refused:
+there is nothing on disk to clobber. Kill safety is unchanged (atomic rename
+until the end); power-loss guarantees (fsync) remain out of scope.

@@ -235,7 +235,7 @@ It echoes the equivalent command line before running (e.g. `saniwalens
 reproducible artifact is that command line, not the session.
 
 **Dialog language.** The interactive lines (questions, options, echoes) follow
-the resolved advisor language — the same resolution `optimize` uses, so
+the resolved advisor language ― the same resolution `optimize` uses, so
 `--language en` shows an English dialog and `--language ja` (or a Ja locale)
 shows the Japanese wording byte-for-byte. The dialog vocabulary is
 the store's `GuideText` (`cli/views/guide.rs`); the flow code never branches on
@@ -258,12 +258,16 @@ candidates for expansion and their order are in the design doc's note
 **Config save.** After the report the guide asks whether to save the used
 harness to `config.toml`: skip, set it as `default_harness`, or store it under a
 named `[profiles.<name>]` profile. The edit is line-preserving (only that line
-or section changes; comments and the rest stay untouched), and the guide shows
+or section changes; comments, the rest, and the file's own line endings and
+trailing-newline presence stay untouched), and the guide shows
 the path and changed excerpt and asks for confirmation before writing. The write
 re-reads the file first and aborts with a conflict error if it changed since the
 dialog read it (last-writer-wins would silently drop the other edit). The
 replacement is an atomic rename through a pid-unique sibling temp file, so a
-mid-write kill leaves the old or the new config, never a truncation.
+mid-write kill leaves the old or the new config, never a truncation. The
+shared renderer's full save contract ― endings, permissions, symlinks,
+cross-process conflicts ― is pinned once in `config-format.md` "The tool's own
+`config.toml` ― save integrity".
 
 **Non-TTY.** Explicit `tui` without both TTYs is refused with an error instead
 of blocking on unreadable prompts. A bare invocation without both TTYs falls
@@ -477,7 +481,7 @@ Result rows are bounded: at most `--limit` rows materialize (default 10000,
 `0` disables the bound). A truncated result warns on stderr with the opt-out,
 so the "any slice" contract stays reachable without ever passing a partial
 slice off as complete; the JSON payload keeps its bare-array shape. The SQL
-text itself (argument or stdin) is unbounded — it is user-supplied input, not
+text itself (argument or stdin) is unbounded ― it is user-supplied input, not
 an amplification: only fetched rows balloon memory, and those are capped.
 
 ## `web` ― interactive local dashboard

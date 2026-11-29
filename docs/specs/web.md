@@ -271,6 +271,21 @@ DNS rebinding) and local argv snooping:
      - `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'`
      - `X-Content-Type-Options: nosniff`
      - `Cache-Control: no-store` on all `/api/*` responses
+   - **CSP & asset consistency**: `script-src 'self'` (no nonce, hash, or
+     `'unsafe-inline'`) disables every inline script body in all browsers, so
+     `index.html` must carry no src-less `<script>` element: all page scripts
+     load as external `/assets/*` files served from the `ASSETS` table. The
+     boot progress logic (phase display, elapsed seconds, the 15 s
+     "reload this tab" recovery hint) lives in `/assets/boot.js` — a plain,
+     dependency-free, non-module script placed at the body end before the app
+     module, so it runs under the strict CSP and cleans up its intervals once
+     the boot screen goes away. Invariant tests in `src/web/assets.rs` pin
+     this pairing: no inline script in `index.html`, `boot.js` served as
+     `application/javascript; charset=utf-8` with its `data-boot-phase` /
+     15 s hint / `clearInterval` markers, and `script-src` staying exactly
+     `'self'`. Adding a new page script means adding it to `ASSETS` and the
+     enumeration tests together; loosening the CSP to "fix" a dead inline
+     script is never an option — externalize the script instead.
 7. **Privacy, path-traversal, & output hygiene**:
    - Raw transcript secrets are never added to the store
      (`.claude/rules/session-data-privacy.md`).
@@ -518,8 +533,8 @@ body).
   `authorizer` write/DDL/ATTACH rejection, `1..=5000` row cap, 5s
   `progress_handler` timeout -> `408`, `--frozen` compatibility), `/api/meta`
   `capabilities`, static path traversal & dev-dir symlink escape rejection,
-  zero external URLs / zero unsafe DOM injection across all 10 embedded assets,
-  and i18n key + placeholder parity (`en` vs `ja`).
+  zero external URLs / zero unsafe DOM injection across all 12 embedded asset
+  files, and i18n key + placeholder parity (`en` vs `ja`).
 - **Integration & E2E tests (`tests/web_dashboard.rs`)**: Real server bound to
   `127.0.0.1:0` against synthetic SQLite fixtures verifying HTTP status codes,
   JSON parity with CLI `--format json` across all 11 views (Slices 1 and 2),

@@ -24,6 +24,14 @@ const ASSETS: &[EmbeddedAsset] = &[
         content_type: "text/html; charset=utf-8",
         body: include_str!("assets/index.html"),
     },
+    // Boot progress script (plain script, loaded before the app module under
+    // the strict CSP; see PBI 22).
+    EmbeddedAsset {
+        url_path: "/assets/boot.js",
+        file_name: "boot.js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_str!("assets/boot.js"),
+    },
     EmbeddedAsset {
         url_path: "/assets/styles.css",
         file_name: "styles.css",
@@ -139,7 +147,7 @@ mod tests {
     use crate::core::optimize::AdvisorLanguage;
     use crate::scratch::ScratchDir;
     use crate::session_env::{EnvRoots, LanguageSource};
-    use crate::web::{ExchangeStore, SessionToken};
+    use crate::web::{CSP_HEADER_VALUE, ExchangeStore, SessionToken};
 
     use super::*;
 
@@ -197,6 +205,7 @@ mod tests {
         let expected = [
             ("/", "text/html; charset=utf-8"),
             ("/index.html", "text/html; charset=utf-8"),
+            ("/assets/boot.js", "application/javascript; charset=utf-8"),
             ("/assets/styles.css", "text/css; charset=utf-8"),
             ("/assets/app.js", "application/javascript; charset=utf-8"),
             ("/assets/api.js", "application/javascript; charset=utf-8"),
@@ -249,11 +258,105 @@ mod tests {
         }
     }
 
+    /// PBI 22: the boot recovery UI must stay reachable under the strict CSP.
+    /// `script-src 'self'` disables every inline script in all browsers, so an
+    /// inline boot block is silently dead code and the "reload after 15 s"
+    /// hint never appears. index.html must therefore reference the boot logic
+    /// as an external `/assets/boot.js` served from the ASSETS table, keep the
+    /// markup markers the boot script drives, and the CSP must stay exactly as
+    /// strict as before — externalizing must never be paid for with
+    /// `'unsafe-inline'` or a hash.
+    #[test]
+    fn index_html_carries_no_inline_script_and_serves_boot_js() {
+        let state = state_with_dev_dir(None);
+        let index = String::from_utf8(serve_static(&state, "/").unwrap().body).unwrap();
+
+        // Every script element must load an external src: under
+        // `script-src 'self'` an inline script body never runs.
+        let mut cursor = 0;
+        let mut script_tags = 0;
+        while let Some(found) = index[cursor..].find("<script") {
+            let start = cursor + found;
+            let tag_end = start + index[start..].find('>').expect("script tag is closed");
+            let tag = &index[start..=tag_end];
+            assert!(
+                tag.contains("src="),
+                "index.html must not contain a src-less (inline) script: {tag}"
+            );
+            script_tags += 1;
+            cursor = tag_end;
+        }
+        assert!(
+            script_tags >= 2,
+            "expected the boot script and the app module script, found {script_tags}"
+        );
+        assert!(
+            index.contains(r#"<script src="/assets/boot.js"></script>"#),
+            "index.html must reference /assets/boot.js before the app module"
+        );
+
+        // The boot logic is served as a first-class asset with the right MIME,
+        // keeping its observable markers: phase attributes, the 15 s recovery
+        // hint, and the interval cleanup.
+        let boot = serve_static(&state, "/assets/boot.js")
+            .unwrap_or_else(|e| panic!("/assets/boot.js must be served: {e}"));
+        assert_eq!(
+            boot.content_type, "application/javascript; charset=utf-8",
+            "boot.js must be served as JavaScript"
+        );
+        let boot_src = String::from_utf8(boot.body).unwrap();
+        assert!(
+            boot_src.contains("data-boot-phase"),
+            "boot.js must drive the data-boot-phase attribute"
+        );
+        assert!(
+            boot_src.contains("15000"),
+            "boot.js must keep the 15 s slow-load hint timing"
+        );
+        assert!(
+            boot_src.contains("clearInterval"),
+            "boot.js must clean up its intervals when the boot screen goes away"
+        );
+
+        // The markup markers the boot script drives must stay in index.html.
+        assert!(
+            index.contains("data-boot-phase"),
+            "index.html must keep the boot phase marker"
+        );
+        assert!(
+            index.contains("boot-slow-hint"),
+            "index.html must keep the slow-load hint"
+        );
+    }
+
+    /// PBI 22: the CSP header value itself must not change. The pairing of a
+    /// strict CSP with an externalized boot script is the whole point of this
+    /// fix; loosening either side silently regresses the other.
+    #[test]
+    fn csp_stays_strict_while_boot_is_external() {
+        let script_directive = CSP_HEADER_VALUE
+            .split(';')
+            .map(str::trim)
+            .find(|directive| directive.starts_with("script-src"))
+            .expect("CSP must declare a script-src directive");
+        assert_eq!(
+            script_directive, "script-src 'self'",
+            "script-src must stay exactly 'self' (no nonce/hash/'unsafe-inline')"
+        );
+        assert!(
+            !CSP_HEADER_VALUE
+                .to_ascii_lowercase()
+                .contains("'unsafe-eval'"),
+            "CSP must not allow eval: {CSP_HEADER_VALUE}"
+        );
+    }
+
     #[test]
     fn embedded_assets_contain_zero_external_urls() {
         let state = state_with_dev_dir(None);
         for path in [
             "/",
+            "/assets/boot.js",
             "/assets/styles.css",
             "/assets/app.js",
             "/assets/api.js",
@@ -289,6 +392,7 @@ mod tests {
     fn embedded_js_assets_forbid_unsafe_dom_injection() {
         let state = state_with_dev_dir(None);
         for path in [
+            "/assets/boot.js",
             "/assets/app.js",
             "/assets/api.js",
             "/assets/i18n.js",
@@ -400,6 +504,7 @@ mod tests {
 
         // Verify every literal `t(lang, "...")` reference across JS modules resolves.
         for js_path in [
+            "/assets/boot.js",
             "/assets/app.js",
             "/assets/charts.js",
             "/assets/views.js",

@@ -26,16 +26,20 @@ use common::ScratchDir;
 
 /// Serializes every test that points the server at a stub advisor: the stub
 /// path travels in a process-wide env var, so two such tests must not overlap.
+#[cfg(unix)]
 static STUB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Test-only advisor override read by the plan worker: a stub executable run
 /// through the real `HeadlessRun` guard instead of the harness binary.
+#[cfg(unix)]
 const STUB_ENV: &str = "SANIWALENS_WEB_PLAN_STUB";
 
+#[cfg(unix)]
 struct StubEnvGuard {
     previous: Option<std::ffi::OsString>,
 }
 
+#[cfg(unix)]
 impl StubEnvGuard {
     fn set(path: &Path) -> Self {
         let previous = std::env::var_os(STUB_ENV);
@@ -46,6 +50,7 @@ impl StubEnvGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for StubEnvGuard {
     fn drop(&mut self) {
         unsafe {
@@ -277,6 +282,7 @@ fn post_optimize(
 
 /// Read one job's SSE stream to its terminal frame; returns the terminal
 /// event name (`done` / `error`) and its parsed `data` payload.
+#[cfg(unix)]
 fn read_sse_terminal(addr: SocketAddr, token: &str, job_id: &str) -> (String, serde_json::Value) {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
     stream
@@ -321,6 +327,7 @@ fn read_sse_terminal(addr: SocketAddr, token: &str, job_id: &str) -> (String, se
 /// A deterministic stub advisor: prints each line of `plan_text` as an
 /// opencode text event, records its pid, and exits 0. The plan lines are
 /// test-controlled (no single quotes), so shell quoting stays safe.
+#[cfg(unix)]
 fn write_success_stub(dir: &Path, name: &str, plan_text: &str, pid_file: &Path) -> PathBuf {
     assert!(
         !plan_text.contains('\''),
@@ -347,6 +354,7 @@ fn write_success_stub(dir: &Path, name: &str, plan_text: &str, pid_file: &Path) 
     path
 }
 
+#[cfg(unix)]
 fn write_exit_stub(dir: &Path, name: &str, pid_file: &Path, status: i32) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(
@@ -367,6 +375,7 @@ fn write_exit_stub(dir: &Path, name: &str, pid_file: &Path, status: i32) -> Path
     path
 }
 
+#[cfg(unix)]
 fn strict_block(path: &Path, before: &str, after: &str) -> String {
     format!(
         "Consider slimming the config.\n\n### change {}\nsha-before: {}\n--- before\n{}--- after\n{}--- end\n",
@@ -380,6 +389,7 @@ fn strict_block(path: &Path, before: &str, after: &str) -> String {
 /// A stub advisor that first emits two tool-use lines (the terminal's
 /// `→ read` / `→ shell` markers) and then the plan text, so the plan run's
 /// SSE tail can be asserted frame by frame.
+#[cfg(unix)]
 fn write_progress_stub(dir: &Path, name: &str, plan_text: &str, pid_file: &Path) -> PathBuf {
     assert!(
         !plan_text.contains('\''),
@@ -408,6 +418,7 @@ fn write_progress_stub(dir: &Path, name: &str, plan_text: &str, pid_file: &Path)
 
 /// Read every SSE frame of a plan job in order, without constraining the
 /// event names, so progress lines can be asserted ahead of the terminal one.
+#[cfg(unix)]
 fn read_sse_all(addr: SocketAddr, token: &str, job_id: &str) -> Vec<(String, String)> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
     stream
@@ -443,6 +454,7 @@ fn read_sse_all(addr: SocketAddr, token: &str, job_id: &str) -> Vec<(String, Str
     frames
 }
 
+#[cfg(unix)]
 fn pid_is_dead(pid_file: &Path) -> bool {
     let pid = std::fs::read_to_string(pid_file)
         .expect("stub wrote its pid")

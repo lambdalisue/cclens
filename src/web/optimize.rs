@@ -1311,21 +1311,25 @@ mod tests {
         status: std::process::ExitStatus,
     }
 
-    #[cfg(unix)]
     fn success_status() -> std::process::ExitStatus {
-        use std::os::unix::process::ExitStatusExt;
-        std::process::ExitStatus::from_raw(0)
+        // The stub never spawns a process, so the raw encoding only has to
+        // read back as success: 0 is success in both std's unix and windows
+        // raw encodings.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(0)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(0)
+        }
     }
 
     impl StubAdvisor {
         fn succeeding(log: PathBuf) -> Self {
-            #[cfg(unix)]
             let status = success_status();
-            #[cfg(not(unix))]
-            let status = {
-                // Never constructed on non-unix CI for these tests.
-                unimplemented!()
-            };
             Self {
                 direct: Vec::new(),
                 headless_calls: Vec::new(),

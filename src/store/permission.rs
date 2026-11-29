@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::Result;
 
 /// `create_dir_all` with owner-only permissions on every directory it creates —
 /// the mode the XDG Base Directory spec prescribes for a directory a program

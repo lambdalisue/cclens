@@ -1,4 +1,5 @@
 use super::migrate::{declared_sql, migrate, reconcile_columns, table_exists, table_shape};
+#[cfg(unix)]
 use super::permission::{
     narrow_store_or_warn, unprivate_dir_warning, unprivate_store_file_warning,
     unrestrictable_store_file_warning,

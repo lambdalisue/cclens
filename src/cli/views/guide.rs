@@ -1869,6 +1869,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn guide_session_opens_the_store_read_only() {
         // The inline next step is frozen by construction — the report above

@@ -121,6 +121,7 @@ const state = {
     applying: false,
     applyError: null,
     lastApplied: null,
+    briefingPending: false,
     history: [],
     armRollback: null,
     rollbackBusy: null,
@@ -130,7 +131,25 @@ const state = {
 
 let activeController = null;
 let requestSeq = 0;
+let briefingSeq = 0;
 let planStreamController = null;
+
+/**
+ * Pure async-generation guard — the one convention every response path
+ * follows before it may write to state or repaint. The screen belongs to the
+ * newest request generation: a response issued under an older generation
+ * (condition change, newer load, superseded briefing) is dropped, never
+ * rendered. Plan results additionally verify their jobId, so an old plan's
+ * completion cannot overwrite a newer run.
+ */
+export function isStaleGeneration(issuedGen, currentGen) {
+  return issuedGen !== currentGen;
+}
+
+/** A plan result may land only while its jobId is still the current plan. */
+export function isCurrentPlanJob(plan, jobId) {
+  return Boolean(plan) && plan.jobId === jobId;
+}
 
 function apiDetail(err) {
   if (err && err.message) return err.message;
@@ -197,55 +216,95 @@ function optimizeItemsFor(selectedPaths) {
     });
 }
 
+/// The optimize target changed: the previous plan's diffs must never be
+/// applied against new conditions, so its outcome is dropped entirely.
+function invalidatePlanOutcome() {
+  state.optimize.result = null;
+  state.optimize.selected = [];
+  state.optimize.preview = null;
+}
+
 async function runOptimizeBriefing() {
   const opt = state.optimize;
-  if (opt.briefingLoading) return;
+  if (opt.briefingLoading) {
+    // A re-request while one is in flight is queued, never dropped: bump the
+    // generation so the in-flight response lands stale, and a fresh run goes
+    // out with the newest target as soon as the current one settles. The
+    // button keeps its waiting label the whole time.
+    opt.briefingPending = true;
+    briefingSeq += 1;
+    rerender();
+    return;
+  }
   opt.briefingLoading = true;
-  opt.briefingError = null;
   rerender();
   try {
-    const target = optimizeTarget();
-    opt.briefing = await postBriefing(target);
-    opt.briefingLoading = false;
-  } catch (err) {
-    opt.briefingLoading = false;
-    if (err instanceof ApiError && err.status === 401) {
-      handleError(err);
-      return;
+    for (;;) {
+      opt.briefingPending = false;
+      opt.briefingError = null;
+      const gen = ++briefingSeq;
+      rerender();
+      let stale = false;
+      try {
+        const target = optimizeTarget();
+        const briefing = await postBriefing(target);
+        stale = isStaleGeneration(gen, briefingSeq);
+        if (!stale) {
+          opt.briefing = briefing;
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          handleError(err);
+          return;
+        }
+        stale = isStaleGeneration(gen, briefingSeq);
+        if (!stale) {
+          opt.briefingError = apiDetail(err);
+        }
+      }
+      if (!opt.briefingPending) break;
     }
-    opt.briefingError = apiDetail(err);
+  } finally {
+    opt.briefingPending = false;
+    opt.briefingLoading = false;
+    rerender();
   }
-  rerender();
 }
 
 async function finishPlanStream(jobId, startedAt) {
   const opt = state.optimize;
+  let stale = false;
   try {
     const result = await fetchPlanResult(jobId);
-    opt.result = result;
-    opt.resultError = null;
-    opt.plan = {
-      jobId,
-      status: "done",
-      events: (opt.plan && opt.plan.events) || 0,
-      startedAt,
-      elapsedMs: Date.now() - startedAt,
-      error: null,
-    };
-    const applicable = (result && result.applicable) || [];
-    opt.selected = applicable.map((change) => change.path);
+    stale = !isCurrentPlanJob(opt.plan, jobId);
+    if (!stale) {
+      opt.result = result;
+      opt.resultError = null;
+      opt.plan = {
+        jobId,
+        status: "done",
+        events: (opt.plan && opt.plan.events) || 0,
+        startedAt,
+        elapsedMs: Date.now() - startedAt,
+        error: null,
+      };
+      const applicable = (result && result.applicable) || [];
+      opt.selected = applicable.map((change) => change.path);
+    }
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
       handleError(err);
       return;
     }
-    opt.result = null;
-    opt.resultError = apiDetail(err);
-    if (opt.plan && opt.plan.jobId === jobId) {
+    stale = !isCurrentPlanJob(opt.plan, jobId);
+    if (!stale) {
+      opt.result = null;
+      opt.resultError = apiDetail(err);
       opt.plan.status = "waiting";
     }
+  } finally {
+    if (!stale) rerender();
   }
-  rerender();
 }
 
 function inferBrowserLanguage() {
@@ -327,7 +386,7 @@ async function loadAllViews() {
       tapBoot(fetchWaste(state.filter, controller.signal), "waste"),
       tapBoot(fetchInventory(state.filter, controller.signal), "inventory"),
     ]);
-    if (seq !== requestSeq) return;
+    if (isStaleGeneration(seq, requestSeq)) return;
     state.meta = meta;
     state.doctor = doctor;
     state.overhead = overhead;
@@ -337,7 +396,7 @@ async function loadAllViews() {
     state.tabData = {};
     if (state.tab !== "overview") {
       await ensureTabData(state.tab, controller.signal);
-      if (seq !== requestSeq) return;
+      if (isStaleGeneration(seq, requestSeq)) return;
       bootLog("boot.log_tab");
     }
     state.loading = false;
@@ -350,7 +409,7 @@ async function loadAllViews() {
     rerender();
   } catch (err) {
     if (err && err.name === "AbortError") return;
-    if (seq !== requestSeq) return;
+    if (isStaleGeneration(seq, requestSeq)) return;
     handleError(err);
   }
 }
@@ -418,13 +477,13 @@ async function loadTab(tab) {
   rerender();
   try {
     await ensureTabData(tab, controller.signal);
-    if (seq !== requestSeq) return;
+    if (isStaleGeneration(seq, requestSeq)) return;
     state.loading = false;
     state.errorMsg = null;
     rerender();
   } catch (err) {
     if (err && err.name === "AbortError") return;
-    if (seq !== requestSeq) return;
+    if (isStaleGeneration(seq, requestSeq)) return;
     handleError(err);
   }
 }
@@ -496,25 +555,37 @@ async function runSql(text) {
   if (!text.trim() || sql.running) return;
   sql.running = true;
   sql.error = null;
+  // The response may only repaint while its request generation is still the
+  // newest one: a condition change that starts a newer load supersedes it.
+  const gen = requestSeq;
   rerender();
+  let stale = false;
   try {
-    sql.result = await runSqlQuery({
+    const result = await runSqlQuery({
       query: text,
       harness: state.filter.harness || undefined,
       limit: sql.limit,
     });
-    sql.sortCol = null;
+    stale = isStaleGeneration(gen, requestSeq);
+    if (!stale) {
+      sql.result = result;
+      sql.sortCol = null;
+    }
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
       sql.running = false;
       handleError(err);
       return;
     }
-    sql.result = null;
-    sql.error = err && err.message ? err.message : String(err);
+    stale = isStaleGeneration(gen, requestSeq);
+    if (!stale) {
+      sql.result = null;
+      sql.error = err && err.message ? err.message : String(err);
+    }
+  } finally {
+    sql.running = false;
+    if (!stale) rerender();
   }
-  sql.running = false;
-  rerender();
 }
 
 function handleError(err) {
@@ -688,8 +759,30 @@ const actions = {
     if (!state.cleanup) {
       state.cleanup = {};
     }
-    state.cleanup.keepRaw = value;
-    state.cleanup.armed = false;
+    const box = state.cleanup;
+    box.keepRaw = value;
+    box.armed = false;
+    // The confirm banner counts what the preview counted, so a changed keep
+    // must retire it: the shown condition and the typed condition may never
+    // diverge while an armed confirmation is on screen. Only the invalidating
+    // keystroke redraws (a panel without a preview never does), and focus
+    // returns to the input so typing continues uninterrupted.
+    const keep = parseKeepRaw(value);
+    if (box.preview && (keep === null || keep !== box.preview.keep)) {
+      box.preview = null;
+      box.status = { ok: false, text: t(state.lang, "cleanup.stale_preview") };
+      rerender();
+      const input = document.getElementById("cleanup-keep");
+      if (input) {
+        input.focus();
+        const end = input.value.length;
+        try {
+          input.setSelectionRange(end, end);
+        } catch {
+          // type=number inputs forbid selection APIs; focus alone is enough.
+        }
+      }
+    }
   },
   async onCleanupPreview() {
     if (!state.cleanup || state.cleanup.previewing) return;
@@ -733,9 +826,12 @@ const actions = {
       return;
     }
     const keep = parseKeepRaw(state.cleanup.keepRaw);
-    if (keep === null) {
+    if (keep === null || keep !== state.cleanup.preview.keep) {
+      // Defense in depth: only the condition shown by the armed preview may
+      // be deleted, so the banner count always equals the deleted count.
       state.cleanup.armed = false;
-      state.cleanup.status = { ok: false, text: t(state.lang, "cleanup.invalid_keep") };
+      state.cleanup.preview = null;
+      state.cleanup.status = { ok: false, text: t(state.lang, "cleanup.stale_preview") };
       rerender();
       return;
     }
@@ -977,6 +1073,10 @@ const actions = {
     }
     state.optimize.draft[field] = value;
     state.optimize.briefingError = null;
+    if (field === "harness" || field === "scope" || field === "language") {
+      // The target changed: the old plan's diffs must not be applicable to it.
+      invalidatePlanOutcome();
+    }
     rerender();
   },
   onOptimizeAddDirective() {
@@ -987,6 +1087,7 @@ const actions = {
     if (list.length >= 20) return;
     state.optimize.draft = { ...draft, directives: [...list, text], directiveInput: "" };
     state.optimize.briefingError = null;
+    invalidatePlanOutcome();
     rerender();
     runOptimizeBriefing();
   },
@@ -997,6 +1098,7 @@ const actions = {
     list.splice(idx, 1);
     state.optimize.draft = { ...draft, directives: list };
     state.optimize.briefingError = null;
+    invalidatePlanOutcome();
     rerender();
     runOptimizeBriefing();
   },
@@ -1039,7 +1141,7 @@ const actions = {
       await subscribePlanEvents(jobId, {
         signal: controller.signal,
         onEvent: (frame) => {
-          if (opt.plan && opt.plan.jobId === jobId && opt.plan.status === "running") {
+          if (isCurrentPlanJob(opt.plan, jobId) && opt.plan.status === "running") {
             opt.plan.events += 1;
             opt.plan.elapsedMs = Date.now() - startedAt;
             const text = frame && frame.data && typeof frame.data.text === "string" ? frame.data.text : "";
@@ -1059,7 +1161,7 @@ const actions = {
     } catch (err) {
       if (planStreamController === controller) planStreamController = null;
       if (err && err.name === "AbortError") {
-        if (opt.plan && opt.plan.jobId === jobId) opt.plan.status = "waiting";
+        if (isCurrentPlanJob(opt.plan, jobId)) opt.plan.status = "waiting";
         rerender();
         return;
       }
@@ -1067,7 +1169,7 @@ const actions = {
         handleError(err);
         return;
       }
-      if (opt.plan && opt.plan.jobId === jobId) {
+      if (isCurrentPlanJob(opt.plan, jobId)) {
         opt.plan.status = "error";
         opt.plan.error = apiDetail(err);
       }
@@ -1091,23 +1193,30 @@ const actions = {
     opt.resultLoading = true;
     opt.resultError = null;
     rerender();
+    let stale = false;
     try {
       const result = await fetchPlanResult(jobId);
-      opt.result = result;
-      opt.resultError = null;
-      opt.plan.status = "done";
-      opt.selected = ((result && result.applicable) || []).map((change) => change.path);
+      stale = !isCurrentPlanJob(opt.plan, jobId);
+      if (!stale) {
+        opt.result = result;
+        opt.resultError = null;
+        opt.plan.status = "done";
+        opt.selected = ((result && result.applicable) || []).map((change) => change.path);
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
-        opt.resultLoading = false;
         handleError(err);
         return;
       }
-      opt.result = null;
-      opt.resultError = apiDetail(err);
+      stale = !isCurrentPlanJob(opt.plan, jobId);
+      if (!stale) {
+        opt.result = null;
+        opt.resultError = apiDetail(err);
+      }
+    } finally {
+      opt.resultLoading = false;
+      if (!stale) rerender();
     }
-    opt.resultLoading = false;
-    rerender();
   },
   onOptimizeSelectAll() {
     const applicable = (state.optimize.result && state.optimize.result.applicable) || [];

@@ -322,6 +322,33 @@ DNS rebinding) and local argv snooping:
   `src/web/assets/views_extra.js` (including curated SQL presets and a schema
   drawer), interactive glossary `?` popovers, and keyboard accessibility
   (`Escape` / click-outside dismissal). Zero external libraries or CDNs.
+- **Async response discipline (`src/web/assets/app.js`)**: The screen must
+  only ever be a response to the *current* conditions, because a late reply
+  for an older harness/condition that repaints a newer screen destroys trust
+  in every number shown. Every async route (view loads, SQL runs, plan
+  streams, briefing fetches) therefore verifies, before writing state or
+  repainting, that it still belongs to the newest request generation —
+  through one pure helper pair (`isStaleGeneration`, `isCurrentPlanJob`) so
+  the rule has exactly one home and no route can quietly skip it. A response
+  under a superseded generation, or a plan result whose jobId is no longer
+  the current plan, is dropped, never rendered (fetches are not aborted; the
+  guard sits before the write). Re-issuing a briefing while one is in flight
+  queues the re-request and supersedes the in-flight response instead of
+  discarding it, and changing the optimize target (harness, scope, language,
+  directives) invalidates the previous plan's result/selection/preview so old
+  diffs can never be applied against new conditions. Pinned by
+  `tests/web_asset_contracts.rs`.
+- **CLI command quoting (`src/web/assets/views.js`)**: The clipboard is the
+  one route a rendered command takes into the user's shell, so every value
+  the UI interpolates into a copyable command must survive a paste. One
+  pure helper (`shellQuoteArg`) owns the rule, mirroring the server's
+  `shell_quote` (`src/web/optimize.rs`): a non-empty run of ASCII
+  alphanumerics and `_-./:` stays bare; anything else goes out in single
+  quotes with inner quotes doubled (`'\''`), so the shell peels the quoting
+  back off and one intact argument reaches the command. Every
+  project-scoped command builder (health story cards, explain panel) routes
+  its `--scope project:…` value through the helper. Pinned by
+  `tests/web_asset_contracts.rs`.
 - **Export (`src/web/assets/export.js`)**:
   - **SQL results**: Download query results as RFC 4180 CSV (CRLF rows, with
     spreadsheet formula-injection neutralization prefixing leading `=`, `+`,
@@ -331,6 +358,19 @@ DNS rebinding) and local argv snooping:
     (`saniwalens-<harness>-<YYYY-MM-DD>.html`). Every string entering the
     snapshot is redacted to strip session tokens, exchange codes, token header
     names, loopback hosts, and absolute URLs so the file is safe to share.
+  - **Shareable project names**: Project strings are transcript-derived —
+    absolute/`~`/drive-letter paths (opencode session directories) or
+    home-folded dash slugs (`-Users-<user>-…`, claude) — and both carry the
+    local user name. One pure rule (`shareableProjectName`) owns the
+    share-safe form applied at every project emit point (waste wedges,
+    failures, stuck episodes, sessions): concrete paths collapse to their
+    final segment (separators are unambiguous), home-folded slugs lose only
+    their home prefix (`-Users-alice-p-my-repo` → `p-my-repo`), and anything
+    else passes through untouched — the slug remainder is never re-split,
+    because dashes double as in-name characters and splitting would invent a
+    name that was never the project's. (Limit: a user whose home directory
+    name contains dashes can leave a dash-joined residue; the remainder is
+    never guessed.)
 
 ## Language & Explanation Model (`en` | `ja`)
 
@@ -450,7 +490,14 @@ body).
   count and freed size without deleting. The management UI
   (`src/web/assets/views.js`, `src/web/assets/app.js`, `src/web/assets/api.js`)
   renders the generations with a keep-N input, a delete preview, and a
-  two-step confirmed delete flow.
+  two-step confirmed delete flow. The confirmation is bound to the previewed
+  condition, because a destructive banner whose count can outlive the
+  condition it counted would void the whole two-step safety: changing the
+  keep input retires the shown preview and its armed confirmation (a
+  guidance banner points at re-previewing, the input keeps focus through the
+  redraw, and a panel without a preview never redraws while typing), and the
+  apply verifies the parsed keep against the armed preview's own `keep`
+  before deleting — the banner count always equals the deleted count.
 - `POST /api/optimize/briefing`, `POST /api/optimize/plan`,
   `POST /api/optimize/apply`, `POST /api/optimize/rollback` (Slice 4):
   Preview briefings, run headless plan generation with SSE streaming, review

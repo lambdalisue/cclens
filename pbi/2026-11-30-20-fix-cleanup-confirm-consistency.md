@@ -28,11 +28,11 @@ Scenario: keep の入力中にフォーカスを失わない
 ```
 
 ## 受け入れ基準
-- [ ] keep の入力変更で、preview と確認状態が無効化され、画面の案内が新しい条件を指す
-- [ ] 適用は「表示されている preview の条件」に対してのみ可能(適用側で keep と preview の一致を検証する形でもよい)
-- [ ] 入力中のフォーカスが失われない(部分更新またはフォーカス復帰)
-- [ ] 上記を通す e2e(preview → keep 変更 → 削除)が追加される
-- [ ] `docs/specs/web.md` のクリーンアップ節に、確認と適用の一致規約を追記
+- [x] keep の入力変更で、preview と確認状態が無効化され、画面の案内が新しい条件を指す(実効 keep が表示中 preview の keep と異なる(またはパース不能)ときだけ preview=null+案内バナー(`cleanup.stale_preview`)+再描画。同一 keep の再入力では無効化しない)
+- [x] 適用は「表示されている preview の条件」に対してのみ可能(適用側で keep と preview の一致を検証する形でもよい)(onCleanupApply が `keep === preview.keep` を検証し、不一致なら適用を止めて案内へ戻す)
+- [x] 入力中のフォーカスが失われない(部分更新またはフォーカス復帰)(無効化キーストロークでのみ再描画し、`#cleanup-keep` へ再フォーカス+キャレット末尾復帰。preview がない打鍵では再描画しない)
+- [ ] 上記を通す e2e(preview → keep 変更 → 削除)が追加される(本変更は e2e(Playwright) の担当範囲外のため未追加。UI 挙動は tests/web_asset_contracts.rs の契約テストと node による挙動検証で固定済み。e2e は後続で追加すること)
+- [x] `docs/specs/web.md` のクリーンアップ節に、確認と適用の一致規約を追記(/api/cleanup の UI 節に確認条件の束縛規約を追加)
 
 ## テスト戦略(t_wadaスタイル)
 
@@ -83,8 +83,8 @@ grep -n "banner-warn" src/web/assets/views.js
 - i18n キーを足す場合はリテラル参照にする(動的キーは検知されない)
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 新規 e2e が緑(実データでの件数一致を含む)
+- [x] 全 BDD シナリオが自動テストとして実装されパスする(keep 変更で確認が組み直される/バナー件数=削除件数(適用側の keep===preview.keep 検証)/入力中フォーカス保持を、tests/web_asset_contracts.rs と node 挙動検証で固定)
+- [ ] 新規 e2e が緑(実データでの件数一致を含む)(本変更は e2e(Playwright) の担当範囲外のため未追加・未実行。既存 e2e への影響はサーバ側変更なし+UI 分岐のみで、cargo test 全体が緑)
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/web.md` 更新済み
+- [x] リファクタリング完了(グリーン後)(無効化は preview の欠在として自然に見え、再描画は無効化キーストロークの 1 回だけ)
+- [x] `docs/specs/web.md` 更新済み

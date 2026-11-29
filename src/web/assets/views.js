@@ -124,6 +124,21 @@ function showToast(msg) {
 
 const copyResetTimers = new WeakMap();
 
+// The clipboard is the one route a rendered command takes into the user's
+// shell, so every interpolated argument must survive a paste. This mirrors
+// the server's `shell_quote` (src/web/optimize.rs): a non-empty run of ASCII
+// alphanumerics and `_-./:` needs no quoting; anything else goes out in
+// single quotes with inner quotes doubled, so the shell peels the quoting
+// back off and one intact argument reaches the command.
+const SHELL_SAFE = /^[A-Za-z0-9_.:/-]+$/;
+
+export function shellQuoteArg(value) {
+  const s = String(value ?? "");
+  if (s === "") return "''";
+  if (SHELL_SAFE.test(s)) return s;
+  return `'${s.split("'").join(`'\\''`)}'`;
+}
+
 async function copyCommand(cmd, btn, lang) {
   try {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1211,7 +1226,7 @@ function buildStoryCards({ doctor, filter, hCopy, lang }) {
           suggestion,
         }),
         examples,
-        command: `${prefix} failures --scope project:${proj.project}`,
+        command: `${prefix} failures --scope ${shellQuoteArg(`project:${proj.project}`)}`,
       });
     }
 
@@ -1233,7 +1248,7 @@ function buildStoryCards({ doctor, filter, hCopy, lang }) {
         why: t(lang, "health.card_prune_why"),
         next: t(lang, "health.card_prune_next", { layer: hCopy.projectRef }),
         examples: [],
-        command: `${prefix} waste --scope project:${proj.project}`,
+        command: `${prefix} waste --scope ${shellQuoteArg(`project:${proj.project}`)}`,
       });
     }
   }
@@ -1691,7 +1706,7 @@ function renderExplainPanel(panel, item, state) {
 
   const prefix = filter.harness && filter.harness !== "claude" ? `saniwalens --harness ${filter.harness}` : "saniwalens";
   const scopeArg = item.scope === "project" && item.project
-    ? `--scope project:${item.project}`
+    ? `--scope ${shellQuoteArg(`project:${item.project}`)}`
     : item.scope === "global"
       ? "--scope global"
       : "";

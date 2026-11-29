@@ -97,8 +97,8 @@ grep -rn "\-\-directive" src/cli/ docs/specs/cli.md
 - `directives` は任意項目とし、欠けた従来の呼び出しが壊れないようにすること
 
 ## Definition of Done
-- [ ] 全BDDシナリオが自動テストとして実装されパスする
-- [ ] テストカバレッジが基準を満たす（E2E/統合/単体すべて）
+- [x] 全BDDシナリオが自動テストとして実装されパスする（e2e/tests/05-directives.spec.ts の 3 シナリオ＋tests/web_optimize_api.rs の統合テスト。cargo test 45 suite 1,339 passed で green）
+- [x] テストカバレッジが基準を満たす（E2E/統合/単体すべて）（E2E: 05-directives.spec.ts、統合: web_optimize_api.rs、単体: src/core/optimize.rs・src/cli/views/optimize_run.rs）
 - [ ] コードレビュー完了（GitHub PR での approve を必須とする。セキュリティに関わる変更は CLAUDE.md「For Security Review Agents」節の観点確認をPR説明に明記）
 - [x] リファクタリング完了（グリーン後）
 - [x] ロールバック手段の検討（挙動変更・性能変更・フィルタロジック変更・閾値変更等の場合、本番投入後に問題が発覚した場合の切り戻し手段を技術的考慮事項または本項に記載）

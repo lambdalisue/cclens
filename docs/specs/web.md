@@ -299,6 +299,17 @@ DNS rebinding) and local argv snooping:
   directives) invalidates the previous plan's result/selection/preview so old
   diffs can never be applied against new conditions. Pinned by
   `tests/web_asset_contracts.rs`.
+- **CLI command quoting (`src/web/assets/views.js`)**: The clipboard is the
+  one route a rendered command takes into the user's shell, so every value
+  the UI interpolates into a copyable command must survive a paste. One
+  pure helper (`shellQuoteArg`) owns the rule, mirroring the server's
+  `shell_quote` (`src/web/optimize.rs`): a non-empty run of ASCII
+  alphanumerics and `_-./:` stays bare; anything else goes out in single
+  quotes with inner quotes doubled (`'\''`), so the shell peels the quoting
+  back off and one intact argument reaches the command. Every
+  project-scoped command builder (health story cards, explain panel) routes
+  its `--scope project:…` value through the helper. Pinned by
+  `tests/web_asset_contracts.rs`.
 - **Export (`src/web/assets/export.js`)**:
   - **SQL results**: Download query results as RFC 4180 CSV (CRLF rows, with
     spreadsheet formula-injection neutralization prefixing leading `=`, `+`,

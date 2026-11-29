@@ -272,3 +272,48 @@ fn snapshot_export_scrubs_project_paths_and_drops_the_dead_secrets_argument() {
         "esc must still run redact before escaping"
     );
 }
+
+// ---- PBI 2026-11-30-10: a pasted CLI command is safe in the shell ----
+
+/// The clipboard is the one route a rendered command takes into the user's
+/// shell, so every scope value the UI interpolates must survive a paste. The
+/// quoting rule mirrors the server's `shell_quote` and lives in exactly one
+/// helper.
+#[test]
+fn cli_scope_arguments_are_shell_quoted_by_one_shared_rule() {
+    let src = asset("/assets/views.js");
+
+    // The quoting rule is defined exactly once and exported for direct
+    // exercise, like the generation helpers.
+    assert_eq!(
+        src.matches("export function shellQuoteArg").count(),
+        1,
+        "the shell-quoting rule must be defined exactly once"
+    );
+    assert!(
+        src.contains("const SHELL_SAFE"),
+        "the safe character class must be a named constant"
+    );
+
+    // Every project-scoped interpolation goes through the helper: the two
+    // health story cards and the explain panel.
+    assert!(
+        src.matches("shellQuoteArg(`project:").count() >= 3,
+        "every project-scoped command builder must quote the scope value"
+    );
+    assert!(
+        !src.contains("--scope project:${"),
+        "no unquoted scope interpolation may remain"
+    );
+
+    // The explain panel routes through the same helper.
+    let explain = between(
+        src.as_str(),
+        "function renderExplainPanel",
+        "function makeMetricCell",
+    );
+    assert!(
+        explain.contains("shellQuoteArg(`project:"),
+        "the explain panel must quote its scope value"
+    );
+}

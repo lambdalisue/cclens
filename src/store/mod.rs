@@ -334,12 +334,13 @@ pub struct SchemaObject {
 /// Typed result tuple for bounded JSON SQL queries: `(columns, rows, truncated)`.
 pub type JsonQueryResult = (Vec<String>, Vec<Vec<serde_json::Value>>, bool);
 
-/// Cumulative post-conversion byte cap over one JSON query's cells, on top of
-/// the row limit. A single wide scalar expression (e.g.
-/// `printf('%0100000000d',1)`) completes in fewer opcodes than the progress
-/// handler fires, so only a byte budget bounds what one query turns into a
-/// response. JSON escaping can roughly double the wire size; the cap absorbs
-/// that known factor.
+/// Cumulative raw-cell byte cap over one JSON query's rows, on top of the row
+/// limit. A single wide scalar expression (e.g. `printf('%0100000000d',1)`)
+/// completes in fewer opcodes than the progress handler fires, so only a byte
+/// budget bounds what one query turns into a response. The cap is judged on
+/// the stored cell bytes before any row is converted, so the crossing row is
+/// dropped without ever being materialized; JSON escaping can roughly double
+/// the wire size, and the cap absorbs that known factor.
 pub(crate) const JSON_ROW_BYTE_CAP: usize = 8 * 1024 * 1024;
 
 /// Typed failure returned by [`Store::query_json_readonly_bounded`] so Web/CLI
@@ -1830,20 +1831,6 @@ fn value_to_json(v: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
     }
 }
 
-/// Post-conversion size of one JSON cell, the unit [`JSON_ROW_BYTE_CAP`]
-/// accumulates in. Only `String` cells (tool excerpts, paths, prompt text)
-/// can grow large; the other SQL scalars serialize to a handful of bytes,
-/// estimated with fixed constants to keep the accounting cheap.
-fn json_cell_size(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::String(s) => s.len(),
-        serde_json::Value::Null => 4,
-        serde_json::Value::Bool(_) => 5,
-        serde_json::Value::Number(_) => 8,
-        serde_json::Value::Array(_) | serde_json::Value::Object(_) => 0,
-    }
-}
-
 fn collect_json_rows(
     mut stmt: rusqlite::Statement<'_>,
     limit: Option<usize>,
@@ -1854,22 +1841,27 @@ fn collect_json_rows(
     let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
     let mut cumulative_bytes = 0usize;
     let mut byte_capped = false;
-    let mut mapped = stmt.query_map([], |row| {
-        (0..ncol)
-            .map(|i| Ok(value_to_json(row.get_ref(i)?)))
-            .collect::<rusqlite::Result<Vec<_>>>()
-    })?;
-    for row in mapped.by_ref() {
-        let row = row?;
-        let row_bytes: usize = row.iter().map(json_cell_size).sum();
+    let mut mapped = stmt.query([])?;
+    while let Some(row) = mapped.next()? {
+        // Size the row from its raw cells BEFORE converting anything: the
+        // crossing row is then never materialized as JSON at all, so one
+        // huge text cell cannot pin a full-size allocation on its way to
+        // being dropped. For stored text the raw byte length equals the
+        // converted one; blobs always convert to a fixed literal and are
+        // counted as such.
+        let refs: Vec<rusqlite::types::ValueRef<'_>> = (0..ncol)
+            .map(|i| row.get_ref(i))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let row_bytes: usize = refs.iter().map(|cell| raw_cell_bytes(*cell)).sum();
         if cumulative_bytes.saturating_add(row_bytes) > JSON_ROW_BYTE_CAP {
             // The crossing row is dropped like the row-limit sentinel: what
             // was collected stays under the cap, and `truncated` says why.
             byte_capped = true;
             break;
         }
+        let converted: Vec<serde_json::Value> = refs.into_iter().map(value_to_json).collect();
         cumulative_bytes += row_bytes;
-        rows.push(row);
+        rows.push(converted);
         if rows.len() >= take {
             break;
         }
@@ -1879,6 +1871,24 @@ fn collect_json_rows(
         rows.pop();
     }
     Ok((columns, rows, truncated || byte_capped))
+}
+
+/// The cap's accounting unit for one raw cell: the stored byte length for
+/// text (what the converted string carries for valid UTF-8), the fixed
+/// literal for blobs (`value_to_json` never materializes blob content), and
+/// small constants for the fixed-width scalars. Lossy conversion of invalid
+/// UTF-8 and JSON escaping can grow the wire form beyond this; the cap's
+/// documented factor absorbs that.
+fn raw_cell_bytes(value: rusqlite::types::ValueRef<'_>) -> usize {
+    use rusqlite::types::ValueRef;
+    match value {
+        ValueRef::Null => 4,
+        ValueRef::Integer(_) => 8,
+        ValueRef::Real(_) => 8,
+        ValueRef::Text(t) => t.len(),
+        // `"<blob>"`: what the conversion actually emits.
+        ValueRef::Blob(_) => 6,
+    }
 }
 
 struct ReadonlyHookGuard<'a> {

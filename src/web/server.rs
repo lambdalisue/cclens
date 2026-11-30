@@ -652,16 +652,7 @@ fn stream_sse(
     write_budget: Duration,
 ) {
     let chunked = req.http_version() == &tiny_http::HTTPVersion(1, 1);
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nX-Accel-Buffering: no\r\nContent-Security-Policy: {}\r\nX-Content-Type-Options: nosniff\r\n{}{}\r\n",
-        super::http::CSP_HEADER_VALUE,
-        if chunked {
-            "Transfer-Encoding: chunked\r\n"
-        } else {
-            ""
-        },
-        "Connection: close\r\n",
-    );
+    let head = sse_head(chunked);
     let (unit_tx, unit_rx) = mpsc::sync_channel::<Vec<u8>>(SSE_WRITE_CHANNEL_BOUND);
     let spawned_writer = thread::Builder::new()
         .name("saniwalens-web-sse-write".to_string())
@@ -732,15 +723,54 @@ fn hand_off(tx: &mpsc::SyncSender<Vec<u8>>, unit: Vec<u8>, budget: Duration) -> 
     }
 }
 
+/// The raw HTTP head for an SSE stream. SSE bypasses `tiny_http::Response`,
+/// but its security-header set still comes from the single source
+/// [`apply_security_headers`] — this head never carries a hand copy, so a
+/// future mandatory header reaches the stream automatically. On top of that
+/// set it adds only SSE framing: the event-stream type, `X-Accel-Buffering`
+/// so proxies do not buffer the stream away, chunked framing on HTTP/1.1,
+/// and `Connection: close` to end the stream when the writer drops.
+fn sse_head(chunked: bool) -> String {
+    let mut resp = RawResponse::new(200, "text/event-stream", Vec::new());
+    apply_security_headers(&mut resp, true);
+    let mut head = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\n", resp.content_type);
+    for (name, value) in resp.extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("X-Accel-Buffering: no\r\n");
+    if chunked {
+        head.push_str("Transfer-Encoding: chunked\r\n");
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    head
+}
+
+/// Validate one response header for the wire. `None` means tiny_http would
+/// reject the name or value (non-ASCII or otherwise malformed bytes); the
+/// caller must record every `None` instead of dropping it silently.
+fn wire_header(name: &str, value: &str) -> Option<tiny_http::Header> {
+    tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).ok()
+}
+
+/// The stderr record for a header that failed [`wire_header`]. A silently
+/// missing security header is invisible from outside, so the drop is named.
+fn dropped_header_message(name: &str) -> String {
+    format!(
+        "saniwalens web: dropped invalid response header {name:?} (malformed name or value bytes)"
+    )
+}
+
 fn respond_raw(req: tiny_http::Request, raw: RawResponse) {
     let mut response = tiny_http::Response::from_data(raw.body)
         .with_status_code(tiny_http::StatusCode(raw.status));
-    if let Ok(hdr) = tiny_http::Header::from_bytes("Content-Type", raw.content_type) {
-        response.add_header(hdr);
+    match wire_header("Content-Type", raw.content_type) {
+        Some(hdr) => response.add_header(hdr),
+        None => eprintln!("{}", dropped_header_message("Content-Type")),
     }
     for (name, value) in raw.extra_headers {
-        if let Ok(hdr) = tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()) {
-            response.add_header(hdr);
+        match wire_header(name, value.as_str()) {
+            Some(hdr) => response.add_header(hdr),
+            None => eprintln!("{}", dropped_header_message(name)),
         }
     }
     let _ = req.respond(response);
@@ -875,6 +905,66 @@ mod tests {
             Some("abc")
         );
         assert_eq!(single_header(&[h1, h2, h3], "Host"), None);
+    }
+
+    /// PBI 2026-11-30-23: the SSE head must take its security-header set from
+    /// the single source (`apply_security_headers`), never its own hand copy.
+    /// The expectation below is derived from a `RawResponse` that went through
+    /// the same application, so a future mandatory header lands in SSE heads
+    /// automatically instead of only on JSON responses.
+    #[test]
+    fn sse_head_sources_security_headers_from_apply_security_headers() {
+        let mut source = RawResponse::new(200, "text/event-stream", Vec::new());
+        apply_security_headers(&mut source, true);
+
+        let head = sse_head(true);
+        for (name, value) in &source.extra_headers {
+            assert!(
+                head.contains(&format!("{name}: {value}\r\n")),
+                "SSE head is missing the mandatory header {name}: {value}\n--- head ---\n{head}"
+            );
+        }
+        // Framing: status line, event-stream type, chunked on HTTP/1.1 only.
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "head: {head}");
+        assert!(
+            head.contains("Content-Type: text/event-stream\r\n"),
+            "head: {head}"
+        );
+        assert!(
+            head.contains("Transfer-Encoding: chunked\r\n"),
+            "head: {head}"
+        );
+        assert!(head.ends_with("\r\n\r\n"), "head must end cleanly: {head}");
+        // Proxies must not buffer the stream away.
+        assert!(head.contains("X-Accel-Buffering: no\r\n"), "head: {head}");
+
+        let head_10 = sse_head(false);
+        assert!(
+            !head_10.contains("Transfer-Encoding"),
+            "HTTP/1.0 streams close instead of chunking: {head_10}"
+        );
+    }
+
+    /// PBI 2026-11-30-23: a header tiny_http rejects must be recorded, not
+    /// dropped silently — a silently missing CSP is invisible from outside.
+    #[test]
+    fn wire_header_validates_and_rejections_are_recorded_by_name() {
+        let ok = wire_header("X-Saniwalens-Token", "abc123");
+        assert!(ok.is_some(), "plain ASCII headers validate");
+
+        // tiny_http rejects non-ASCII bytes in either part; the helper must
+        // surface that as None so the caller can record the drop.
+        assert!(wire_header("X-Header", "café").is_none());
+
+        let message = dropped_header_message("Content-Security-Policy");
+        assert!(
+            message.contains("Content-Security-Policy"),
+            "the record names the dropped header: {message}"
+        );
+        assert!(
+            message.contains("dropped"),
+            "the record says the header was dropped: {message}"
+        );
     }
 
     #[test]

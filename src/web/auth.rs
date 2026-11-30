@@ -24,8 +24,12 @@ impl SessionToken {
         Ok(Self(bytes))
     }
 
-    /// Construct a token from raw 32 bytes (used by tests and internal helpers).
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+    /// Construct a token from raw 32 bytes, for tests only: the public
+    /// construction path is [`SessionToken::generate`], so nothing outside
+    /// the test builds — and nothing outside the crate at all — can mint a
+    /// token from chosen bytes.
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
@@ -111,6 +115,21 @@ pub struct ExchangeStore {
     pending: Mutex<Vec<PendingExchange>>,
 }
 
+/// How many of the oldest pending entries must make room for one more issue:
+/// none while the store is below its bound, otherwise the whole overflow.
+fn evict_oldest_count(pending_len: usize) -> usize {
+    pending_len.saturating_sub(MAX_PENDING_EXCHANGES - 1)
+}
+
+/// The stderr record for dropping `evicted` unexpired exchange codes. A
+/// dropped code belongs to a browser tab whose launch URL will now be
+/// rejected, so the record names the count and the bound.
+fn evicted_codes_message(evicted: usize) -> String {
+    format!(
+        "saniwalens web: evicted {evicted} unexpired exchange code(s) at the pending limit of {MAX_PENDING_EXCHANGES}; affected browser tabs must relaunch"
+    )
+}
+
 impl ExchangeStore {
     pub fn new() -> Self {
         Self::default()
@@ -125,9 +144,12 @@ impl ExchangeStore {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.retain(|entry| now.saturating_duration_since(entry.issued_at) <= EXCHANGE_TTL);
-        if guard.len() >= MAX_PENDING_EXCHANGES {
-            let overflow = guard.len() + 1 - MAX_PENDING_EXCHANGES;
-            guard.drain(..overflow);
+        let evicted = evict_oldest_count(guard.len());
+        if evicted > 0 {
+            // A dropped code means some browser tab holds a launch URL that
+            // will now be rejected; leaving no trace makes that undiagnosable.
+            eprintln!("{}", evicted_codes_message(evicted));
+            guard.drain(..evicted);
         }
         guard.push(PendingExchange {
             code,
@@ -253,6 +275,55 @@ mod tests {
         let b = SessionToken::generate().unwrap();
         assert_ne!(a, b);
         assert_eq!(a.to_hex().len(), 64);
+    }
+
+    /// PBI 2026-11-30-23: the pending bound must not evict silently. The
+    /// eviction count comes from a pure function (boundary-fixed here) and
+    /// the store reports what it dropped, so a looping launcher or runaway
+    /// tab leaves a trace instead of a bare "won't open".
+    #[test]
+    fn exchange_evict_count_is_pure_and_the_store_reports_what_it_dropped() {
+        // Below the bound: room for the new code, nothing evicted.
+        assert_eq!(evict_oldest_count(0), 0);
+        assert_eq!(evict_oldest_count(MAX_PENDING_EXCHANGES - 1), 0);
+        // At the bound: exactly the oldest one makes room.
+        assert_eq!(evict_oldest_count(MAX_PENDING_EXCHANGES), 1);
+        // Past the bound: the whole overflow goes.
+        assert_eq!(evict_oldest_count(MAX_PENDING_EXCHANGES + 6), 7);
+
+        let message = evicted_codes_message(2);
+        assert!(
+            message.contains("2 unexpired exchange code"),
+            "the record names the dropped count: {message}"
+        );
+        assert!(
+            message.contains(&MAX_PENDING_EXCHANGES.to_string()),
+            "the record names the bound: {message}"
+        );
+
+        // The behavior the count feeds: filling to the bound and issuing one
+        // more drops the OLDEST code, and the new code still works.
+        let store = ExchangeStore::new();
+        let t0 = Instant::now();
+        let mut first = String::new();
+        let mut newest = String::new();
+        for i in 0..=MAX_PENDING_EXCHANGES {
+            let code = store
+                .issue_exchange_code(t0 + Duration::from_millis(i as u64))
+                .unwrap();
+            if i == 0 {
+                first = code.clone();
+            }
+            newest = code;
+        }
+        assert!(
+            !store.consume_exchange_code(&first, t0),
+            "the oldest code was evicted and must no longer work"
+        );
+        assert!(
+            store.consume_exchange_code(&newest, t0),
+            "the newly issued code must still be consumable"
+        );
     }
 
     #[test]

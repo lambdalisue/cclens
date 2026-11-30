@@ -146,11 +146,13 @@ pub fn serve_static(state: &WebState, path: &str) -> Result<RawResponse, WebErro
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::time::Instant;
 
     use crate::adapter::harness::Harness;
+    use crate::cli::views::trend::Direction;
     use crate::core::optimize::AdvisorLanguage;
+    use crate::core::prompt::PromptBehavior;
     use crate::scratch::ScratchDir;
     use crate::session_env::{EnvRoots, LanguageSource};
     use crate::web::{CSP_HEADER_VALUE, ExchangeStore, SessionToken};
@@ -183,6 +185,31 @@ mod tests {
         }
     }
 
+    /// Every route the ASSETS table serves. The invariant tests below
+    /// derive their scan lists from this (PBI 2026-11-30-23), so a new
+    /// asset is covered by every check without anyone remembering to
+    /// extend hand-copied lists.
+    fn all_asset_routes() -> Vec<&'static str> {
+        ASSETS.iter().map(|asset| asset.url_path).collect()
+    }
+
+    fn js_asset_paths() -> Vec<&'static str> {
+        ASSETS
+            .iter()
+            .filter(|asset| asset.file_name.ends_with(".js"))
+            .map(|asset| asset.url_path)
+            .collect()
+    }
+
+    /// The content type the ASSETS table declares for one route.
+    fn asset_content_type(url_path: &str) -> &'static str {
+        ASSETS
+            .iter()
+            .find(|asset| asset.url_path == url_path)
+            .map(|asset| asset.content_type)
+            .unwrap_or_else(|| panic!("unknown asset route {url_path}"))
+    }
+
     #[test]
     fn sanitize_static_path_blocks_traversal_even_when_targeting_valid_asset_names() {
         assert_eq!(sanitize_static_path("/").unwrap(), "/");
@@ -208,39 +235,27 @@ mod tests {
     #[test]
     fn embedded_assets_serve_all_routes_with_accurate_mime_types() {
         let state = state_with_dev_dir(None);
-        let expected = [
-            ("/", "text/html; charset=utf-8"),
-            ("/index.html", "text/html; charset=utf-8"),
-            ("/assets/boot.js", "application/javascript; charset=utf-8"),
-            ("/assets/styles.css", "text/css; charset=utf-8"),
-            ("/assets/app.js", "application/javascript; charset=utf-8"),
-            ("/assets/api.js", "application/javascript; charset=utf-8"),
-            ("/assets/i18n.js", "application/javascript; charset=utf-8"),
-            ("/assets/charts.js", "application/javascript; charset=utf-8"),
-            ("/assets/views.js", "application/javascript; charset=utf-8"),
-            (
-                "/assets/views_extra.js",
-                "application/javascript; charset=utf-8",
-            ),
-            (
-                "/assets/charts_extra.js",
-                "application/javascript; charset=utf-8",
-            ),
-            ("/assets/export.js", "application/javascript; charset=utf-8"),
-        ];
-        for (path, mime) in expected {
+        // Every route in the ASSETS table serves with the table's own MIME
+        // type and a non-empty body; the derivation keeps new assets covered
+        // without extending a hand list (PBI 2026-11-30-23).
+        for path in all_asset_routes() {
+            let mime = asset_content_type(path);
             let resp = serve_static(&state, path).unwrap_or_else(|e| panic!("failed {path}: {e}"));
             assert_eq!(resp.status, 200, "path={path}");
             assert_eq!(resp.content_type, mime, "path={path}");
             assert!(!resp.body.is_empty(), "empty body for {path}");
         }
-        // Slice 4 Task 4: the optimize workflow module is a first-class asset.
-        let optimize = serve_static(&state, "/assets/optimize.js").unwrap();
+        // Spot-check the table itself: a copy-pasted content_type on one
+        // entry would pass the derived comparison above.
+        assert_eq!(asset_content_type("/"), "text/html; charset=utf-8");
         assert_eq!(
-            optimize.content_type,
+            asset_content_type("/assets/styles.css"),
+            "text/css; charset=utf-8"
+        );
+        assert_eq!(
+            asset_content_type("/assets/app.js"),
             "application/javascript; charset=utf-8"
         );
-        assert!(!optimize.body.is_empty());
 
         let index = String::from_utf8(serve_static(&state, "/").unwrap().body).unwrap();
         assert!(index.contains("/assets/styles.css"), "missing CSS link");
@@ -360,21 +375,7 @@ mod tests {
     #[test]
     fn embedded_assets_contain_zero_external_urls() {
         let state = state_with_dev_dir(None);
-        for path in [
-            "/",
-            "/assets/boot.js",
-            "/assets/styles.css",
-            "/assets/app.js",
-            "/assets/api.js",
-            "/assets/i18n.js",
-            "/assets/charts.js",
-            "/assets/views.js",
-            "/assets/views_extra.js",
-            "/assets/charts_extra.js",
-            "/assets/export.js",
-            "/assets/optimize.js",
-            "/assets/workflow.js",
-        ] {
+        for path in all_asset_routes() {
             let body = String::from_utf8(serve_static(&state, path).unwrap().body).unwrap();
             let cleaned = body.replace("http://www.w3.org/2000/svg", "");
             let lower = cleaned.to_ascii_lowercase();
@@ -398,19 +399,7 @@ mod tests {
     #[test]
     fn embedded_js_assets_forbid_unsafe_dom_injection() {
         let state = state_with_dev_dir(None);
-        for path in [
-            "/assets/boot.js",
-            "/assets/app.js",
-            "/assets/api.js",
-            "/assets/i18n.js",
-            "/assets/charts.js",
-            "/assets/views.js",
-            "/assets/views_extra.js",
-            "/assets/charts_extra.js",
-            "/assets/export.js",
-            "/assets/optimize.js",
-            "/assets/workflow.js",
-        ] {
+        for path in js_asset_paths() {
             let body = String::from_utf8(serve_static(&state, path).unwrap().body).unwrap();
             let lower = body.to_ascii_lowercase();
             for forbidden in [
@@ -510,18 +499,10 @@ mod tests {
             );
         }
 
-        // Verify every literal `t(lang, "...")` reference across JS modules resolves.
-        for js_path in [
-            "/assets/boot.js",
-            "/assets/app.js",
-            "/assets/charts.js",
-            "/assets/views.js",
-            "/assets/views_extra.js",
-            "/assets/charts_extra.js",
-            "/assets/export.js",
-            "/assets/optimize.js",
-            "/assets/workflow.js",
-        ] {
+        // Verify every literal `t(lang, "...")` reference across all JS
+        // modules resolves; the list derives from ASSETS so a new JS asset
+        // is scanned automatically (PBI 2026-11-30-23).
+        for js_path in js_asset_paths() {
             let js_src = String::from_utf8(serve_static(&state, js_path).unwrap().body).unwrap();
             for used_key in extract_literal_t_keys(&js_src) {
                 assert!(
@@ -573,6 +554,346 @@ mod tests {
                 "missing en/ja body in {term}"
             );
         }
+    }
+
+    /// PBI 2026-11-30-23: the dynamic `t(lang, \`prefix${value}\`)` template
+    /// keys must resolve in both dictionaries, and no dictionary key may be
+    /// dead. Each family below is the single checked-in statement of the
+    /// values one template can receive:
+    ///
+    /// - server-derived families expand from the Rust enums the API actually
+    ///   serializes, so a new enum variant fails this test until its copy
+    ///   lands in i18n.js (the BDD harm: a raw key string on screen);
+    /// - client families mirror the JS sources named in the comments, and the
+    ///   template-coverage assertion below fails when a JS template prefix
+    ///   appears without a family here;
+    /// - every dictionary key must be referenced by a JS string literal or a
+    ///   family candidate, so leftover keys surface instead of rotting.
+    #[test]
+    fn dynamic_i18n_keys_resolve_and_no_dictionary_key_is_dead() {
+        let state = state_with_dev_dir(None);
+        let i18n_src =
+            String::from_utf8(serve_static(&state, "/assets/i18n.js").unwrap().body).unwrap();
+        let en_map = extract_string_entries_in_block(&i18n_src, "en: {");
+        let ja_map = extract_string_entries_in_block(&i18n_src, "ja: {");
+
+        let js_sources: BTreeMap<&str, String> = js_asset_paths()
+            .into_iter()
+            .filter(|path| *path != "/assets/i18n.js")
+            .map(|path| {
+                let body = serve_static(&state, path).unwrap().body;
+                (path, String::from_utf8(body).unwrap())
+            })
+            .collect();
+
+        // -- Template families: the candidate value sets. -------------------
+        let mut families: Vec<(&'static str, Vec<String>)> = vec![
+            // views.js NAV_TABS, workflow.js DEEP_DIVE_TABS + locator
+            (
+                "nav.",
+                [
+                    "overview", "trend", "friction", "usage", "prompts", "sql", "optimize",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            ),
+            // views.js story-card severities
+            (
+                "health.sev_",
+                ["high", "med", "info"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            ),
+            // views_extra.js usage bucket buttons
+            (
+                "usage.by_",
+                ["year", "month", "week", "day", "hour"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            ),
+            // views_extra.js sessions sort buttons
+            (
+                "sessions.sort_",
+                ["tokens", "duration", "friction"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            ),
+            // views_extra.js SQL download buttons
+            (
+                "sql.",
+                ["csv", "json"].iter().map(|s| s.to_string()).collect(),
+            ),
+            // workflow.js deriveWorkflowSteps step ids
+            (
+                "workflow.step_",
+                ["prepare", "read", "dig", "optimize"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            ),
+        ];
+        // prompts.behavior_: every class the server's PromptBehavior can label.
+        families.push((
+            "prompts.behavior_",
+            [
+                PromptBehavior::Steer,
+                PromptBehavior::Correct,
+                PromptBehavior::Question,
+                PromptBehavior::Instruct,
+            ]
+            .iter()
+            .map(|b| b.label().to_string())
+            .collect(),
+        ));
+        // trend.dir_: the Direction wire values the template interpolates.
+        // `unavailable` never reaches the template — export.js special-cases
+        // it to the literal `trend.dir_na`, which the literal scan covers.
+        families.push((
+            "trend.dir_",
+            [Direction::Up, Direction::Down, Direction::Same]
+                .iter()
+                .map(direction_wire_name)
+                .collect(),
+        ));
+
+        // -- Coverage: every JS template prefix belongs to a family. --------
+        let mut known_prefixes: BTreeSet<&str> = BTreeSet::new();
+        for (prefix, _) in &families {
+            known_prefixes.insert(prefix);
+        }
+        for (path, src) in &js_sources {
+            for prefix in extract_template_prefixes(src) {
+                assert!(
+                    known_prefixes.contains(prefix.as_str()),
+                    "{path} interpolates template keys with prefix {prefix:?} \
+                     but no family above enumerates its candidate values"
+                );
+            }
+        }
+
+        // -- Every candidate key resolves in BOTH dictionaries. -------------
+        for (prefix, values) in &families {
+            for value in values {
+                let key = format!("{prefix}{value}");
+                assert!(
+                    en_map.contains_key(&key),
+                    "en dictionary is missing dynamic key {key:?}"
+                );
+                assert!(
+                    ja_map.contains_key(&key),
+                    "ja dictionary is missing dynamic key {key:?}"
+                );
+            }
+        }
+
+        // -- Referenced keys: JS string literals shaped like i18n keys. -----
+        let mut referenced: BTreeSet<String> = BTreeSet::new();
+        for (path, src) in &js_sources {
+            for literal in extract_dotted_key_literals(src) {
+                assert!(
+                    en_map.contains_key(&literal),
+                    "{path} references missing i18n key {literal:?}"
+                );
+                assert!(
+                    ja_map.contains_key(&literal),
+                    "{path} references missing i18n key {literal:?}"
+                );
+                referenced.insert(literal);
+            }
+        }
+        for (prefix, values) in &families {
+            for value in values {
+                referenced.insert(format!("{prefix}{value}"));
+            }
+        }
+
+        // -- Dead keys: defined but referenced nowhere. ---------------------
+        // `workflow.status_idle` is the `deriveWorkflowSteps` "idle" state's
+        // copy, pinned by the workflow contract test (five distinct step-1
+        // states) even though the idle band body renders only the run button
+        // today. It is vocabulary, not a leftover; anything else must go.
+        let vocabulary_only: &[&str] = &["workflow.status_idle"];
+        let dead: Vec<&String> = en_map
+            .keys()
+            .filter(|key| !referenced.contains(*key) && !vocabulary_only.contains(&key.as_str()))
+            .collect();
+        assert!(
+            dead.is_empty(),
+            "dead i18n keys (defined, referenced nowhere): {dead:?}"
+        );
+    }
+
+    /// The Direction wire values ride `serde(rename_all = "snake_case")`, so
+    /// the family derives them through the actual serializer instead of a
+    /// hand-copied string list.
+    fn direction_wire_name(direction: &Direction) -> String {
+        serde_json::to_value(direction)
+            .expect("Direction serializes")
+            .as_str()
+            .expect("Direction serializes to a string")
+            .to_string()
+    }
+
+    /// Every backtick template literal whose text before the first `${`
+    /// looks like an i18n key prefix (lowercase dotted segments ending in
+    /// `.` or `_`). CSS-class and id interpolations contain hyphens, spaces,
+    /// or start mid-expression and do not match the key shape.
+    fn extract_template_prefixes(js_src: &str) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        let bytes = js_src.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'`' {
+                i += 1;
+                continue;
+            }
+            // Collect the literal text before the first `${` (or the closing
+            // backtick), honoring escapes.
+            let mut j = i + 1;
+            let mut prefix = String::new();
+            let mut interpolated = false;
+            while j < bytes.len() && bytes[j] != b'`' {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'$' && j + 1 < bytes.len() && bytes[j + 1] == b'{' {
+                    interpolated = true;
+                    break;
+                }
+                prefix.push(bytes[j] as char);
+                j += 1;
+            }
+            if interpolated && is_key_prefix(&prefix) {
+                out.insert(prefix);
+            }
+            i = j + 1;
+        }
+        out.into_iter().collect()
+    }
+
+    fn is_key_prefix(prefix: &str) -> bool {
+        let bytes = prefix.as_bytes();
+        !prefix.is_empty()
+            && bytes.first().is_some_and(|b| b.is_ascii_lowercase())
+            && bytes.last().is_some_and(|b| *b == b'.' || *b == b'_')
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'.' || *b == b'_')
+    }
+
+    /// Every quoted string shaped like an i18n key (two or more lowercase
+    /// dotted segments). Covers keys passed through data tables
+    /// (`titleKey: "sql.preset_..."`), ternaries, and option arrays without
+    /// parsing JavaScript. File names and non-key strings are excluded by
+    /// shape: keys never contain hyphens, slashes, uppercase, or spaces.
+    fn extract_dotted_key_literals(js_src: &str) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        let bytes = js_src.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'"' {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != b'"' {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                j += 1;
+            }
+            if j < bytes.len() {
+                let literal = &js_src[i + 1..j];
+                if is_key_literal(literal) {
+                    out.insert(literal.to_string());
+                }
+                i = j + 1;
+            } else {
+                break;
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    fn is_key_literal(literal: &str) -> bool {
+        let segments: Vec<&str> = literal.split('.').collect();
+        segments.len() >= 2
+            && segments.iter().all(|segment| {
+                !segment.is_empty()
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+            && literal
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase())
+    }
+
+    /// PBI 2026-11-30-23: an undefined key must never paint the raw key
+    /// string into the page (BDD: 未定義の言語キーは素の文字列として現れない).
+    /// The fallback warns for development and renders a defined placeholder
+    /// per language; the old silent passthrough (`: key`) is gone.
+    #[test]
+    fn i18n_t_falls_back_to_a_defined_copy_and_warns_on_unknown_keys() {
+        let state = state_with_dev_dir(None);
+        let src = String::from_utf8(serve_static(&state, "/assets/i18n.js").unwrap().body).unwrap();
+        assert!(
+            src.contains("console.warn"),
+            "the missing-key fallback must warn so development sees the key"
+        );
+        assert!(
+            src.contains("\"(missing label)\"") && src.contains("\"(表示ラベル未定義)\""),
+            "both languages need a defined missing-copy placeholder"
+        );
+        assert!(
+            !src.contains(": key)") && !src.contains(": key;"),
+            "t() must not pass the raw key through as the rendered value"
+        );
+    }
+
+    /// PBI 2026-11-30-23: both copy widgets share one failure contract — a
+    /// failed copy never shows the success toast. optimize.js's cliBox must
+    /// branch its toast on the copy result exactly like views.js's
+    /// copyCommand: success gets the copied label and the copy toast,
+    /// failure surfaces the command itself so it can be copied by hand.
+    #[test]
+    fn optimize_clibox_branches_the_copy_toast_on_the_copy_result() {
+        let state = state_with_dev_dir(None);
+        let optimize =
+            String::from_utf8(serve_static(&state, "/assets/optimize.js").unwrap().body).unwrap();
+
+        let copy_at = optimize
+            .find("await copyText(cmd)")
+            .expect("cliBox copies through copyText");
+        let ok_at = optimize[copy_at..]
+            .find("if (ok) {")
+            .expect("the copy result must be branched on");
+        let toast_at = optimize[copy_at..]
+            .find("health.copy_toast")
+            .expect("success still shows the copy toast");
+        let fail_at = optimize[copy_at..]
+            .find("showToast(cmd)")
+            .expect("failure surfaces the command itself, like views.js copyCommand");
+        assert!(
+            ok_at < toast_at && ok_at < fail_at,
+            "both toasts must be inside the result branch, never unconditional"
+        );
+
+        // The reference contract in views.js stays pinned: failure guidance
+        // is the command text, and the success toast lives only on success.
+        let views =
+            String::from_utf8(serve_static(&state, "/assets/views.js").unwrap().body).unwrap();
+        assert!(
+            views.contains("showToast(cmd)"),
+            "views.js copyCommand must keep the failure guidance"
+        );
     }
 
     fn extract_string_entries_in_block(

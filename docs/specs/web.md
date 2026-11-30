@@ -158,7 +158,8 @@ server would serialize concurrent reads and block during `analyze`.
 - `BadRequest` (`400`), `Unauthorized` (`401`), `Forbidden` (`403`),
   `NotFound` / `ResourceNotFound` (`404`), `MethodNotAllowed` (`405`),
   `RequestTimeout` (`408`), `Conflict` (`409`), `PayloadTooLarge` (`413`),
-  `Internal(anyhow::Error)` (`500`).
+  `TooManyRequests` (`429`, SSE subscriber pool full), `Internal(anyhow::Error)`
+  (`500`).
 - `Internal` logs details to stderr (`saniwalens web: internal error: ...`) and
   returns a generic safe message (`"internal server error"`) to the client so
   internal OS paths or SQLite diagnostics never leak into HTTP responses.
@@ -457,7 +458,11 @@ body).
   `supports_subagent_split`, `supports_skill_usage`, `supports_denials`,
   `gap_notes`), `profiles`, resolved `language` + `language_source`, `frozen`,
   `store_exists`, `store_path`, `analyzed_at`, `session_count`, `project_count`,
-  and `projects`.
+  and `projects`. `profiles` and the startup-resolved language are read
+  best-effort from the live `config.toml`: a missing file is the normal empty
+  case, and a file that cannot be read or parsed degrades to empty profiles
+  after being recorded on stderr — the dashboard page must load without a
+  config file, but never silently.
 
 ### Read Endpoints (Slices 1-2 ― Landed)
 - `GET /api/views/doctor?harness=&scope=&last=&since=&until=` (Slice 1):
@@ -512,7 +517,13 @@ body).
   SQLite `progress_handler` returning `408 Request Timeout`) against
   `OpenMode::ReadOnly` + `PRAGMA query_only = ON` + read-only SQLite
   `authorizer`; requires `Origin` and `X-Saniwalens-Token`, and remains enabled
-  under `--frozen`.
+  under `--frozen`. Failures are classified through the typed
+  `SqlQueryError` (`src/store/mod.rs`), not string matching: a timeout is
+  `408 Request Timeout` (`query_timeout`), while a read-only violation and an
+  invalid or failed query are deliberately one class — `400 BadRequest` with
+  `code: sql_error` and a message scrubbed of store paths
+  (`sanitize_sql_error`, `src/web/api.rs`) — so the wire cannot reveal which
+  SQLite internals rejected the statement.
 
 ### Action Endpoints (Slice 3 ― Landed)
 - `POST /api/analyze` + `GET /api/jobs/:id/events` (Slice 3 Task 1 ― Landed):
@@ -523,7 +534,14 @@ body).
 - `GET /api/config` & `POST /api/config` (Slice 3 Task 2 ― Landed): Inspect and
   update `config.toml` (`default_harness`, `language`, `profiles`). `GET`
   returns the file's own values plus the resolved effective defaults and is
-  allowed under `--frozen`. `POST` (`Origin` + token, `64 KiB` cap,
+  allowed under `--frozen`. The `resolved_*` fields answer what the file
+  alone resolves to (same precedence, flags and locale aside); the startup
+  vote — `--language`, the process locale — lives in `GET /api/meta`.
+  Unlike `/api/meta`'s best-effort read, this surface is strict: a file
+  that cannot be read or parsed is a `500 internal_error`, because the
+  editing surface must not pretend a broken file exists. Both endpoints
+  read the file through the one shared loader (`config_file::load`).
+  `POST` (`Origin` + token, `64 KiB` cap,
   `409 Conflict` under `--frozen`) validates every value before writing
   (known harness / known language / `profile_name_is_valid` names, `400`
   otherwise) and persists through the shared line-based TOML upsert in

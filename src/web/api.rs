@@ -272,9 +272,15 @@ fn open_store_for_harness(
     Ok((db_path, Some(store)))
 }
 
+/// Read the live `config.toml` for `/api/meta`'s profile list. Best-effort
+/// by contract: `/api/meta` drives the whole page load and must survive a
+/// broken config, so a missing file is the normal empty case and a broken
+/// one degrades to empty after being recorded — never silently. The strict
+/// counterpart is `read_config_response`, which surfaces the same failures
+/// as a 500 because the editing surface must not pretend a broken file
+/// exists.
 fn read_profiles_best_effort(state: &WebState) -> Vec<String> {
-    let env = state.session_env();
-    let Some(path) = crate::session_env::config_file_path(env.config_home, env.home) else {
+    let Some(path) = config_path_for(state) else {
         return Vec::new();
     };
     match crate::adapter::config_file::load(&path) {
@@ -283,8 +289,21 @@ fn read_profiles_best_effort(state: &WebState) -> Vec<String> {
             names.sort();
             names
         }
-        _ => Vec::new(),
+        Ok(None) => Vec::new(),
+        Err(err) => {
+            eprintln!("{}", broken_config_record(&path, &err));
+            Vec::new()
+        }
     }
+}
+
+/// The stderr record for a `config.toml` that cannot be read or parsed when
+/// a best-effort caller degrades instead of failing the request.
+fn broken_config_record(path: &Path, err: &anyhow::Error) -> String {
+    format!(
+        "saniwalens web: ignoring unreadable config {}: {err:#}",
+        path.display()
+    )
 }
 
 struct ViewContext {
@@ -1073,38 +1092,22 @@ fn config_path_for(state: &WebState) -> Option<PathBuf> {
 
 /// Read the live `config.toml` and resolve the effective defaults through
 /// the same precedence the CLI uses (flags aside: file, then builtins).
+/// One loader (`config_file::load`) serves both this and `/api/meta`'s
+/// best-effort profile read, so the two surfaces share one parse policy.
 fn read_config_response(state: &WebState) -> Result<ConfigResponse, WebError> {
     let env = state.session_env();
     let path = config_path_for(state);
-    let content = match &path {
-        Some(path) => match std::fs::read_to_string(path) {
-            Ok(text) => Some(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Err(WebError::Internal(anyhow::anyhow!(
-                    "read {}: {e}",
-                    path.display()
-                )));
-            }
-        },
+    let file = match &path {
+        Some(path) => crate::adapter::config_file::load(path).map_err(WebError::Internal)?,
         None => None,
     };
-    let file = match (&path, &content) {
-        (Some(path), Some(text)) => {
-            // Parsed from the bytes just read (not re-read from disk), so
-            // the response describes exactly what the upsert below saw.
-            let file: crate::adapter::config_file::FileConfig = toml::from_str(text)
-                .with_context(|| format!("parse {}", path.display()))
-                .map_err(WebError::Internal)?;
-            Some(file)
-        }
-        _ => None,
-    };
     // Same resolver the CLI uses, without flag overrides or the process
-    // locale (deterministic for tests; the startup value keeps `--language`
-    // and locale behavior in `GET /api/meta`).
+    // locale (deterministic for tests; the startup vote — `--language`,
+    // locale — stays in `GET /api/meta`, so `resolved_*` here answers what
+    // the file alone resolves to).
     let resolved = crate::session_env::resolve_cli_with_language(None, None, None, None, &env)
         .map_err(WebError::Internal)?;
+    let exists = file.is_some();
     let profiles = file
         .as_ref()
         .map(|file| {
@@ -1123,7 +1126,7 @@ fn read_config_response(state: &WebState) -> Result<ConfigResponse, WebError> {
         })
         .unwrap_or_default();
     Ok(ConfigResponse {
-        exists: content.is_some(),
+        exists,
         path: path.as_ref().map(|path| path.display().to_string()),
         default_harness: file.as_ref().and_then(|file| file.default_harness.clone()),
         language: file.as_ref().and_then(|file| file.language.clone()),
@@ -1553,7 +1556,7 @@ mod tests {
     use crate::scratch::ScratchDir;
     use crate::session_env::{EnvRoots, LanguageSource};
     use crate::store::{IngestBatch, OpenMode, SessionMeta, Store};
-    use crate::web::api::sanitize_sql_error;
+    use crate::web::api::{broken_config_record, sanitize_sql_error};
     use crate::web::{
         CSP_HEADER_VALUE, EXCHANGE_TTL, ExchangeStore, MAX_BODY_BYTES, Method, RawRequest,
         RawResponse, SessionToken, WebState, config_db_for_harness, handle_request_at,
@@ -1921,6 +1924,98 @@ mod tests {
         assert_eq!(
             handle_request_at(&state, &get_req("/api/unknown", "", Some(&token)), t0).status,
             404
+        );
+    }
+
+    /// PBI 2026-11-30-23: `/api/meta` and `/api/config` read the same
+    /// `config.toml` through one loader and one documented policy:
+    /// - meta is best-effort (the page must load without a config file) but
+    ///   never silent — a broken file degrades to empty profiles and is
+    ///   recorded, while config GET is strict (500) because the editing
+    ///   surface must not pretend a broken file exists;
+    /// - on success both endpoints report the same profile set;
+    /// - language: meta carries the startup vote (`--language`), while
+    ///   config's `resolved_*` answers what the file alone resolves to —
+    ///   a documented division, not an accident.
+    #[test]
+    fn meta_and_config_read_config_toml_with_one_documented_policy() {
+        let dir = ScratchDir::new("saniwalens-web", "meta-config-policy");
+        let state_home = dir.join("state");
+        let config_home = dir.join("config");
+        let config_dir = config_home.join("saniwalens");
+        std::fs::create_dir_all(state_home.join("saniwalens")).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("config.toml");
+        std::fs::write(
+            &config_path,
+            "language = \"en\"\n[profiles.work]\nharness = \"claude\"\n[profiles.personal]\nharness = \"opencode\"\n",
+        )
+        .unwrap();
+        let claude_db = state_home.join("saniwalens").join("saniwalens.db");
+        seed_synthetic_store(&claude_db);
+
+        let mut state = test_state(Some(&state_home), Some(&config_home), None);
+        // The server was started with `--language ja`: the flag vote lives in
+        // meta; the file's own default stays what config resolves.
+        state.initial_language = AdvisorLanguage::Ja;
+        state.language_source = LanguageSource::Flag;
+        let token = state.token.to_hex();
+        let t0 = Instant::now();
+
+        // -- Success: one profile set reported by both endpoints. -----------
+        let meta = handle_request_at(&state, &get_req("/api/meta", "", Some(&token)), t0);
+        assert_eq!(meta.status, 200);
+        let meta_json: serde_json::Value = serde_json::from_slice(&meta.body).unwrap();
+        assert_eq!(
+            meta_json["profiles"],
+            serde_json::json!(["personal", "work"])
+        );
+        // The startup vote stays in meta...
+        assert_eq!(meta_json["language"], "ja");
+        assert_eq!(meta_json["language_source"], "flag");
+
+        let config = handle_request_at(&state, &get_req("/api/config", "", Some(&token)), t0);
+        assert_eq!(config.status, 200);
+        let config_json: serde_json::Value = serde_json::from_slice(&config.body).unwrap();
+        let config_profiles: Vec<String> = config_json["profiles"]
+            .as_object()
+            .expect("config profiles object")
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(
+            serde_json::json!(config_profiles),
+            meta_json["profiles"],
+            "both endpoints must report the same profile set"
+        );
+        // ...while config resolves the file alone.
+        assert_eq!(config_json["language"], "en");
+        assert_eq!(config_json["resolved_language"], "en");
+
+        // -- Broken file: meta degrades (with a record); config is strict. --
+        std::fs::write(&config_path, "not [ valid toml").unwrap();
+        let meta_broken = handle_request_at(&state, &get_req("/api/meta", "", Some(&token)), t0);
+        assert_eq!(
+            meta_broken.status, 200,
+            "the dashboard page must load even with a broken config.toml"
+        );
+        let meta_broken_json: serde_json::Value =
+            serde_json::from_slice(&meta_broken.body).unwrap();
+        assert_eq!(meta_broken_json["profiles"], serde_json::json!([]));
+
+        let config_broken =
+            handle_request_at(&state, &get_req("/api/config", "", Some(&token)), t0);
+        assert_eq!(
+            config_broken.status, 500,
+            "the editing surface must not pretend a broken file exists"
+        );
+        let err_json: serde_json::Value = serde_json::from_slice(&config_broken.body).unwrap();
+        assert_eq!(err_json["error"]["code"], "internal_error");
+
+        let record = broken_config_record(&config_path, &anyhow::anyhow!("parse failed"));
+        assert!(
+            record.contains("config.toml") && record.contains("ignoring"),
+            "the record names the file and the degradation: {record}"
         );
     }
 

@@ -93,6 +93,20 @@ pub fn global_root_for(
     }
 }
 
+/// The project roots the boundary adopts: absolute paths that exist as
+/// directories **today**. Store roots are transcript-sourced strings (a
+/// `cwd` line, a storage DB's directory column), so any of them may be
+/// poisoned, stale (a moved-away or deleted project), or garbage; the
+/// boundary's authority is the user's actual environment, not the database's
+/// text. Store-free and env-free on purpose: the filter knows nothing about
+/// where the strings came from, only that adoption requires existence.
+pub(crate) fn adopt_project_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    roots
+        .into_iter()
+        .filter(|root| root.is_absolute() && root.is_dir())
+        .collect()
+}
+
 /// The write boundary for one request: the harness's global root plus every
 /// project root the store knows. Fails when nothing resolves — editing
 /// against an empty boundary would deny every path one by one instead of
@@ -109,14 +123,15 @@ fn allow_roots_for(state: &WebState, harness: Harness) -> Result<apply_core::All
         code: "store_not_found",
         message: format!("no analyzed store found for harness '{}'", harness.label()),
     })?;
-    let mut projects: Vec<PathBuf> = store
-        .session_roots()
-        .map_err(WebError::Internal)?
-        .into_iter()
-        .map(|(root, _project)| root)
-        .filter(|root| !root.is_empty())
-        .map(PathBuf::from)
-        .collect();
+    let mut projects: Vec<PathBuf> = adopt_project_roots(
+        store
+            .session_roots()
+            .map_err(WebError::Internal)?
+            .into_iter()
+            .map(|(root, _project)| root)
+            .map(PathBuf::from)
+            .collect(),
+    );
     projects.sort();
     projects.dedup();
     if global.is_none() && projects.is_empty() {
@@ -1372,12 +1387,19 @@ mod tests {
     }
 
     fn seed_store_with_session(db_path: &Path) {
+        seed_store_with_root(db_path, "/tmp/synthetic-root");
+    }
+
+    /// Seed one session whose `root` is exactly `root` — the string the store
+    /// hands back, so a poisoned fixture can name any text a transcript's
+    /// `cwd` line could carry. Synthetic strings only, never real paths.
+    fn seed_store_with_root(db_path: &Path, root: &str) {
         let mut store = Store::open(db_path, OpenMode::ReadWrite).unwrap();
         let meta = SessionMeta {
             id: "s1".to_string(),
             project: "repo".to_string(),
             slug: "repo".to_string(),
-            root: "/tmp/synthetic-root".to_string(),
+            root: root.to_string(),
             source_path: "/tmp/synthetic.jsonl".to_string(),
             sub_tokens: 0,
             sub_agent_count: 0,
@@ -1614,5 +1636,107 @@ mod tests {
             cmd.starts_with("saniwalens optimize --harness claude"),
             "{cmd}"
         );
+    }
+
+    #[test]
+    fn adopt_project_roots_keeps_only_existing_directories() {
+        // The store's roots are transcript-sourced strings; the boundary only
+        // adopts the ones that name a real directory in this environment.
+        // A moved-away or deleted project root vanishes from the boundary —
+        // that is the intended behavior, pinned here too.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "adopt-roots");
+        let real = scratch.join("real-project");
+        std::fs::create_dir_all(&real).unwrap();
+        let file_root = scratch.join("a-file");
+        std::fs::write(&file_root, "not a directory").unwrap();
+        let adopted = adopt_project_roots(vec![
+            real.clone(),
+            scratch.join("missing-project"),
+            file_root,
+            PathBuf::new(),
+            PathBuf::from("saniwalens-synthetic-relative-root"),
+        ]);
+        assert_eq!(adopted, vec![real]);
+    }
+
+    #[test]
+    fn apply_refuses_targets_under_a_poisoned_store_root() {
+        // One poisoned transcript line must not open a write boundary: the
+        // apply refuses the whole path with `not_allowed` and nothing —
+        // target or backup generation — touches the disk.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "poisoned-apply");
+        let db = scratch.join("store.db");
+        let poisoned = scratch.join("missing-project");
+        seed_store_with_root(&db, &poisoned.display().to_string());
+        let state = briefing_state(&scratch, &db);
+
+        let target = poisoned.join(".claude").join("settings.json");
+        let body = serde_json::to_vec(&serde_json::json!({
+            "items": [{
+                "path": target.display().to_string(),
+                "expected_sha256": sha256_hex(b"before\n"),
+                "new_body": "after\n",
+            }],
+        }))
+        .unwrap();
+        let req = RawRequest {
+            method: Method::Post,
+            path: "/api/optimize/apply",
+            query: "",
+            host: Some("127.0.0.1:4567"),
+            origin: Some("http://127.0.0.1:4567"),
+            token: Some("token"),
+            body: &body,
+            body_too_large: false,
+        };
+        let err = handle_apply(&state, &req).unwrap_err();
+        assert!(matches!(err, WebError::Forbidden("not_allowed")), "{err:?}");
+        assert_eq!(err.status_code(), 403);
+        assert!(
+            !target.exists(),
+            "the poisoned boundary must not be written"
+        );
+        assert!(
+            !scratch.join("state").exists(),
+            "no backup generation may appear for a refused batch"
+        );
+    }
+
+    #[test]
+    fn apply_with_only_poisoned_roots_fails_explicitly() {
+        // Every project root poisoned and no global root resolvable: the
+        // pre-existing explicit `roots_unresolved` 409 must survive the
+        // adoption filter — never an empty boundary that denies one-by-one.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "poisoned-unresolved");
+        let db = scratch.join("store.db");
+        seed_store_with_root(&db, "/tmp/synthetic-missing-root");
+        let mut state = briefing_state(&scratch, &db);
+        // Drop every global source and pin the opencode mapping (which reads
+        // no process env), so the global root cannot resolve.
+        state.default_harness = Harness::Opencode;
+        state.home = None;
+        state.env_roots.config_home = None;
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "items": [{
+                "path": "/tmp/synthetic-missing-root/.opencode/AGENTS.md",
+                "expected_sha256": sha256_hex(b"before\n"),
+                "new_body": "after\n",
+            }],
+        }))
+        .unwrap();
+        let req = RawRequest {
+            method: Method::Post,
+            path: "/api/optimize/apply",
+            query: "",
+            host: Some("127.0.0.1:4567"),
+            origin: Some("http://127.0.0.1:4567"),
+            token: Some("token"),
+            body: &body,
+            body_too_large: false,
+        };
+        let err = handle_apply(&state, &req).unwrap_err();
+        assert_eq!(err.status_code(), 409, "{err:?}");
+        assert_eq!(err.error_code(), "roots_unresolved");
     }
 }

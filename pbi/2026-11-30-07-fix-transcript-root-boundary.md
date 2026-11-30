@@ -28,20 +28,22 @@ Scenario: 境界が空のときは今までどおり明示的に失敗する
 ```
 
 ## 受け入れ基準
-- [ ] `allow_roots_for` が採用する project root は、実在するディレクトリに限定される(存在しない root は棄却)
-- [ ] root を briefing に載せる箇所は、excerpt と同じ単一行化+文字数上限を通る
-- [ ] 毒入 transcript フィクスチャ(合成データのみ)で、root 外の `.claude/**` への apply が拒否される
-- [ ] 既存の正規フロー(実在する project root での plan→apply)は壊れない
-- [ ] `docs/specs/web.md` の書き込み境界節に、root の採用条件が追記されている
+- [x] `allow_roots_for` が採用する project root は、実在するディレクトリに限定される(存在しない root は棄却) — `adopt_project_roots`(`src/web/optimize.rs`):絶対パスかつ `is_dir` のみ採用。単体テスト `adopt_project_roots_keeps_only_existing_directories`(実在/不在/ファイル/空/相対)
+- [x] root を briefing に載せる箇所は、excerpt と同じ単一行化+文字数上限を通る — `single_line_capped`(`src/core/optimize.rs`)を excerpt・root で共用。テスト `a_poisoned_root_cannot_add_a_line_to_the_briefing` / `an_overlong_root_is_capped_and_a_blank_root_drops_the_suffix`
+- [x] 毒入 transcript フィクスチャ(合成データのみ)で、root 外の `.claude/**` への apply が拒否される — 統合テスト `apply_refuses_targets_under_a_poisoned_store_root`(403 `not_allowed`、ディスク無変更・バックアップ生成なし)
+- [x] 既存の正規フロー(実在する project root での plan→apply)は壊れない — `cargo test` 1381 件全 Green(`tests/web_optimize_api.rs` の実在 root E2E を含む)
+- [x] `docs/specs/web.md` の書き込み境界節に、root の採用条件が追記されている — root 採用条件・`roots_unresolved` 409 維持・briefing 単一行契約を追記
 
 ## テスト戦略(t_wadaスタイル)
 
 ### E2Eテスト
 - 毒入 transcript を取り込んだストアで、画面から plan→apply を試みると root 外は拒否される(境界の見え方の確認)
+  → 統合テスト層でカバー(`src/web/optimize.rs` の handler 直呼び + 既存 HTTP E2E の実在 root 回帰)
 
 ### 統合テスト
-- `handle_apply` に毒入 root のストアを渡すと `not_allowed`、ディスクは無変更
-- briefing 生成で、root 由来の改行が 1 行化されている
+- `handle_apply` に毒入 root のストアを渡すと `not_allowed`、ディスクは無変更 — `apply_refuses_targets_under_a_poisoned_store_root`
+- briefing 生成で、root 由来の改行が 1 行化されている — `a_poisoned_root_cannot_add_a_line_to_the_briefing`
+- 追加: 全 root 毒入+global 未解決 → 既存どおり 409 `roots_unresolved`(`apply_with_only_poisoned_roots_fails_explicitly`)
 
 ### 単体テスト
 - root の採用フィルタ: 実在する / しない / 空文字 / 相対
@@ -84,8 +86,8 @@ grep -n "format!(\" (root: " src/core/optimize.rs
 - フィルタで root を落とすと `roots_unresolved` に到達し得る。既存の 409 応答を壊さないこと
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 統合・単体テストが追加され、既存 1037+ テストと共存
+- [x] 全 BDD シナリオが自動テストとして実装されパスする
+- [x] 統合・単体テストが追加され、既存 1037+ テストと共存(lib 1068 + 統合 48 系全 Green)
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/web.md` 更新済み
+- [x] リファクタリング完了(グリーン後) — `render_example` の単一行化を `single_line_capped` として切り出し、root 表示と共用
+- [x] `docs/specs/web.md` 更新済み

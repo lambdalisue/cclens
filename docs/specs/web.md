@@ -582,8 +582,21 @@ body).
   is finalized here: `claude` → `$CLAUDE_CONFIG_DIR` else `~/.claude`,
   `opencode` → `$XDG_CONFIG_HOME/opencode` else `~/.config/opencode`,
   `kilocode` → `$XDG_CONFIG_HOME/kilo` else `~/.config/kilo`, plus the
-  store's known project roots ― pinned by `tests/web_optimize_api.rs`
-  (stub-subprocess E2E through the real `HeadlessRun`, synthetic fixtures).
+  store's known project roots. The boundary's authority is the user's
+  actual environment, never the database's text: a project root is adopted
+  only when it is an absolute path that exists as a directory today
+  (`adopt_project_roots`, a store-free filter), so a poisoned transcript
+  `cwd` opens nothing and a moved-away or deleted project root drops out
+  of the boundary by design; when nothing resolves at all, the pre-existing
+  `roots_unresolved` `409` still fails the request explicitly instead of
+  an empty boundary denying every path. A root reaches the briefing only
+  through the same single-line contract as excerpts (`single_line_capped`:
+  whitespace runs collapse to one space, capped at `EXAMPLE_EXCERPT_CHARS`
+  with an ellipsis), so a poisoned root can add neither a line nor a
+  heading that would read as advisor instruction. Pinned by
+  `tests/web_optimize_api.rs`
+  (stub-subprocess E2E through the real `HeadlessRun`, synthetic fixtures)
+  and by unit/integration tests in `src/web/optimize.rs`.
   The browser surface on top of those endpoints (Task 4) is the Optimize tab
   (`src/web/assets/optimize.js`, rendered through `src/web/assets/views_extra.js`
   with state and SSE streaming in `src/web/assets/app.js`): health cards and

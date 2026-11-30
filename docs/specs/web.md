@@ -385,17 +385,23 @@ DNS rebinding) and local argv snooping:
   Dictionary coverage (`workflow.*` in en/ja) and the module's DOM-security
   invariants are pinned in `src/web/assets.rs`; the live run, frozen guard,
   and cross-tab locator by `e2e/tests/08-workflow-guide.spec.ts`.
-- **CLI command quoting (`src/web/assets/views.js`)**: The clipboard is the
-  one route a rendered command takes into the user's shell, so every value
-  the UI interpolates into a copyable command must survive a paste. One
-  pure helper (`shellQuoteArg`) owns the rule, mirroring the server's
-  `shell_quote` (`src/web/optimize.rs`): a non-empty run of ASCII
-  alphanumerics and `_-./:` stays bare; anything else goes out in single
-  quotes with inner quotes doubled (`'\''`), so the shell peels the quoting
-  back off and one intact argument reaches the command. Every
-  project-scoped command builder (health story cards, explain panel) routes
-  its `--scope project:…` value through the helper. Pinned by
-  `tests/web_asset_contracts.rs`.
+- **CLI command quoting (`src/web/assets/views.js`, `src/web/optimize.rs`)**:
+  The clipboard is the one route a rendered command takes into the user's
+  shell, so every value interpolated into a copyable command must survive a
+  paste. One rule owns the quoting on each side, mirrored: the client's pure
+  helper (`shellQuoteArg`) and the server's `shell_quote` agree — a
+  non-empty run of ASCII alphanumerics and `_-./:` stays bare; anything else
+  goes out in single quotes with inner quotes doubled (`'\''`), so the
+  shell peels the quoting back off and one intact argument reaches the
+  command. Every project-scoped command builder (health story cards, the
+  explain panel) routes its `--scope project:…` value through the client
+  helper, and the server's repro command (`cli_command`) routes `--scope`
+  through `shell_quote` exactly like `--directive` — a transcript-sourced
+  project slug may carry shell metacharacters, and the whole `project:…`
+  label is quoted, so both sides emit the same command for the same input.
+  Pinned by `tests/web_asset_contracts.rs` (client) and the
+  `cli_command` quoting unit/integration tests in `src/web/optimize.rs` /
+  `tests/web_optimize_api.rs` (server).
 - **Export (`src/web/assets/export.js`)**:
   - **SQL results**: Download query results as RFC 4180 CSV (CRLF rows, with
     spreadsheet formula-injection neutralization prefixing leading `=`, `+`,

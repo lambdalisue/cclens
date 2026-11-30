@@ -637,6 +637,87 @@ fn interactive_plan_is_409_with_reason_and_alternatives() {
 }
 
 #[test]
+fn briefing_cli_command_quotes_a_metachar_scope() {
+    // The clipboard is the one route a rendered command takes into the
+    // user's shell: a transcript-sourced project slug may carry shell
+    // metacharacters, so the server's repro command quotes the scope the
+    // same way it quotes the directives — and leaves a plain slug bare.
+    let dir = ScratchDir::new("saniwalens-web-opt", "briefing-scope-quote");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(handle.addr(), &launch_url);
+
+    let resp = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/briefing",
+        &serde_json::json!({ "harness": "opencode", "scope": "project:x;y" }),
+    );
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let cmd = resp.json()["cli_command"].as_str().unwrap().to_string();
+    assert!(
+        cmd.contains("--scope 'project:x;y'"),
+        "a metachar scope must be single-quoted: {cmd}"
+    );
+
+    let plain = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/briefing",
+        &serde_json::json!({ "harness": "opencode", "scope": "project:my-repo" }),
+    );
+    assert_eq!(plain.status, 200);
+    let plain_cmd = plain.json()["cli_command"].as_str().unwrap().to_string();
+    assert!(
+        plain_cmd.contains("--scope project:my-repo"),
+        "a plain scope stays bare: {plain_cmd}"
+    );
+    assert!(!plain_cmd.contains('\''), "no stray quotes: {plain_cmd}");
+
+    handle.shutdown();
+}
+
+#[test]
+fn interactive_refusal_quotes_a_metachar_scope_in_its_alternatives() {
+    // The 409's CLI alternative is the same paste-safe command, so the
+    // interactive route quotes the scope through the same rule.
+    let dir = ScratchDir::new("saniwalens-web-opt", "interactive-scope-quote");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project_as(&db, &project, "claude");
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Claude), 0).unwrap();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(handle.addr(), &launch_url);
+
+    let resp = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/plan",
+        &serde_json::json!({ "harness": "claude", "scope": "project:x;y" }),
+    );
+    assert_eq!(resp.status, 409, "{}", String::from_utf8_lossy(&resp.body));
+    let cmd = resp.json()["alternatives"]["cli_command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        cmd.contains("--scope 'project:x;y'"),
+        "the alternative command must quote the scope: {cmd}"
+    );
+
+    handle.shutdown();
+}
+
+#[test]
 fn frozen_rejects_plan_apply_rollback_but_allows_briefing() {
     let dir = ScratchDir::new("saniwalens-web-opt", "frozen");
     let project = dir.join("work").join("repo");

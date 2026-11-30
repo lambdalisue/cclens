@@ -28,10 +28,10 @@ Scenario: 単純な値は引用なしで読みやすいまま
 ```
 
 ## 受け入れ基準
-- [ ] サーバ側: `cli_command` が scope を `shell_quote` 経由で連結する(directive と同じ経路)(本変更はクライアント側ファイルの所有範囲のみのため未実施。src/web/optimize.rs の `cli_command` は `--scope {scope_label}` を無引用のまま連結している。後続で統一すること)
+- [x] サーバ側: `cli_command` が scope を `shell_quote` 経由で連結する(directive と同じ経路)(実施済み: `--scope` を `shell_quote(scope_label)` に統一し、ラベル全体(`project:` 接頭辞込み)をクライアントの `shellQuoteArg(`project:…`)` と同一規約で引用。単体テスト cli_command_quotes_the_scope_like_the_directives と統合テスト briefing_cli_command_quotes_a_metachar_scope・interactive_refusal_quotes_a_metachar_scope_in_its_alternatives で固定)
 - [x] クライアント側: `views.js` が組み立てる `--scope project:…` も同じ引用規約を通る(health カード 2 箇所と explain パネル 1 箇所を `shellQuoteArg(\`project:…\`)` 経由に変更。tests/web_asset_contracts.rs で固定)
 - [x] 引用ヘルパは JS 側でも 1 箇所に置き、3 つの組み立て箇所から使われる(`shellQuoteArg` を views.js に 1 定義。サーバの `shell_quote` と同じ規約: ascii alphanumeric と `_-./:` の非空なら裸、それ以外は単一引用符+`'\''` エスケープ)
-- [x] 生成コマンドの「全引数が貼り付け安全」を、サーバ/クライアント両方で固定するテスト(クライアント側は tests/web_asset_contracts.rs の契約テスト+node による挙動検証で固定。サーバ側の `shell_quote` は既存の briefing パリティテスト(tests/web_optimize_api.rs)が --directive 経由で実行を担保。scope の無引用連結はサーバ側未達のため含まれない)
+- [x] 生成コマンドの「全引数が貼り付け安全」を、サーバ/クライアント両方で固定するテスト(クライアント側は tests/web_asset_contracts.rs の契約テスト+node による挙動検証で固定。サーバ側は scope 経由の単体テスト(cli_command_quotes_the_scope_like_the_directives)と briefing/interactive 409 の統合テスト、--directive 経由の既存 briefing テストで担保)
 - [x] `docs/specs/web.md` の cli_command 節に引用規約を追記(cli_command 専用の節は存在しないため、Frontend Architecture 節に CLI command quoting を追加)
 
 ## テスト戦略(t_wadaスタイル)
@@ -86,7 +86,7 @@ grep -n "scope project:" src/web/assets/views.js
 
 ## Definition of Done
 - [x] 全 BDD シナリオが自動テストとして実装されパスする(引用ヘルパ 1 定義/3 組み立て箇所の通過/無引用連結の不在を tests/web_asset_contracts.rs で固定し、挙動は node 検証で確認)
-- [x] サーバ・クライアント両方の引用テストが緑(クライアント側は契約テスト+node 検証が緑。サーバ側は本変更の担当範囲外だが既存テストが緑のまま)
+- [x] サーバ・クライアント両方の引用テストが緑(クライアント側は契約テスト+node 検証が緑。サーバ側は scope 経由の単体テストと統合テストが緑、既存テストも回帰なし)
 - [ ] コードレビュー完了(GitHub PR approve)
 - [x] リファクタリング完了(グリーン後)(安全文字集合を定数 SHELL_SAFE に列挙し、エスケープは 1 行の split/join に集約)
 - [x] `docs/specs/web.md` 更新済み

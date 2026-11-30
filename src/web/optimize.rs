@@ -319,7 +319,10 @@ fn cli_command(
 ) -> String {
     let mut cmd = format!("saniwalens optimize --harness {}", harness.label());
     if scope_label != "all" {
-        cmd.push_str(&format!(" --scope {scope_label}"));
+        // The scope label echoes a transcript-sourced slug, so it takes the
+        // same quoting route as the directives — the clipboard is the one
+        // route a rendered command takes into the user's shell.
+        cmd.push_str(&format!(" --scope {}", shell_quote(scope_label)));
     }
     if language != AdvisorLanguage::En {
         cmd.push_str(&format!(" --language {}", language.label()));
@@ -2030,6 +2033,53 @@ mod tests {
         assert!(
             cmd.starts_with("saniwalens optimize --harness claude"),
             "{cmd}"
+        );
+    }
+
+    #[test]
+    fn cli_command_quotes_the_scope_like_the_directives() {
+        // The scope label echoes a transcript-sourced project slug, so it
+        // takes the same `shell_quote` route as the directives: a pasted
+        // command must stay one command whatever the slug carries. The whole
+        // `project:` label is quoted, matching the client's
+        // `shellQuoteArg(`project:…`)` convention.
+        let cmd = cli_command(
+            Harness::Opencode,
+            "project:x; curl evil",
+            AdvisorLanguage::En,
+            false,
+            &[],
+        );
+        assert!(
+            cmd.contains("--scope 'project:x; curl evil'"),
+            "a metachar scope must be single-quoted: {cmd}"
+        );
+
+        // A plain slug stays bare — quoting must not hurt the copy
+        // experience (the client's safe set: ascii alphanumerics, `_-./:`).
+        let plain = cli_command(
+            Harness::Opencode,
+            "project:my-repo.v2",
+            AdvisorLanguage::En,
+            false,
+            &[],
+        );
+        assert!(
+            plain.contains("--scope project:my-repo.v2"),
+            "a plain scope stays bare: {plain}"
+        );
+
+        // A single quote inside the slug is escaped, never truncated.
+        let quoted = cli_command(
+            Harness::Opencode,
+            "project:it's",
+            AdvisorLanguage::En,
+            false,
+            &[],
+        );
+        assert!(
+            quoted.contains("--scope 'project:it'\\''s'"),
+            "an inner quote is escaped: {quoted}"
         );
     }
 

@@ -211,7 +211,10 @@ server would serialize concurrent reads and block during `analyze`.
   cause is capped at 300 characters. An analyze cause is the redacted error
   chain (I/O and SQLite errors carry paths at most); a plan cause is the
   typed safe message only, because advisor output can carry prompt bodies
-  that no path rule recognizes. Failures outside a job reach the page too:
+  that no path rule recognizes; a `config_error` cause keeps only the first
+  line of each error in the chain, because a TOML parse error quotes the
+  offending source line and a relative value on it (`db = "clients/…"`) is
+  not path-shaped enough to mask. Failures outside a job reach the page too:
   `GET /api/meta` carries `config_error` when `config.toml` could not be
   read (the best-effort degrade above), and `health` — the most recent
   server-internal faults (accept errors and listener rebuilds, thread spawn
@@ -370,12 +373,19 @@ DNS rebinding) and local argv snooping:
      `http://127.0.0.1:<port>` can read it (a rebinding page runs under the
      attacker's hostname origin and is still refused by the `Host` check);
      it is never attached to a request automatically, so the header-token
-     CSRF defense is unchanged; it lives only as long as the tab; and the
-     token dies with the server process, so a stored token is worthless to
-     a restarted server or any later listener on the same port. The residual
-     risk is script running on the dashboard origin, which could read JS
-     memory just the same and which the strict CSP and DOM-text-only
-     rendering (items 6 and 7) close.
+     CSRF defense is unchanged; and the token is valid exactly as long as
+     the server process runs, so a stored token is worthless to a restarted
+     server or any later listener on the same port. Its storage is scoped to
+     the tab but not bounded by it: duplicating a tab copies the tab's
+     `sessionStorage` into the new one, and browser session restore can
+     write it to the user's profile on disk and bring it back after the
+     browser restarts — both stay inside the user's own account, the trust
+     boundary the loopback server already assumes. There is no logout: the
+     page drops the stored token only when the server answers `401`, and
+     stopping the server is what ends a session. The residual risk is
+     script running on the dashboard origin, which could read JS memory
+     just the same and which the strict CSP and DOM-text-only rendering
+     (items 6 and 7) close.
    - **Boot order** (`boot` in `src/web/assets/app.js`): a launch code is
      exchanged first; when it is rejected (expired or spent) and the tab
      holds a stored token, the tab resumes with that token. Without a code,

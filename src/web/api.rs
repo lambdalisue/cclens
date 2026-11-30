@@ -303,13 +303,23 @@ fn read_profiles_best_effort(state: &WebState) -> (Vec<String>, Option<Failure>)
             eprintln!("{}", broken_config_record(&path, &err));
             let failure = Failure::new(
                 FailureCategory::ConfigInvalid,
-                &format!("{err:#}"),
+                &config_error_headline(&err),
                 None,
                 state.home.as_deref().or(home_dir()),
             );
             (Vec::new(), Some(failure))
         }
     }
+}
+
+/// The first line of each error in the chain: a TOML parse error quotes the
+/// offending source line after its headline, and a value on that line (a
+/// relative `db` path, a profile name) is not path-shaped enough to mask.
+fn config_error_headline(err: &anyhow::Error) -> String {
+    err.chain()
+        .filter_map(|cause| cause.to_string().lines().next().map(str::to_string))
+        .collect::<Vec<_>>()
+        .join(": ")
 }
 
 /// The stderr record for a `config.toml` that cannot be read or parsed when
@@ -1938,6 +1948,39 @@ mod tests {
             handle_request_at(&state, &get_req("/api/unknown", "", Some(&token)), t0).status,
             404
         );
+    }
+
+    /// A parse error quotes the offending source line, and a relative path
+    /// on it (`db = "clients/acme.db"`) is not path-shaped enough to mask:
+    /// the page gets the error's headline only, never the source snippet.
+    #[test]
+    fn meta_config_error_cause_never_echoes_the_config_source() {
+        let dir = ScratchDir::new("saniwalens-web", "meta-config-snippet");
+        let state_home = dir.join("state");
+        let config_home = dir.join("config");
+        let config_dir = config_home.join("saniwalens");
+        std::fs::create_dir_all(state_home.join("saniwalens")).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "db = \"clients/acme.db\" trailing\n",
+        )
+        .unwrap();
+        let state = test_state(Some(&state_home), Some(&config_home), None);
+        let token = state.token.to_hex();
+
+        let meta = handle_request_at(
+            &state,
+            &get_req("/api/meta", "", Some(&token)),
+            Instant::now(),
+        );
+        let json: serde_json::Value = serde_json::from_slice(&meta.body).unwrap();
+        let cause = json["config_error"]["cause"]
+            .as_str()
+            .expect("config_error");
+        assert!(!cause.contains("acme"), "{cause}");
+        assert!(!cause.contains('\n'), "{cause}");
+        assert!(cause.contains("line 1"), "the headline survives: {cause}");
     }
 
     /// PBI 2026-11-30-23: `/api/meta` and `/api/config` read the same

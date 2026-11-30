@@ -569,6 +569,16 @@ body).
   like the event replay history);
   saving `plans/plan-<job_id>.md` (`0600`) for
   `GET /api/optimize/plans/:job_id` (strict-parse result with line diffs);
+  the advisor is taught the contract itself: headless instructions embed the
+  exact block shape (`PLAN_BLOCK_EXAMPLE` in `core/optimize_apply.rs`) and
+  demand it as plain text in the final message (a headless run captures text
+  parts only, so tool calls alone leave nothing), with further exploration
+  capped because the briefing already carries the analysis; a
+  prompt-example-to-`parse_plan` contract test pins the two sides together,
+  the example's placeholder path names nothing real so a verbatim echo can
+  never be applied, near-miss headers (`### Change`, stray spacing)
+  quarantine instead of vanishing, and no unconsumed fixed wording travels
+  in the prompt;
   interactive harnesses get `409` with the CLI alternative;
   `POST /api/optimize/apply` / `rollback` map the transaction errors to
   `403` (allowlist) / `409` (checksum drift, frozen, external edit) and name

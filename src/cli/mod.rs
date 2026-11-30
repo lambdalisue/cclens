@@ -779,12 +779,26 @@ pub(crate) fn run_analyze(
     projects: Option<PathBuf>,
     db: &Path,
 ) -> Result<AnalyzeStats> {
+    run_analyze_with_progress(harness, projects, db, &crate::core::progress::NoProgress)
+}
+
+/// [`run_analyze`] reporting its stages to `progress` (the Web worker's
+/// digest); the guard runs inside the prepare stage.
+pub fn run_analyze_with_progress(
+    harness: &Harness,
+    projects: Option<PathBuf>,
+    db: &Path,
+    progress: &dyn crate::core::progress::ProgressSink,
+) -> Result<AnalyzeStats> {
+    progress.report(crate::core::progress::ProgressUpdate::stage(
+        crate::core::progress::Stage::Prepare,
+    ));
     guard_harness(
         &Store::open(db, OpenMode::ReadWrite).context("open store")?,
         harness,
         db,
     )?;
-    harness.analyze(projects, db)
+    harness.analyze_with_progress(projects, db, progress)
 }
 
 /// Warn when a report knows a subagent total but not its per-agent split.

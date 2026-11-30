@@ -59,6 +59,11 @@ test("plan run streams advisor activity into a live tail", async ({ page }) => {
     await expect(tail).toBeVisible({ timeout: 30000 });
     await expect(tail).toContainText("→ read", { timeout: 30000 });
     await expect(tail).toContainText("→ shell", { timeout: 30000 });
+    // The advisor then goes quiet; heartbeats keep the digest line naming
+    // the stage while the tool tail stays put.
+    await expect(page.locator(".plan-digest")).toContainText("advisor running", {
+      timeout: 30000,
+    });
     await page.getByRole("button", { name: "Stop waiting" }).click();
   } finally {
     await stopWeb(srv);

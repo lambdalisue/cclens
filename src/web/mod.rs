@@ -23,6 +23,7 @@ pub mod http;
 pub mod jobs;
 pub mod optimize;
 pub mod optimize_transact;
+pub mod progress;
 pub mod query;
 pub mod server;
 

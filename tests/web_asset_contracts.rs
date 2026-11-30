@@ -468,3 +468,43 @@ fn the_directive_editor_ignores_the_ime_confirm_enter() {
         "the tracked flag must clear one frame late (the commit keydown can land after compositionend)"
     );
 }
+
+// ---- the progress digest: structured frames, localized copy, no tail noise ----
+
+/// Job `progress` frames are structured (stage, counts, heartbeat): the
+/// browser renders them through one formatter with localized copy, the
+/// analyze band shows the digest and the finished run's counts, and a
+/// heartbeat never extends the plan's tool tail.
+#[test]
+fn the_progress_digest_renders_through_one_formatter_and_skips_heartbeats_in_the_tail() {
+    let opt = asset("/assets/optimize.js");
+    let app = asset("/assets/app.js");
+    let workflow = asset("/assets/workflow.js");
+
+    assert_eq!(
+        opt.matches("export function formatProgressDigest").count(),
+        1,
+        "the digest line must be defined exactly once"
+    );
+    assert!(
+        opt.contains("progress.stage_${digest.stage}"),
+        "stage copy must come from the i18n catalog keyed by the wire stage"
+    );
+    assert!(
+        workflow.contains("formatProgressDigest(") && workflow.contains("\"workflow-progress"),
+        "the analyze band must render the digest line"
+    );
+    assert!(
+        workflow.contains("\"workflow.summary\""),
+        "the finished run must show its counts summary"
+    );
+    let consumer = between(
+        app.as_str(),
+        "onEvent: (frame) => {",
+        "if (planStreamController === controller)",
+    );
+    assert!(
+        consumer.contains("!data.heartbeat") && consumer.contains("data.detail"),
+        "only a non-heartbeat frame with a tool marker may extend the live tail"
+    );
+}

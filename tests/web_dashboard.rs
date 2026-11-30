@@ -1537,7 +1537,7 @@ fn gated_analyze_hook(
     // then sleeps. The signal removes the spawn race: once received, the job
     // is guaranteed in-flight for the whole sleep window.
     let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
-    let hook: AnalyzeHook = std::sync::Arc::new(move |_, _, _| {
+    let hook: AnalyzeHook = std::sync::Arc::new(move |_, _, _, _| {
         let _ = started_tx.send(());
         std::thread::sleep(Duration::from_millis(millis));
         Ok(stats)
@@ -1574,7 +1574,7 @@ fn integration_config_db_never_leaks_into_a_switched_harness_analyze() {
 
     // Mimics `cli::run_analyze`: opens whichever path the resolution handed
     // over with ReadWrite, so the test observes the resolved path itself.
-    let hook: AnalyzeHook = Arc::new(|_, _, db: &Path| {
+    let hook: AnalyzeHook = Arc::new(|_, _, db: &Path, _| {
         Store::open(db, OpenMode::ReadWrite)?;
         Ok(AnalyzeStats {
             sessions: 0,
@@ -1637,7 +1637,7 @@ fn integration_config_db_never_leaks_into_a_switched_harness_plan() {
     let config_db = dir.join("claude-from-config.db");
     seed_empty_store_as(&config_db, "claude");
 
-    let hook: AnalyzeHook = Arc::new(|_, _, _| {
+    let hook: AnalyzeHook = Arc::new(|_, _, _, _| {
         Ok(AnalyzeStats {
             sessions: 0,
             skipped: 0,
@@ -2034,7 +2034,7 @@ fn integration_analyze_worker_panic_still_delivers_error_terminal() {
     let db = dir.join("store.db");
     seed_synthetic_store(&db);
 
-    let hook: AnalyzeHook = Arc::new(|_, _, _| -> Result<AnalyzeStats, anyhow::Error> {
+    let hook: AnalyzeHook = Arc::new(|_, _, _, _| -> Result<AnalyzeStats, anyhow::Error> {
         panic!("synthetic analyze panic");
     });
     let config = synthetic_config_with_analyze(&dir, Some(db), false, hook);
@@ -2112,7 +2112,7 @@ fn integration_running_job_survives_thirty_two_completed_evictions() {
     // `Receiver` is not `Sync`; the per-harness exclusion means only one
     // claude worker ever locks it, so the mutex never contends.
     let go_rx = std::sync::Mutex::new(go_rx);
-    let hook: AnalyzeHook = Arc::new(move |harness: &Harness, _: Option<PathBuf>, _: &Path| {
+    let hook: AnalyzeHook = Arc::new(move |harness: &Harness, _: Option<PathBuf>, _: &Path, _| {
         if armed_for_hook.load(std::sync::atomic::Ordering::SeqCst)
             && matches!(harness, Harness::Claude)
         {
@@ -2640,6 +2640,159 @@ fn integration_optimize_asset_served_with_safe_ui_contract() {
     assert_eq!(i18n.status, 200);
     let dict = String::from_utf8(i18n.body.clone()).expect("i18n.js is UTF-8");
     assert!(dict.contains("\"nav.optimize\""), "optimize nav tab key");
+
+    handle.shutdown();
+}
+
+/// Split SSE chunks into `(event, data)` frames in stream order.
+fn sse_frames(chunks: &[Vec<u8>]) -> Vec<(String, serde_json::Value)> {
+    let text: String = chunks
+        .iter()
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect();
+    text.split("\n\n")
+        .filter_map(|frame| {
+            let mut event = None;
+            let mut data = None;
+            for line in frame.lines() {
+                if let Some(name) = line.strip_prefix("event: ") {
+                    event = Some(name.trim().to_string());
+                } else if let Some(payload) = line.strip_prefix("data: ") {
+                    data = serde_json::from_str(payload.trim()).ok();
+                }
+            }
+            Some((event?, data?))
+        })
+        .collect()
+}
+
+fn wait_done(handle: &ServerHandle, job_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while handle.state().jobs.is_done(job_id) != Some(true) {
+        assert!(Instant::now() < deadline, "job {job_id} never finished");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// The analyze job streams `started → progress* → done`, and its progress
+/// frames carry the stages and counts the pipeline reported.
+#[test]
+fn integration_analyze_streams_stage_progress_between_started_and_done() {
+    use saniwalens::core::progress::{ProgressUpdate, Stage};
+    let dir = ScratchDir::new("saniwalens-web-int", "analyze-progress-order");
+    let db = dir.join("store.db");
+    seed_synthetic_store(&db);
+
+    let hook: AnalyzeHook = Arc::new(|_, _, _, progress| {
+        for done in 0..=3 {
+            progress.report(ProgressUpdate::counted(Stage::Read, done, 3));
+        }
+        progress.report(ProgressUpdate::stage(Stage::Surfaces));
+        progress.report(ProgressUpdate::stage(Stage::Store));
+        Ok(AnalyzeStats {
+            sessions: 3,
+            skipped: 0,
+            spans_total: 7,
+            surface_count: 2,
+            denials: 0,
+        })
+    });
+    let config = synthetic_config_with_analyze(&dir, Some(db), false, hook);
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let resp = post_analyze(addr, &token, b"{}");
+    assert_eq!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+    let job_id = resp.json()["job_id"].as_str().expect("job_id").to_string();
+    wait_done(&handle, &job_id);
+
+    let mut sse = open_sse(addr, &token, &job_id);
+    let frames = sse_frames(&read_sse_chunks(&mut sse));
+    let names: Vec<&str> = frames.iter().map(|(event, _)| event.as_str()).collect();
+    assert_eq!(names.first(), Some(&"started"), "{names:?}");
+    assert_eq!(names.last(), Some(&"done"), "{names:?}");
+    assert!(
+        names[1..names.len() - 1]
+            .iter()
+            .all(|name| *name == "progress"),
+        "{names:?}"
+    );
+    let stages: Vec<&str> = frames
+        .iter()
+        .filter(|(event, _)| event == "progress")
+        .filter_map(|(_, data)| data["stage"].as_str())
+        .collect();
+    assert_eq!(stages.first(), Some(&"read"), "{stages:?}");
+    assert!(stages.contains(&"surfaces"), "{stages:?}");
+    assert_eq!(stages.last(), Some(&"store"), "{stages:?}");
+    let read = frames
+        .iter()
+        .find(|(_, data)| data["stage"] == "read")
+        .expect("a read frame");
+    assert_eq!(read.1["total"], 3);
+    let done = &frames.last().unwrap().1;
+    assert_eq!(done["stats"]["sessions"], 3);
+    assert_eq!(done["stats"]["spans_total"], 7);
+    assert_eq!(done["stats"]["surface_count"], 2);
+
+    handle.shutdown();
+}
+
+/// A stage that reports nothing for over 2s still streams heartbeat
+/// `progress` frames, restating the stage, while the job runs; none of them
+/// stay in the replay history.
+#[test]
+fn integration_a_slow_analyze_stage_streams_heartbeats() {
+    use saniwalens::core::progress::{ProgressUpdate, Stage};
+    let dir = ScratchDir::new("saniwalens-web-int", "analyze-heartbeat");
+    let db = dir.join("store.db");
+    seed_synthetic_store(&db);
+
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let entered_tx = std::sync::Mutex::new(entered_tx);
+    let hook: AnalyzeHook = Arc::new(move |_, _, _, progress| {
+        progress.report(ProgressUpdate::stage(Stage::Store));
+        let _ = entered_tx.lock().unwrap().send(());
+        std::thread::sleep(Duration::from_millis(2600));
+        Ok(AnalyzeStats {
+            sessions: 0,
+            skipped: 0,
+            spans_total: 0,
+            surface_count: 0,
+            denials: 0,
+        })
+    });
+    let config = synthetic_config_with_analyze(&dir, Some(db), false, hook);
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let resp = post_analyze(addr, &token, b"{}");
+    assert_eq!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+    let job_id = resp.json()["job_id"].as_str().expect("job_id").to_string();
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the worker entered the slow stage");
+    let mut sse = open_sse(addr, &token, &job_id);
+    let frames = sse_frames(&read_sse_chunks(&mut sse));
+    let beats: Vec<&serde_json::Value> = frames
+        .iter()
+        .filter(|(event, data)| event == "progress" && data["heartbeat"] == true)
+        .map(|(_, data)| data)
+        .collect();
+    assert!(!beats.is_empty(), "no heartbeat in {frames:?}");
+    assert!(beats.iter().all(|beat| beat["stage"] == "store"));
+    assert!(beats[0]["elapsed_ms"].as_u64().unwrap() >= 2000);
+
+    let mut replay = open_sse(addr, &token, &job_id);
+    let replayed = sse_frames(&read_sse_chunks(&mut replay));
+    assert!(
+        replayed.iter().all(|(_, data)| data["heartbeat"] != true),
+        "heartbeats leaked into the replay history: {replayed:?}"
+    );
 
     handle.shutdown();
 }

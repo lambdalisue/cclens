@@ -1160,16 +1160,23 @@ const actions = {
         signal: controller.signal,
         onEvent: (frame) => {
           if (isCurrentPlanJob(opt.plan, jobId) && opt.plan.status === "running") {
-            opt.plan.events += 1;
             opt.plan.elapsedMs = Date.now() - startedAt;
-            const text = frame && frame.data && typeof frame.data.text === "string" ? frame.data.text : "";
-            if (frame && frame.event === "progress" && text) {
-              // The pure helper owns the run-length compression, the raw
-              // tail, and the cap — same paths in, summarized tail out.
-              opt.plan.liveLog = pushProgressLine(
-                Array.isArray(opt.plan.liveLog) ? opt.plan.liveLog : [],
-                text,
-              );
+            const data = (frame && frame.data) || {};
+            if (frame && frame.event === "progress") {
+              opt.plan.digest = { ...data, receivedAt: Date.now() };
+              if (data.stage === "advisor" && Number.isFinite(data.done)) {
+                opt.plan.events = data.done;
+              }
+              // Heartbeats restate the stage and carry no new tool marker,
+              // so only a frame with a `detail` extends the live tail. The
+              // pure helper owns the run-length compression, the raw tail,
+              // and the cap.
+              if (!data.heartbeat && typeof data.detail === "string" && data.detail) {
+                opt.plan.liveLog = pushProgressLine(
+                  Array.isArray(opt.plan.liveLog) ? opt.plan.liveLog : [],
+                  data.detail,
+                );
+              }
             }
             rerender();
           }

@@ -23,6 +23,7 @@ use crate::adapter::transcript::{
     parse_session, parse_subagent_sidecar, session_cwd, subagent_id_from_file_name,
     subagent_prompt_id, subagent_sidecar_path, subagents_dir,
 };
+use crate::core::progress::ProgressSink;
 use crate::core::span::{DEFAULT_IDLE_GAP_MS, SessionStart, extract_spans, session_start};
 use crate::core::subagent::{SubagentRun, link_runs};
 use crate::core::usage::{attribute_subagents, extract_usage_events, output_tokens};
@@ -244,7 +245,11 @@ fn warn_skipped_invalid_utf8_lines(path: &Path, skipped: usize) {
     }
 }
 
-pub fn analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
+pub fn analyze(
+    projects: Option<PathBuf>,
+    db: &Path,
+    progress: &dyn ProgressSink,
+) -> Result<AnalyzeStats> {
     let projects = projects.map(Ok).unwrap_or_else(default_projects_dir)?;
     let config_dir = claude_home()?;
     // The transcripts are cheap to list; each parse does the read, so a
@@ -311,6 +316,7 @@ pub fn analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
                 restat: move || file_fingerprint(&transcript),
             })
         },
+        progress,
     )
 }
 
@@ -463,6 +469,51 @@ mod tests {
             ),
             (1, 0, 1, 1, 0),
             "the counts the pre-refactor analyze produced for this fixture"
+        );
+
+        unsafe { std::env::remove_var("CLAUDE_CONFIG_DIR") };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyze_reports_read_counts_then_surfaces_then_store_without_paths() {
+        use crate::core::progress::{ProgressSink, ProgressUpdate, Stage};
+        struct Recording(std::cell::RefCell<Vec<ProgressUpdate>>);
+        impl ProgressSink for Recording {
+            fn report(&self, update: ProgressUpdate) {
+                self.0.borrow_mut().push(update);
+            }
+        }
+
+        let _guard = CONFIG_DIR_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "saniwalens-claude-progress-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        fixture(&dir);
+        unsafe { std::env::set_var("CLAUDE_CONFIG_DIR", &dir) };
+
+        let sink = Recording(std::cell::RefCell::new(Vec::new()));
+        crate::adapter::harness::Harness::Claude
+            .analyze_with_progress(None, &dir.join("store.db"), &sink)
+            .unwrap();
+        let updates = sink.0.into_inner();
+
+        assert_eq!(
+            updates,
+            vec![
+                ProgressUpdate::counted(Stage::Read, 0, 1),
+                ProgressUpdate::counted(Stage::Read, 1, 1),
+                ProgressUpdate::stage(Stage::Surfaces),
+                ProgressUpdate::stage(Stage::Store),
+            ]
+        );
+        let rendered = format!("{updates:?}");
+        assert!(
+            !rendered.contains(dir.to_string_lossy().as_ref()) && !rendered.contains("aaaaaaaa"),
+            "progress must not carry paths or ids: {rendered}"
         );
 
         unsafe { std::env::remove_var("CLAUDE_CONFIG_DIR") };

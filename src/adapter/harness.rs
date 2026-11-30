@@ -17,6 +17,7 @@ use crate::adapter::config::{
 use crate::adapter::opencode;
 use crate::adapter::transcript::{ToolError, WorkEvent};
 use crate::core::optimize::RunMode;
+use crate::core::progress::{ProgressSink, ProgressUpdate, Stage};
 use crate::core::span::Span;
 use crate::core::subagent::SubagentRun;
 use crate::core::surface::{Scope, Surface};
@@ -344,11 +345,14 @@ pub(crate) fn analyze_template<C, F>(
     candidates: Vec<C>,
     fingerprint: impl Fn(&C) -> (String, Option<(i64, i64)>),
     mut parse: impl FnMut(C, Option<(i64, i64)>) -> Result<ParsedSession<F>>,
+    progress: &dyn ProgressSink,
 ) -> Result<AnalyzeStats>
 where
     F: Fn() -> Option<(i64, i64)>,
 {
     let mut store = Store::open(db, OpenMode::ReadWrite).context("open store")?;
+    let total = candidates.len();
+    progress.report(ProgressUpdate::counted(Stage::Read, 0, total));
 
     // Rows produced by older analysis semantics are rebuilt once: the
     // fingerprint skip below would otherwise pin them forever, because the
@@ -359,7 +363,10 @@ where
     let mut skipped = 0;
     let mut spans_total = 0;
     let mut denials = 0;
-    for candidate in candidates {
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        // Reported up front so a skipped candidate counts too: `done` is
+        // how far through the list the run is, not how many were re-read.
+        progress.report(ProgressUpdate::counted(Stage::Read, index + 1, total));
         let (key, pre) = fingerprint(&candidate);
         // Incremental skip: an unchanged fingerprint was already ingested.
         // The probe runs before the read so a source that grows concurrently
@@ -418,8 +425,10 @@ where
     // that still exists on disk — so usage joins against what is installed.
     // The traversal (scope building, dedup, root gating) lives in
     // `catalog_surfaces`; each harness module supplies only the site rows.
+    progress.report(ProgressUpdate::stage(Stage::Surfaces));
     let surfaces = catalog_surfaces(harness, &store.session_roots()?)?;
     let surface_count = surfaces.len();
+    progress.report(ProgressUpdate::stage(Stage::Store));
     store.replace_surfaces(&surfaces)?;
 
     store.record_analyzer_version(analyzer_key, analyzer_version)?;
@@ -493,10 +502,22 @@ impl Harness {
     /// module and `cli/mod.rs` does not change — on the analyze side here or
     /// the launch side (`launch_command`, below) (`docs/specs/harness.md`).
     pub fn analyze(&self, input: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
+        self.analyze_with_progress(input, db, &crate::core::progress::NoProgress)
+    }
+
+    /// [`Harness::analyze`] reporting its stages to `progress`: the read
+    /// stage counts candidates, then the catalog and the store write. Only
+    /// stages and counts cross the sink, never a path.
+    pub fn analyze_with_progress(
+        &self,
+        input: Option<PathBuf>,
+        db: &Path,
+        progress: &dyn ProgressSink,
+    ) -> Result<AnalyzeStats> {
         match self {
-            Harness::Claude => crate::adapter::claude::analyze(input, db),
-            Harness::Opencode => crate::adapter::opencode::analyze(input, db),
-            Harness::Kilocode => crate::adapter::kilocode::analyze(input, db),
+            Harness::Claude => crate::adapter::claude::analyze(input, db, progress),
+            Harness::Opencode => crate::adapter::opencode::analyze(input, db, progress),
+            Harness::Kilocode => crate::adapter::kilocode::analyze(input, db, progress),
         }
     }
 

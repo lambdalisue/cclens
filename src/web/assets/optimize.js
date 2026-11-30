@@ -90,6 +90,30 @@ export function parseSseFrame(raw) {
 }
 
 /**
+ * One line of a job's progress digest (a `progress` SSE frame's structured
+ * fields): the stage copy, its counts, and the seconds spent in the stage.
+ * The seconds run on from the frame's `elapsed_ms` by the client clock since
+ * the frame arrived (`receivedAt`), so the line keeps moving between the
+ * server's frames; the stage and counts change only when the server says so.
+ * Pure: `nowMs` is injected.
+ */
+export function formatProgressDigest(lang, digest, nowMs) {
+  if (!digest || typeof digest.stage !== "string") return "";
+  const label = t(lang, `progress.stage_${digest.stage}`, {
+    unit: t(lang, `progress.unit_${digest.harness || "claude"}`),
+  });
+  let counts = "";
+  if (Number.isFinite(digest.done) && Number.isFinite(digest.total)) {
+    counts = ` ${digest.done}/${digest.total}`;
+  } else if (Number.isFinite(digest.done)) {
+    counts = t(lang, "progress.tally", { count: digest.done });
+  }
+  const sinceFrame = Math.max(0, (nowMs ?? 0) - (digest.receivedAt ?? nowMs ?? 0));
+  const seconds = Math.floor(((digest.elapsed_ms || 0) + sinceFrame) / 1000);
+  return t(lang, "progress.line", { label, counts, seconds });
+}
+
+/**
  * Progress-log shape: the compressed live log holds at most
  * `PROGRESS_LOG_MAX` entries, and the last `PROGRESS_LOG_RAW_TAIL` of them
  * stay raw so the newest lines keep reading as the advisor emitted them.
@@ -518,6 +542,9 @@ function renderPlanCard(state, actions) {
           : t(lang, "optimize.plan_elapsed", { seconds: elapsed, events: plan.events || 0 }),
       ),
     );
+    if (running && plan.digest) {
+      sec.append(el("p", "section-desc mono plan-digest", formatProgressDigest(lang, plan.digest, Date.now())));
+    }
     if (Array.isArray(plan.liveLog) && plan.liveLog.length > 0) {
       const tail = el("ul", "mono plan-live-log");
       tail.setAttribute("aria-label", t(lang, "optimize.plan_live_label"));

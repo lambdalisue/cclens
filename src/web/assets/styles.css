@@ -1349,6 +1349,14 @@ body {
   color: var(--good);
 }
 
+.workflow-progress,
+.workflow-summary {
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
 .workflow-status-failed {
   color: var(--danger);
   font-weight: 600;

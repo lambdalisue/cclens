@@ -24,6 +24,7 @@ use crate::adapter::transcript::{
 };
 use crate::core::friction::classify_error;
 use crate::core::path::basename;
+use crate::core::progress::ProgressSink;
 use crate::core::span::{DEFAULT_IDLE_GAP_MS, Record, RecordKind, extract_spans, session_start};
 use crate::core::surface::{Scope, Surface};
 use crate::core::usage::extract_usage_events;
@@ -768,7 +769,11 @@ fn read_task_json(path: &Path) -> Result<String> {
 /// JSON files and ingests each task idempotently. See `docs/specs/harness.md`
 /// for the v1 capability boundaries (no subagent runs, no prompts, no
 /// permission denials, no surface catalog yet).
-pub fn analyze(input: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
+pub fn analyze(
+    input: Option<PathBuf>,
+    db: &Path,
+    progress: &dyn ProgressSink,
+) -> Result<AnalyzeStats> {
     let input = match input {
         Some(path) => path,
         None => default_kilocode_tasks()?,
@@ -894,6 +899,7 @@ pub fn analyze(input: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
                 },
             })
         },
+        progress,
     )
 }
 
@@ -2293,11 +2299,11 @@ mod tests {
 
         let db = dir.join("store.db");
         let tasks = dir.join("tasks");
-        let first = analyze(Some(tasks.clone()), &db).unwrap();
+        let first = analyze(Some(tasks.clone()), &db, &crate::core::progress::NoProgress).unwrap();
         assert_eq!((first.sessions, first.skipped), (1, 0));
 
         // Untouched second run: the fast path still skips.
-        let second = analyze(Some(tasks.clone()), &db).unwrap();
+        let second = analyze(Some(tasks.clone()), &db, &crate::core::progress::NoProgress).unwrap();
         assert_eq!((second.sessions, second.skipped), (0, 1));
 
         // Same-size rewrite (timestamps +5000 ms, same digit count) stamped
@@ -2311,7 +2317,7 @@ mod tests {
             base + std::time::Duration::from_millis(500),
         );
 
-        let third = analyze(Some(tasks.clone()), &db).unwrap();
+        let third = analyze(Some(tasks.clone()), &db, &crate::core::progress::NoProgress).unwrap();
         assert_eq!(
             (third.sessions, third.skipped),
             (1, 0),
@@ -2412,14 +2418,14 @@ mod tests {
 
         let db = dir.join("store.db");
         let tasks = dir.join("tasks");
-        let first = analyze(Some(tasks.clone()), &db).unwrap();
+        let first = analyze(Some(tasks.clone()), &db, &crate::core::progress::NoProgress).unwrap();
         assert_eq!(
             (first.sessions, first.skipped),
             (1, 0),
             "the lossy read degrades instead of failing the analyze"
         );
 
-        let second = analyze(Some(tasks.clone()), &db).unwrap();
+        let second = analyze(Some(tasks.clone()), &db, &crate::core::progress::NoProgress).unwrap();
         assert_eq!(
             (second.sessions, second.skipped),
             (0, 1),

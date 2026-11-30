@@ -170,7 +170,12 @@ fn claude_analyze_matches_its_golden() {
     let root = scratch_root("claude");
     let projects = fixture_claude_projects(&root);
     let db = root.join("store.db");
-    let stats = saniwalens::adapter::claude::analyze(Some(projects), &db).unwrap();
+    let stats = saniwalens::adapter::claude::analyze(
+        Some(projects),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((stats.sessions, stats.skipped), (1, 0));
     check_golden("claude.txt", &dump_store(&db, &root));
 }
@@ -181,7 +186,12 @@ fn opencode_analyze_matches_its_golden() {
     let input = root.join("opencode.db");
     fixture_opencode_db(&input);
     let db = root.join("store.db");
-    let stats = saniwalens::adapter::opencode::analyze(Some(input), &db).unwrap();
+    let stats = saniwalens::adapter::opencode::analyze(
+        Some(input),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((stats.sessions, stats.skipped), (1, 0));
     check_golden("opencode.txt", &dump_store(&db, &root));
 }
@@ -191,7 +201,12 @@ fn kilocode_analyze_matches_its_golden() {
     let root = scratch_root("kilocode");
     let tasks = fixture_kilocode_tasks(&root);
     let db = root.join("store.db");
-    let stats = saniwalens::adapter::kilocode::analyze(Some(tasks), &db).unwrap();
+    let stats = saniwalens::adapter::kilocode::analyze(
+        Some(tasks),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((stats.sessions, stats.skipped), (1, 0));
     check_golden("kilocode.txt", &dump_store(&db, &root));
 }

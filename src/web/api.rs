@@ -1028,7 +1028,16 @@ pub(crate) fn handle_analyze(
             // run can start and no subscriber waits forever.
             jobs.run_terminal_guarded(&worker_job_id, harness, JobKind::Analyze, || {
                 jobs.push_event(&worker_job_id, JobEvent::started(&worker_job_id, harness));
-                match analyze(&harness, projects, &db_path) {
+                let pump = crate::web::progress::ProgressPump::for_job(
+                    Arc::clone(&jobs),
+                    worker_job_id.clone(),
+                    harness,
+                );
+                let outcome = analyze(&harness, projects, &db_path, &pump);
+                // The heartbeat stops before the terminal is recorded, so no
+                // progress frame can trail the end of the stream.
+                drop(pump);
+                match outcome {
                     Ok(stats) => jobs.finish(
                         &worker_job_id,
                         harness,
@@ -3412,7 +3421,7 @@ mod tests {
         let dir = ScratchDir::new("saniwalens-web", "analyze-ok");
         let state_home = dir.join("state");
         std::fs::create_dir_all(state_home.join("saniwalens")).unwrap();
-        let analyze: crate::web::AnalyzeHook = Arc::new(|_, _, _| {
+        let analyze: crate::web::AnalyzeHook = Arc::new(|_, _, _, _| {
             Ok(AnalyzeStats {
                 sessions: 2,
                 skipped: 1,
@@ -3473,7 +3482,7 @@ mod tests {
     fn analyze_post_rejects_second_run_while_in_flight() {
         let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
         let gate_rx = std::sync::Mutex::new(gate_rx);
-        let analyze: crate::web::AnalyzeHook = Arc::new(move |_, _, _| {
+        let analyze: crate::web::AnalyzeHook = Arc::new(move |_, _, _, _| {
             let _ = gate_rx
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())

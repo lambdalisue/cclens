@@ -127,7 +127,12 @@ fn claude_analyze_pins_stats_catalog_and_meta() {
     isolate_env(&root, "CLAUDE_CONFIG_DIR", &root);
 
     let db = root.join("store.db");
-    let stats = saniwalens::adapter::claude::analyze(Some(projects), &db).unwrap();
+    let stats = saniwalens::adapter::claude::analyze(
+        Some(projects),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!(
         (
             stats.sessions,
@@ -159,7 +164,12 @@ fn claude_analyze_pins_stats_catalog_and_meta() {
 
     let db_path = db.clone();
     let projects_again = root.join("projects");
-    let second = saniwalens::adapter::claude::analyze(Some(projects_again), &db_path).unwrap();
+    let second = saniwalens::adapter::claude::analyze(
+        Some(projects_again),
+        &db_path,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((second.sessions, second.skipped), (0, 1));
 
     clear_env("CLAUDE_CONFIG_DIR");
@@ -238,7 +248,12 @@ fn opencode_analyze_pins_stats_catalog_and_meta() {
     isolate_env(&root, "XDG_CONFIG_HOME", &cfg);
 
     let db = root.join("store.db");
-    let stats = saniwalens::adapter::opencode::analyze(Some(input.clone()), &db).unwrap();
+    let stats = saniwalens::adapter::opencode::analyze(
+        Some(input.clone()),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!(
         (
             stats.sessions,
@@ -269,7 +284,12 @@ fn opencode_analyze_pins_stats_catalog_and_meta() {
          command\treview\tglobal\t<ROOT>/cfg-home/opencode/command/review.md\n"
     );
 
-    let second = saniwalens::adapter::opencode::analyze(Some(input), &db).unwrap();
+    let second = saniwalens::adapter::opencode::analyze(
+        Some(input),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((second.sessions, second.skipped), (0, 1));
 
     clear_env("XDG_CONFIG_HOME");
@@ -319,7 +339,12 @@ fn kilocode_analyze_pins_stats_catalog_and_meta() {
     isolate_env(&root, "XDG_CONFIG_HOME", &cfg);
 
     let db = root.join("store.db");
-    let stats = saniwalens::adapter::kilocode::analyze(Some(tasks.clone()), &db).unwrap();
+    let stats = saniwalens::adapter::kilocode::analyze(
+        Some(tasks.clone()),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!(
         (
             stats.sessions,
@@ -351,7 +376,12 @@ fn kilocode_analyze_pins_stats_catalog_and_meta() {
          command\treview\tglobal\t<ROOT>/cfg-home/kilo/command/review.md\n"
     );
 
-    let second = saniwalens::adapter::kilocode::analyze(Some(tasks), &db).unwrap();
+    let second = saniwalens::adapter::kilocode::analyze(
+        Some(tasks),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((second.sessions, second.skipped), (0, 1));
 
     clear_env("XDG_CONFIG_HOME");

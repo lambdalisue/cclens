@@ -13,18 +13,25 @@ use std::sync::{Arc, Mutex, mpsc};
 use anyhow::Result;
 
 use crate::adapter::harness::{AnalyzeStats, Harness};
+use crate::core::progress::{DigestFrame, ProgressSink, Stage};
 
 /// How a background `analyze` run is executed: the harness, the optional
-/// projects/input dir snapshot, and the store path. Defaults to the same seam
-/// the CLI uses (`crate::cli::run_analyze`: guard, then `Harness::analyze`),
-/// so the Web worker and the terminal analyze the same thing. Tests inject a
-/// stub to stay hermetic (no real transcripts, no process-env input roots).
-pub type AnalyzeHook =
-    Arc<dyn Fn(&Harness, Option<PathBuf>, &Path) -> Result<AnalyzeStats> + Send + Sync>;
+/// projects/input dir snapshot, the store path, and the sink the run reports
+/// its stages through. Defaults to the same seam the CLI uses
+/// (`crate::cli::run_analyze_with_progress`: guard, then the harness
+/// analyze), so the Web worker and the terminal analyze the same thing.
+/// Tests inject a stub to stay hermetic (no real transcripts, no process-env
+/// input roots).
+pub type AnalyzeHook = Arc<
+    dyn Fn(&Harness, Option<PathBuf>, &Path, &dyn ProgressSink) -> Result<AnalyzeStats>
+        + Send
+        + Sync,
+>;
 
 /// The production [`AnalyzeHook`]: the CLI's guard-then-analyze seam.
 pub fn default_analyze_hook() -> AnalyzeHook {
-    let run: fn(&Harness, Option<PathBuf>, &Path) -> Result<AnalyzeStats> = crate::cli::run_analyze;
+    let run: fn(&Harness, Option<PathBuf>, &Path, &dyn ProgressSink) -> Result<AnalyzeStats> =
+        crate::cli::run_analyze_with_progress;
     Arc::new(run)
 }
 
@@ -122,12 +129,25 @@ pub enum JobEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         stats: Option<crate::web::optimize::PlanRunStats>,
     },
-    /// One advisor progress line of a running plan job (the same short text
-    /// the terminal shows). Never terminal: a burst of tool calls must not
-    /// end the stream, and the replay cap keeps only the recent tail.
+    /// One digest frame of a running job (`core::progress::Digest`): the
+    /// stage, its counts, the time spent in it, and whether the frame is a
+    /// heartbeat. Never terminal. `text` is the advisor's tool marker when
+    /// the frame carries one (the same short text the terminal shows), else
+    /// a plain English summary; the browser renders its own copy from the
+    /// structured fields.
     Progress {
         job_id: String,
         harness: String,
+        stage: Stage,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        done: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        elapsed_ms: u64,
+        heartbeat: bool,
+        folded: usize,
         text: String,
     },
 }
@@ -203,12 +223,20 @@ impl JobEvent {
         }
     }
 
-    /// One advisor progress line for a running plan job's SSE tail.
-    pub fn progress(job_id: &str, harness: Harness, text: &str) -> Self {
+    /// One digest frame of a running job.
+    pub fn progress(job_id: &str, harness: Harness, frame: &DigestFrame) -> Self {
+        let update = &frame.update;
         Self::Progress {
             job_id: job_id.to_string(),
             harness: harness.label().to_string(),
-            text: text.to_string(),
+            stage: update.stage,
+            done: update.done,
+            total: update.total,
+            detail: update.detail.clone(),
+            elapsed_ms: u64::try_from(frame.stage_elapsed.as_millis()).unwrap_or(u64::MAX),
+            heartbeat: frame.heartbeat,
+            folded: frame.folded,
+            text: update.detail.clone().unwrap_or_else(|| frame.plain_text()),
         }
     }
 
@@ -271,6 +299,43 @@ struct JobState {
     events: Vec<JobEvent>,
     done: bool,
     subscribers: Vec<mpsc::Sender<JobEvent>>,
+    /// Whether the last stored event is a same-stage follow-up progress
+    /// frame that the next one of that stage may overwrite.
+    tail_replaceable: bool,
+}
+
+impl JobState {
+    /// Store `event` for replay. Heartbeats are live-only, and a stage keeps
+    /// at most its entry frame plus its latest update, so a long run cannot
+    /// push `started` out of the capped history or replay a flood of beats.
+    fn remember(&mut self, event: &JobEvent) {
+        if let JobEvent::Progress {
+            stage, heartbeat, ..
+        } = event
+        {
+            if *heartbeat {
+                return;
+            }
+            let same_stage = matches!(
+                self.events.last(),
+                Some(JobEvent::Progress { stage: last, .. }) if last == stage
+            );
+            if same_stage && self.tail_replaceable {
+                if let Some(last) = self.events.last_mut() {
+                    *last = event.clone();
+                }
+                return;
+            }
+            self.tail_replaceable = same_stage;
+        } else {
+            self.tail_replaceable = false;
+        }
+        self.events.push(event.clone());
+        if self.events.len() > MAX_JOB_EVENTS {
+            let overflow = self.events.len() - MAX_JOB_EVENTS;
+            self.events.drain(..overflow);
+        }
+    }
 }
 
 struct Inner {
@@ -325,6 +390,7 @@ impl JobManager {
                     events: Vec::new(),
                     done: false,
                     subscribers: Vec::new(),
+                    tail_replaceable: false,
                 }),
             }),
         );
@@ -362,18 +428,20 @@ impl JobManager {
         self.lock().map.get(job_id).cloned()
     }
 
-    /// Append an event to the job's replay history (capped) and fan out to
-    /// live SSE subscribers, pruning receivers whose stream already went away.
+    /// Record an event for replay (capped; see [`JobState::remember`]) and
+    /// fan out to live SSE subscribers, pruning receivers whose stream
+    /// already went away. Nothing is accepted after the terminal event.
     pub fn push_event(&self, job_id: &str, event: JobEvent) {
         let Some(record) = self.record(job_id) else {
             return;
         };
         let mut state = record.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.events.push(event.clone());
-        if state.events.len() > MAX_JOB_EVENTS {
-            let overflow = state.events.len() - MAX_JOB_EVENTS;
-            state.events.drain(..overflow);
+        if state.done {
+            // A late frame (a heartbeat racing the terminal) must not follow
+            // the end of the stream.
+            return;
         }
+        state.remember(&event);
         state
             .subscribers
             .retain(|tx| tx.send(event.clone()).is_ok());
@@ -389,11 +457,7 @@ impl JobManager {
         };
         {
             let mut state = record.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.events.push(event.clone());
-            if state.events.len() > MAX_JOB_EVENTS {
-                let overflow = state.events.len() - MAX_JOB_EVENTS;
-                state.events.drain(..overflow);
-            }
+            state.remember(&event);
             state.done = true;
             state
                 .subscribers
@@ -575,6 +639,7 @@ impl Drop for SsePermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::progress::ProgressUpdate;
 
     fn manager() -> Arc<JobManager> {
         Arc::new(JobManager::new())
@@ -679,40 +744,154 @@ mod tests {
         assert_eq!(jobs.is_done("job-1"), Some(true));
     }
 
-    #[test]
-    fn progress_lines_stream_as_non_terminal_frames_and_keep_a_capped_tail() {
-        let jobs = manager();
-        assert!(jobs.try_start("job-1", Harness::Opencode));
-        jobs.push_event("job-1", JobEvent::started("job-1", Harness::Opencode));
-        for i in 0..(MAX_JOB_EVENTS + 5) {
-            jobs.push_event(
-                "job-1",
-                JobEvent::progress("job-1", Harness::Opencode, &format!("→ tool-{i}")),
-            );
+    fn frame(update: ProgressUpdate, heartbeat: bool) -> DigestFrame {
+        DigestFrame {
+            update,
+            stage_elapsed: std::time::Duration::from_millis(5400),
+            heartbeat,
+            folded: usize::from(!heartbeat),
         }
-        let frame = JobEvent::progress("job-1", Harness::Opencode, "→ read").sse_text();
-        assert!(
-            frame.starts_with("event: progress\ndata: "),
-            "unexpected frame: {frame}"
+    }
+
+    fn progress(job_id: &str, update: ProgressUpdate) -> JobEvent {
+        JobEvent::progress(job_id, Harness::Opencode, &frame(update, false))
+    }
+
+    fn heartbeat(job_id: &str, update: ProgressUpdate) -> JobEvent {
+        JobEvent::progress(job_id, Harness::Opencode, &frame(update, true))
+    }
+
+    fn stages_of(history: &[JobEvent]) -> Vec<(Stage, Option<usize>)> {
+        history
+            .iter()
+            .filter_map(|event| match event {
+                JobEvent::Progress { stage, done, .. } => Some((*stage, *done)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn progress_frames_serialize_stage_counts_and_heartbeat_as_non_terminal() {
+        let event = JobEvent::progress(
+            "job-1",
+            Harness::Opencode,
+            &frame(ProgressUpdate::counted(Stage::Read, 12, 40), true),
         );
+        assert!(!event.is_terminal());
+        let text = event.sse_text();
         let body: serde_json::Value = serde_json::from_str(
-            frame
-                .strip_prefix("event: progress\ndata: ")
-                .unwrap()
+            text.strip_prefix("event: progress\ndata: ")
+                .expect("progress event name")
                 .trim_end(),
         )
         .expect("progress frame carries JSON");
-        assert_eq!(body["text"], "→ read");
-        assert!(!JobEvent::progress("job-1", Harness::Opencode, "→ read").is_terminal());
+        assert_eq!(body["stage"], "read");
+        assert_eq!(body["done"], 12);
+        assert_eq!(body["total"], 40);
+        assert_eq!(body["heartbeat"], true);
+        assert_eq!(body["elapsed_ms"], 5400);
+        assert_eq!(body["text"], "read 12/40 (5s elapsed)");
+    }
+
+    #[test]
+    fn a_detail_frame_keeps_the_terminal_tool_marker_as_its_text() {
+        let event = progress(
+            "job-1",
+            ProgressUpdate::tally(Stage::Advisor, 1).with_detail("→ read"),
+        );
+        let JobEvent::Progress { text, .. } = event else {
+            panic!("progress constructor builds a progress event");
+        };
+        assert_eq!(text, "→ read");
+    }
+
+    #[test]
+    fn heartbeats_reach_live_subscribers_but_never_the_replay_history() {
+        let jobs = manager();
+        assert!(jobs.try_start("job-1", Harness::Opencode));
+        jobs.push_event("job-1", JobEvent::started("job-1", Harness::Opencode));
+        let (_, rx) = jobs.subscribe("job-1").expect("known job");
+        jobs.push_event(
+            "job-1",
+            progress("job-1", ProgressUpdate::stage(Stage::Store)),
+        );
+        for _ in 0..(MAX_JOB_EVENTS + 5) {
+            jobs.push_event(
+                "job-1",
+                heartbeat("job-1", ProgressUpdate::stage(Stage::Store)),
+            );
+        }
+        let live: Vec<JobEvent> = rx.try_iter().collect();
+        assert_eq!(
+            live.len(),
+            MAX_JOB_EVENTS + 6,
+            "live fan-out sees every frame"
+        );
 
         let (history, _) = jobs.subscribe("job-1").expect("known job");
-        assert_eq!(history.len(), MAX_JOB_EVENTS);
-        assert!(
-            history
-                .iter()
-                .all(|e| matches!(e, JobEvent::Progress { .. })),
-            "the capped tail keeps the newest progress lines"
+        assert_eq!(
+            history.len(),
+            2,
+            "started + the stage change only: {history:?}"
         );
+        assert!(matches!(history[0], JobEvent::Started { .. }));
+    }
+
+    #[test]
+    fn replay_history_keeps_each_stage_entry_and_its_latest_update_only() {
+        let jobs = manager();
+        assert!(jobs.try_start("job-1", Harness::Opencode));
+        jobs.push_event("job-1", JobEvent::started("job-1", Harness::Opencode));
+        for done in 0..=100 {
+            jobs.push_event(
+                "job-1",
+                progress("job-1", ProgressUpdate::counted(Stage::Read, done, 100)),
+            );
+        }
+        jobs.push_event(
+            "job-1",
+            progress("job-1", ProgressUpdate::stage(Stage::Surfaces)),
+        );
+        jobs.push_event(
+            "job-1",
+            progress("job-1", ProgressUpdate::stage(Stage::Store)),
+        );
+
+        let (history, _) = jobs.subscribe("job-1").expect("known job");
+        assert!(
+            matches!(history[0], JobEvent::Started { .. }),
+            "started survives a long run"
+        );
+        assert_eq!(
+            stages_of(&history),
+            vec![
+                (Stage::Read, Some(0)),
+                (Stage::Read, Some(100)),
+                (Stage::Surfaces, None),
+                (Stage::Store, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn progress_after_the_terminal_is_dropped() {
+        let jobs = manager();
+        assert!(jobs.try_start("job-1", Harness::Opencode));
+        let (_, rx) = jobs.subscribe("job-1").expect("known job");
+        jobs.finish(
+            "job-1",
+            Harness::Opencode,
+            JobEvent::error("job-1", Harness::Opencode),
+        );
+        jobs.push_event(
+            "job-1",
+            heartbeat("job-1", ProgressUpdate::stage(Stage::Store)),
+        );
+        let live: Vec<JobEvent> = rx.try_iter().collect();
+        assert_eq!(live.len(), 1, "only the terminal: {live:?}");
+        let (history, _) = jobs.subscribe("job-1").expect("known job");
+        assert!(history.last().is_some_and(JobEvent::is_terminal));
     }
 
     #[test]
@@ -934,7 +1113,11 @@ mod tests {
         drop(rx);
         jobs.push_event(
             "job-1",
-            JobEvent::progress("job-1", Harness::Claude, "→ tick"),
+            JobEvent::progress(
+                "job-1",
+                Harness::Claude,
+                &frame(ProgressUpdate::stage(Stage::Store), true),
+            ),
         );
         assert_eq!(
             jobs.subscriber_count("job-1"),

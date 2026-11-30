@@ -101,7 +101,12 @@ fn claude_quiet_second_run_stays_skipped() {
 
     let db = root.join("store.db");
     let projects = root.join("projects");
-    let first = saniwalens::adapter::claude::analyze(Some(projects.clone()), &db).unwrap();
+    let first = saniwalens::adapter::claude::analyze(
+        Some(projects.clone()),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!(
         (
             first.sessions,
@@ -117,7 +122,12 @@ fn claude_quiet_second_run_stays_skipped() {
 
     // Untouched: the stamp the first run wrote still matches, so everything
     // skips and no row is rewritten.
-    let second = saniwalens::adapter::claude::analyze(Some(projects), &db).unwrap();
+    let second = saniwalens::adapter::claude::analyze(
+        Some(projects),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((second.sessions, second.skipped), (0, 1));
     assert_eq!(ingested_count(&db), "1");
     assert_eq!(session_count(&db), "1");
@@ -135,20 +145,35 @@ fn claude_appended_transcript_is_reingested() {
 
     let db = root.join("store.db");
     let projects = root.join("projects");
-    let first = saniwalens::adapter::claude::analyze(Some(projects.clone()), &db).unwrap();
+    let first = saniwalens::adapter::claude::analyze(
+        Some(projects.clone()),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((first.sessions, first.skipped), (1, 0));
 
     // An append landing between runs: the stamp no longer matches, so the
     // grown transcript is re-ingested instead of skipped.
     std::fs::write(&transcript, format!("{TRANSCRIPT_BASE}\n{TRANSCRIPT_TAIL}")).unwrap();
     set_mtime(&transcript, base + std::time::Duration::from_millis(500));
-    let second = saniwalens::adapter::claude::analyze(Some(projects.clone()), &db).unwrap();
+    let second = saniwalens::adapter::claude::analyze(
+        Some(projects.clone()),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((second.sessions, second.skipped), (1, 0));
     assert_eq!(ingested_count(&db), "1");
     assert_eq!(session_count(&db), "1");
 
     // Quiet again: the new stamp holds.
-    let third = saniwalens::adapter::claude::analyze(Some(projects), &db).unwrap();
+    let third = saniwalens::adapter::claude::analyze(
+        Some(projects),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((third.sessions, third.skipped), (0, 1));
 }
 
@@ -189,12 +214,22 @@ fn opencode_quiet_second_run_stays_skipped() {
     opencode_fixture_db(&input);
 
     let db = root.join("store.db");
-    let first = saniwalens::adapter::opencode::analyze(Some(input.clone()), &db).unwrap();
+    let first = saniwalens::adapter::opencode::analyze(
+        Some(input.clone()),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((first.sessions, first.skipped), (1, 0));
     assert_eq!(ingested_count(&db), "1");
 
     // Untouched rows: the stamp still matches, so the session skips.
-    let second = saniwalens::adapter::opencode::analyze(Some(input), &db).unwrap();
+    let second = saniwalens::adapter::opencode::analyze(
+        Some(input),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((second.sessions, second.skipped), (0, 1));
     assert_eq!(ingested_count(&db), "1");
 }
@@ -208,7 +243,12 @@ fn opencode_appended_session_is_reingested() {
     opencode_fixture_db(&input);
 
     let db = root.join("store.db");
-    let first = saniwalens::adapter::opencode::analyze(Some(input.clone()), &db).unwrap();
+    let first = saniwalens::adapter::opencode::analyze(
+        Some(input.clone()),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((first.sessions, first.skipped), (1, 0));
 
     // New rows plus a bumped time_updated between runs: re-ingested.
@@ -231,7 +271,12 @@ fn opencode_appended_session_is_reingested() {
     )
     .unwrap();
     drop(conn);
-    let second = saniwalens::adapter::opencode::analyze(Some(input), &db).unwrap();
+    let second = saniwalens::adapter::opencode::analyze(
+        Some(input),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((second.sessions, second.skipped), (1, 0));
     assert_eq!(ingested_count(&db), "1");
 }
@@ -257,12 +302,22 @@ fn kilocode_quiet_second_run_stays_skipped() {
     let tasks = kilocode_fixture_tasks(&root);
 
     let db = root.join("store.db");
-    let first = saniwalens::adapter::kilocode::analyze(Some(tasks.clone()), &db).unwrap();
+    let first = saniwalens::adapter::kilocode::analyze(
+        Some(tasks.clone()),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((first.sessions, first.skipped), (1, 0));
     assert_eq!(ingested_count(&db), "1");
 
     // Untouched task files: the stamp still matches, so the task skips.
-    let second = saniwalens::adapter::kilocode::analyze(Some(tasks), &db).unwrap();
+    let second = saniwalens::adapter::kilocode::analyze(
+        Some(tasks),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((second.sessions, second.skipped), (0, 1));
     assert_eq!(ingested_count(&db), "1");
 }
@@ -275,7 +330,12 @@ fn kilocode_appended_task_is_reingested() {
     let tasks = kilocode_fixture_tasks(&root);
 
     let db = root.join("store.db");
-    let first = saniwalens::adapter::kilocode::analyze(Some(tasks.clone()), &db).unwrap();
+    let first = saniwalens::adapter::kilocode::analyze(
+        Some(tasks.clone()),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((first.sessions, first.skipped), (1, 0));
 
     // A task file growing between runs: the stamp no longer matches, so the
@@ -291,11 +351,21 @@ fn kilocode_appended_task_is_reingested() {
     )
     .unwrap();
     set_mtime(&ui, base + std::time::Duration::from_millis(500));
-    let second = saniwalens::adapter::kilocode::analyze(Some(tasks.clone()), &db).unwrap();
+    let second = saniwalens::adapter::kilocode::analyze(
+        Some(tasks.clone()),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((second.sessions, second.skipped), (1, 0));
     assert_eq!(ingested_count(&db), "1");
 
     // Quiet again: the new stamp holds.
-    let third = saniwalens::adapter::kilocode::analyze(Some(tasks), &db).unwrap();
+    let third = saniwalens::adapter::kilocode::analyze(
+        Some(tasks),
+        &db,
+        &saniwalens::core::progress::NoProgress,
+    )
+    .unwrap();
     assert_eq!((third.sessions, third.skipped), (0, 1));
 }

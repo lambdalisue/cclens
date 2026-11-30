@@ -649,6 +649,24 @@ mod tests {
             .map(|b| b.label().to_string())
             .collect(),
         ));
+        // progress.stage_: every stage a job's digest frame can name
+        // (optimize.js formatProgressDigest), from the serialized enum.
+        families.push((
+            "progress.stage_",
+            crate::core::progress::Stage::ALL
+                .iter()
+                .map(|stage| stage.wire_name().to_string())
+                .collect(),
+        ));
+        // progress.unit_: the harness label a frame carries picks the read
+        // stage's unit noun.
+        families.push((
+            "progress.unit_",
+            crate::adapter::harness::Harness::ALL
+                .iter()
+                .map(|harness| harness.label().to_string())
+                .collect(),
+        ));
         // trend.dir_: the Direction wire values the template interpolates.
         // `unavailable` never reaches the template — export.js special-cases
         // it to the literal `trend.dir_na`, which the literal scan covers.
@@ -1139,6 +1157,10 @@ mod tests {
             "workflow.locator_label",
             "workflow.locator_here",
             "workflow.locator_back",
+            "workflow.summary",
+            "progress.line",
+            "progress.tally",
+            "progress.stage_read",
         ];
         for key in required {
             assert!(

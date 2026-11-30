@@ -22,7 +22,7 @@
 
 import { ApiError, postAnalyze } from "/assets/api.js";
 import { formatAnalyzedTime, t } from "/assets/i18n.js";
-import { subscribePlanEvents } from "/assets/optimize.js";
+import { formatProgressDigest, subscribePlanEvents } from "/assets/optimize.js";
 
 const STEP_NUMERALS = ["①", "②", "③", "④"];
 const DEEP_DIVE_TABS = ["trend", "friction", "usage", "prompts", "sql"];
@@ -88,9 +88,11 @@ export function deriveWorkflowSteps({ meta, tab, analyzeJob }) {
 
 /* ---- Analyze job slot (one per page) + repaint ---- */
 
-let analyzeJob = null; // { jobId, phase: "running" | "failed", startedAt }
+let analyzeJob = null; // { jobId, phase: "running" | "failed", startedAt, digest }
 let bandNotice = null; // { key, danger } one-line guidance inside step 1
+let lastSummary = null; // the finished run's stats, shown under "Analyzed"
 let elapsedTimer = null;
+let progressNode = null; // the mounted digest line while a run streams
 let bandSlot = null; // { el, state, actions }
 let locatorSlot = null; // { el, state, actions }
 
@@ -101,13 +103,24 @@ function stopElapsedTimer() {
   }
 }
 
+/** Paint the latest digest frame into the mounted digest line, if any. */
+function paintDigest(lang) {
+  if (!progressNode) return;
+  progressNode.textContent = formatProgressDigest(
+    lang,
+    analyzeJob && analyzeJob.digest,
+    Date.now(),
+  );
+}
+
 /**
- * Drive the elapsed-seconds copy with a local timer: analyze jobs emit only
- * `started` and terminal frames, so there is no progress tail to subscribe
- * to — the seconds come from the client clock against `startedAt`. Each
- * interval tick paints only while its node stays mounted: an unmounted band
- * (another tab) stops the timer instead of ticking into a detached node,
- * and the next `renderWorkflowBand` restarts it from `startedAt`.
+ * Drive the running copy with a local timer: the overall elapsed seconds
+ * against `startedAt`, and the digest line, whose stage and counts come from
+ * the server's `progress` frames (at most 2 s apart, heartbeats included)
+ * while its seconds run on locally between them. Each interval tick paints
+ * only while its node stays mounted: an unmounted band (another tab) stops
+ * the timer instead of ticking into a detached node, and the next
+ * `renderWorkflowBand` restarts it from `startedAt`.
  */
 function startElapsedTimer(node, lang) {
   stopElapsedTimer();
@@ -116,6 +129,7 @@ function startElapsedTimer(node, lang) {
     node.textContent = t(lang, "workflow.status_running", {
       seconds: Math.max(0, Math.round((Date.now() - startedAt) / 1000)),
     });
+    paintDigest(lang);
   };
   const paint = () => {
     if (!node.isConnected) {
@@ -130,7 +144,9 @@ function startElapsedTimer(node, lang) {
   // attached, so it goes through `render` directly — the attachment guard
   // is for the interval ticks only.
   render();
-  elapsedTimer = setInterval(paint, 1000);
+  // Half-second ticks keep the digest seconds from skipping a value (and
+  // so from looking stalled for 2 s) when the interval drifts.
+  elapsedTimer = setInterval(paint, 500);
 }
 
 /** Swap the mounted band/locator nodes in place after a phase change. */
@@ -152,7 +168,8 @@ function repaint() {
 async function runAnalyze(state, actions) {
   if (analyzeJob && analyzeJob.phase === "running") return;
   bandNotice = null;
-  analyzeJob = { jobId: null, phase: "running", startedAt: Date.now() };
+  lastSummary = null;
+  analyzeJob = { jobId: null, phase: "running", startedAt: Date.now(), digest: null };
   repaint();
   let jobId = null;
   try {
@@ -163,15 +180,19 @@ async function runAnalyze(state, actions) {
     if (!jobId) {
       throw new ApiError(500, "invalid_analyze_response", "analyze carried no job id");
     }
-    analyzeJob = { jobId, phase: "running", startedAt: analyzeJob.startedAt };
+    analyzeJob = { jobId, phase: "running", startedAt: analyzeJob.startedAt, digest: null };
     repaint();
-    await subscribePlanEvents(jobId, {
-      onEvent: () => {
-        // Analyze jobs emit started/done/error only; the terminal frames
-        // resolve or reject the subscription promise, so per-frame work is
-        // unnecessary here.
+    const terminal = await subscribePlanEvents(jobId, {
+      onEvent: (frame) => {
+        // Progress frames repaint only the digest line; the terminal frames
+        // resolve or reject the subscription promise.
+        if (frame.event !== "progress" || !frame.data || !analyzeJob) return;
+        analyzeJob.digest = { ...frame.data, receivedAt: Date.now() };
+        paintDigest(state.lang);
       },
     });
+    const stats = terminal && terminal.data && terminal.data.stats;
+    lastSummary = terminal && terminal.data && terminal.data.kind === "analyze" && stats ? stats : null;
     analyzeJob = null;
     bandNotice = null;
     stopElapsedTimer();
@@ -251,6 +272,10 @@ function buildPrepareBody(body, step, state, actions) {
     const line = el("p", "workflow-status workflow-status-running");
     line.setAttribute("role", "status");
     body.append(line);
+    // Not a live region: the digest repaints every second, which a screen
+    // reader would announce as noise; the status line above carries it.
+    progressNode = el("p", "workflow-progress mono");
+    body.append(progressNode);
     startElapsedTimer(line, lang);
     return;
   }
@@ -279,6 +304,20 @@ function buildPrepareBody(body, step, state, actions) {
         }),
       ),
     );
+    if (lastSummary) {
+      body.append(
+        el(
+          "p",
+          "workflow-summary",
+          t(lang, "workflow.summary", {
+            sessions: lastSummary.sessions ?? 0,
+            skipped: lastSummary.skipped ?? 0,
+            events: lastSummary.spans_total ?? 0,
+            surfaces: lastSummary.surface_count ?? 0,
+          }),
+        ),
+      );
+    }
     const again = el("button", "workflow-reanalyze", t(lang, "workflow.reanalyze"));
     again.type = "button";
     again.disabled = frozen;
@@ -353,6 +392,7 @@ function buildStepCard(step, idx, state, actions) {
 
 function buildBand(state, actions) {
   stopElapsedTimer();
+  progressNode = null;
   const nav = el("nav", "workflow-band");
   nav.setAttribute("aria-label", t(state.lang, "workflow.band_label"));
   const steps = deriveWorkflowSteps({

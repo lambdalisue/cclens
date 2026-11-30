@@ -20,6 +20,7 @@ use crate::adapter::transcript::{
 };
 use crate::core::friction::classify_error;
 use crate::core::path::basename;
+use crate::core::progress::ProgressSink;
 use crate::core::span::{
     DEFAULT_IDLE_GAP_MS, Record, RecordKind, Source, extract_spans, session_start,
 };
@@ -753,7 +754,11 @@ pub(crate) fn query_session_fingerprint(db: &Path, session_id: &str) -> Result<O
 /// groups rows by session, and ingests each session idempotently. See
 /// `docs/specs/harness.md` for the v1 capability boundaries (no subagent
 /// runs, no prompts, no permission denials, empty surface catalog).
-pub fn analyze(input: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
+pub fn analyze(
+    input: Option<PathBuf>,
+    db: &Path,
+    progress: &dyn ProgressSink,
+) -> Result<AnalyzeStats> {
     let input = match input {
         Some(path) => path,
         None => default_opencode_db()?,
@@ -936,6 +941,7 @@ pub fn analyze(input: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
                 restat: move || query_session_fingerprint(&input, &id).ok().flatten(),
             })
         },
+        progress,
     )
 }
 #[cfg(test)]
@@ -2086,7 +2092,7 @@ mod run_event_tests {
         fixture_db(&input);
 
         let db = dir.join("store.db");
-        let first = analyze(Some(input.clone()), &db).unwrap();
+        let first = analyze(Some(input.clone()), &db, &crate::core::progress::NoProgress).unwrap();
         assert_eq!((first.sessions, first.skipped), (1, 0));
 
         // Unchanged rows, moved file mtime: still skipped. The file stat is
@@ -2100,7 +2106,7 @@ mod run_event_tests {
             .unwrap()
             .set_modified(stamp)
             .unwrap();
-        let second = analyze(Some(input.clone()), &db).unwrap();
+        let second = analyze(Some(input.clone()), &db, &crate::core::progress::NoProgress).unwrap();
         assert_eq!(
             (second.sessions, second.skipped),
             (0, 1),
@@ -2127,7 +2133,7 @@ mod run_event_tests {
         )
         .unwrap();
         drop(conn);
-        let third = analyze(Some(input.clone()), &db).unwrap();
+        let third = analyze(Some(input.clone()), &db, &crate::core::progress::NoProgress).unwrap();
         assert_eq!((third.sessions, third.skipped), (1, 0));
 
         unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
@@ -2199,7 +2205,7 @@ mod run_event_tests {
         drop(conn);
 
         let db = dir.join("store.db");
-        let stats = analyze(Some(input), &db).unwrap();
+        let stats = analyze(Some(input), &db, &crate::core::progress::NoProgress).unwrap();
         assert_eq!((stats.sessions, stats.skipped), (2, 0));
 
         // Scoped so the store handle is released before the temp dir is

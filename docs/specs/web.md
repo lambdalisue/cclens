@@ -134,6 +134,33 @@ server would serialize concurrent reads and block during `analyze`.
   `Store`: the worker snapshots the store path and `projects_dir` (via a
   short-lived `OpenMode::ReadOnly` open) and runs `Harness::analyze` on its own
   thread.
+- **Progress digest (every long-running job)**: A running job never stays
+  silent for more than 2 s, because silence is what makes a user reload or
+  reach for the terminal to check whether anything is happening. The
+  pipelines report stages and counts through the `ProgressSink` trait (the
+  pure core stays I/O-free; the CLI passes `NoProgress`): analyze reports
+  `prepare` (guard, input listing) → `read` with `done/total` over the
+  candidate list (each source's read, event generation, and ingest happen
+  per source inside this stage — splitting them would flip the stage once
+  per source and defeat the throttle) → `surfaces` (config catalog) →
+  `store` (catalog and meta writes); a plan job reports `prepare` →
+  `advisor` with a running tool-event tally and the tool marker as `detail`.
+  The pure `Digest` (`src/core/progress.rs`, clock injected) sends a stage
+  change at once, folds same-stage updates to at most one frame per 250 ms
+  window (the rate cap that keeps a burst of hundreds of updates a second
+  readable), and after 2 s without a frame emits a heartbeat restating the
+  stage with its elapsed time. The web shell (`ProgressPump`,
+  `src/web/progress.rs`) owns the clock and a ticker thread that sleeps to the
+  digest's next due time; the worker drops the pump before recording the
+  terminal, which stops and joins the ticker, and the registry also drops any
+  frame pushed after the terminal, so no heartbeat trails the end of a stream.
+  Frames carry only the stage, counts, elapsed time, and the fixed-vocabulary
+  tool marker — never a path or a prompt body. The replay history is shaped
+  for late subscribers rather than as a log: heartbeats are live-only, and
+  each stage keeps its entry frame plus its latest update, so a long run can
+  neither push `started` out of the capped history nor replay a flood of
+  beats. Apply and rollback are synchronous requests answered in one
+  response, not jobs, so they have no stream to digest.
 - **Job terminal guarantee**: A started job always reaches a true terminal
   event (`done` or `error`) no matter how it fails, because a stuck spinner
   forces the user to guess whether the job is alive. The registry, not the
@@ -393,11 +420,20 @@ DNS rebinding) and local argv snooping:
   would make the step lie) — while steps 2-4 are position with jump links, and
   a one-line locator under the nav takes over on every other tab; the two
   never coexist. The in-page analyze keeps its job in one module-level slot:
-  `POST /api/analyze` → 202 with a job id → the shared job SSE, whose analyze
-  stream emits no progress frames, so the elapsed-seconds copy runs on a
-  client timer whose interval paints only while its node stays mounted — an
+  `POST /api/analyze` → 202 with a job id → the shared job SSE, whose
+  `progress` digest frames (above) paint a `.workflow-progress` line — the
+  stage copy (`progress.stage_*`, the read stage naming the harness's unit
+  noun via `progress.unit_*`), its counts, and the seconds spent in the stage
+  — beside the overall elapsed-seconds copy. Both run on a 500 ms client
+  timer whose interval paints only while its node stays mounted — an
   unmounted band (another tab) stops the timer instead of ticking into a
-  detached node, and the next band render restarts it from `startedAt`. The 409 answers (`already_running`, `frozen_mode`,
+  detached node, and the next band render restarts it from `startedAt`. The
+  stage and counts change only on server frames; the stage seconds run on
+  locally from the last frame's `elapsed_ms`, so the line moves between
+  frames without inventing progress. The terminal `done` frame's stats stay
+  in the module slot and render under "Analyzed" as the run's
+  sessions / events / surfaces summary (`workflow.summary`) until the next
+  run starts. The 409 answers (`already_running`, `frozen_mode`,
   `harness_locked`) render as guidance — they name a state, not a failure —
   404 as a lost-job alert, and completion reloads through the existing
   `onReload` route so the screen keeps one data path under the
@@ -558,7 +594,9 @@ body).
 - `POST /api/analyze` + `GET /api/jobs/:id/events` (Slice 3 Task 1 ― Landed):
   Trigger incremental `analyze` for the selected harness (`202 Accepted` with
   `{ "job_id" }`; `409 Conflict` with `already_running` / `frozen_mode` /
-  `harness_locked`) and stream progress/stats as `text/event-stream` frames
+  `harness_locked`) and stream `started`, digest `progress` frames
+  (`stage`, `done`/`total`, `elapsed_ms`, `heartbeat`, `folded`, and a plain
+  English `text`), then `done` with the stats as `text/event-stream` frames
   (token in `X-Saniwalens-Token` header, never in the query).
 - `GET /api/config` & `POST /api/config` (Slice 3 Task 2 ― Landed): Inspect and
   update `config.toml` (`default_harness`, `language`, `profiles`). `GET`
@@ -663,11 +701,13 @@ body).
   the advisor child instead of waiting out the deadline (pinned by
   `tests/web_optimize_api.rs` via a pid file plus a `kill -0` reap assertion).
   The wait defaults to `5m` (`DEFAULT_BRIEFING_TIMEOUT`, shared with the CLI).
-  Every rendered progress marker (`→ tool`) the terminal shows also streams as
-  a non-terminal `progress` SSE frame, so the plan tab shows a live tail of
-  what the advisor is doing (`src/web/jobs.rs` `JobEvent::progress`, capped
-  like the event replay history); the SSE shape stays unchanged while the
-  browser compresses the tail itself: consecutive identical labels collapse
+  Every rendered progress marker (`→ tool`) the terminal shows also reaches
+  the plan job's digest as the `advisor` stage's `detail` (and the frame's
+  `text`), so the plan tab shows a live tail of what the advisor is doing;
+  markers inside one 250 ms window fold to the newest, heartbeats keep a
+  `.plan-digest` line naming the stage through quiet stretches, and only a
+  non-heartbeat frame with a `detail` extends the tail. The browser
+  compresses the tail itself: consecutive identical labels collapse
   into run-length summaries (`→ shell ×38`, one pure helper
   `pushProgressLine` in `src/web/assets/optimize.js`), alternating kinds are
   never folded, and the newest few entries stay raw so the current flow

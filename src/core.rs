@@ -10,6 +10,7 @@ pub mod optimize;
 pub mod optimize_apply;
 pub mod path;
 pub mod period;
+pub mod progress;
 pub mod prompt;
 pub mod scope;
 pub mod span;

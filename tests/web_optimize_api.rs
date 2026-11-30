@@ -365,7 +365,7 @@ fn read_sse_terminal(addr: SocketAddr, token: &str, job_id: &str) -> (String, se
         }
         if let (Some(event), Some(data)) = (event, data) {
             assert!(
-                event == "started" || event == "done" || event == "error",
+                event == "started" || event == "progress" || event == "done" || event == "error",
                 "unexpected SSE event: {event}"
             );
             if event == "done" || event == "error" {
@@ -1091,8 +1091,10 @@ fn plan_streams_progress_lines_before_done() {
                 .to_string()
         })
         .collect();
+    // The replay history keeps each stage's entry frame and its latest
+    // update, so a reader that joins after the run sees the newest marker.
     assert!(
-        texts.iter().any(|text| text.contains("read")),
+        texts.iter().any(|text| text.starts_with("→ ")),
         "progress tail names no tool: {texts:?}"
     );
     for (_, data) in &progress {
@@ -1692,7 +1694,7 @@ fn stalled_sse_readers_release_stream_slots() {
     // Drive frames until the writers back up, the per-write deadline fires,
     // and the slots free up; then a new subscriber must get 200 instead of
     // the 429 the old code returned forever.
-    let frame = JobEvent::progress(&job_id, Harness::Opencode, &"x".repeat(80));
+    let frame = bulk_progress(&job_id, 80);
     let started = Instant::now();
     let mut freed = None;
     while started.elapsed() < Duration::from_secs(15) {
@@ -1719,6 +1721,23 @@ fn stalled_sse_readers_release_stream_slots() {
         "a new SSE subscription stayed locked out behind stalled readers"
     );
     handle.shutdown();
+}
+
+/// A non-heartbeat advisor frame whose tool marker is `bytes` long: live
+/// subscribers receive every push of it, which is what the stall tests need
+/// to back the stream writers up.
+fn bulk_progress(job_id: &str, bytes: usize) -> JobEvent {
+    use saniwalens::core::progress::{DigestFrame, ProgressUpdate, Stage};
+    JobEvent::progress(
+        job_id,
+        Harness::Opencode,
+        &DigestFrame {
+            update: ProgressUpdate::tally(Stage::Advisor, 1).with_detail("x".repeat(bytes)),
+            stage_elapsed: Duration::ZERO,
+            heartbeat: false,
+            folded: 1,
+        },
+    )
 }
 
 /// PBI 11: shutdown must complete with a stalled SSE reader whose writer is
@@ -1764,7 +1783,7 @@ fn shutdown_completes_with_stalled_sse_and_running_job() {
         let state = Arc::clone(&state);
         let job_id = job_id.clone();
         std::thread::spawn(move || {
-            let frame = JobEvent::progress(&job_id, Harness::Opencode, &"y".repeat(32 * 1024));
+            let frame = bulk_progress(&job_id, 32 * 1024);
             while !stop.load(Ordering::Relaxed) {
                 for _ in 0..100 {
                     state.jobs.push_event(&job_id, frame.clone());

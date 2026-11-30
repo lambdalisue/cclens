@@ -55,7 +55,12 @@ fn bench_analyze_claude(c: &mut Criterion) {
             },
             |(root, transcript, db)| {
                 let projects = root.join("projects");
-                let stats = saniwalens::adapter::claude::analyze(Some(projects), &db).unwrap();
+                let stats = saniwalens::adapter::claude::analyze(
+                    Some(projects),
+                    &db,
+                    &saniwalens::core::progress::NoProgress,
+                )
+                .unwrap();
                 drop(transcript);
                 std::fs::remove_dir_all(&root).ok();
                 stats
@@ -108,7 +113,7 @@ fn bench_kilocode_window(c: &mut Criterion) {
                 (root, tasks, db)
             },
             |(root, tasks, db)| {
-                let stats = saniwalens::adapter::kilocode::analyze(Some(tasks), &db).unwrap();
+                let stats = saniwalens::adapter::kilocode::analyze(Some(tasks), &db, &saniwalens::core::progress::NoProgress).unwrap();
                 std::fs::remove_dir_all(&root).ok();
                 stats
             },

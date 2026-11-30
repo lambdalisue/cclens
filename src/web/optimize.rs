@@ -712,9 +712,7 @@ fn read_capped(path: &Path, cap: usize) -> std::io::Result<(String, bool)> {
 /// completes before shutdown takes byte-for-byte the normal path.
 struct ShutdownAwareAdvisor {
     stop: Arc<AtomicBool>,
-    jobs: Arc<crate::web::JobManager>,
-    job_id: String,
-    harness: crate::adapter::harness::Harness,
+    progress: Arc<crate::web::progress::ProgressPump>,
     /// Whether the raw run log survives a successful run. A run parameter —
     /// the web flow pins `true` and deletes the log itself once the plan
     /// file carries the content — never a process-env write, which would
@@ -740,9 +738,10 @@ impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
         render: Option<crate::adapter::harness::RunLineRenderer>,
         timeout: Option<std::time::Duration>,
     ) -> anyhow::Result<(std::process::ExitStatus, PathBuf)> {
-        let jobs = Arc::clone(&self.jobs);
-        let job_id = self.job_id.clone();
-        let harness = self.harness;
+        use crate::core::progress::{ProgressSink, ProgressUpdate, Stage};
+        let progress = Arc::clone(&self.progress);
+        progress.report(ProgressUpdate::tally(Stage::Advisor, 0));
+        let seen = std::sync::atomic::AtomicUsize::new(0);
         headless::run_headless_abortable_with_progress(
             binary,
             leading,
@@ -753,7 +752,8 @@ impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
             self.keep,
             &self.stop,
             Some(&|text: &str| {
-                jobs.push_event(&job_id, JobEvent::progress(&job_id, harness, text));
+                let count = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                progress.report(ProgressUpdate::tally(Stage::Advisor, count).with_detail(text));
             }),
         )
     }
@@ -1017,14 +1017,28 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
                 // Server-owned run: the same `HeadlessRun` guard as every CLI
                 // launch, but the wait bails on shutdown so the guard drops —
                 // killing and reaping the child — instead of running to timeout.
+                let progress = Arc::new(crate::web::progress::ProgressPump::for_job(
+                    Arc::clone(&jobs),
+                    worker_job_id.clone(),
+                    params.harness,
+                ));
+                crate::core::progress::ProgressSink::report(
+                    progress.as_ref(),
+                    crate::core::progress::ProgressUpdate::stage(
+                        crate::core::progress::Stage::Prepare,
+                    ),
+                );
                 let mut advisor = ShutdownAwareAdvisor {
                     stop: worker_stop,
-                    jobs: Arc::clone(&jobs),
-                    job_id: worker_job_id.clone(),
-                    harness: params.harness,
+                    progress: Arc::clone(&progress),
                     keep: params.keep,
                 };
-                match run_plan_once(&mut advisor, &params) {
+                let outcome = run_plan_once(&mut advisor, &params);
+                // The advisor holds the only other handle; dropping both
+                // stops the heartbeat before the terminal is recorded.
+                drop(advisor);
+                drop(progress);
+                match outcome {
                     Ok(plan_path) => {
                         eprintln!(
                             "saniwalens web: plan job {worker_job_id} saved {}",

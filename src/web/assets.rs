@@ -1236,4 +1236,38 @@ mod tests {
             "the band must not key off the doctor view (its counts are filter-scoped)"
         );
     }
+
+    /// The elapsed-seconds timer paints into the mounted band only: when the
+    /// band is unmounted (the user moved to another tab mid-run), the next
+    /// tick must stop the interval instead of ticking into the detached node
+    /// until the job ends. The initial paint stays unguarded — it runs while
+    /// the freshly built band is not yet attached — and the next
+    /// `renderWorkflowBand` restarts the timer from `startedAt`.
+    #[test]
+    fn workflow_elapsed_timer_stops_once_its_node_is_detached() {
+        let state = state_with_dev_dir(None);
+        let src =
+            String::from_utf8(serve_static(&state, "/assets/workflow.js").unwrap().body).unwrap();
+        // The interval callback guards on the node it paints into;
+        // `node.isConnected` is unique to it (the slot repaints check
+        // `*.el.isConnected`).
+        assert_eq!(
+            src.matches("node.isConnected").count(),
+            1,
+            "the timer tick must be the one place guarding node attachment"
+        );
+        let paint = src
+            .split("const paint = () => {")
+            .nth(1)
+            .unwrap_or_default();
+        let guard = paint.split("};").next().unwrap_or_default();
+        assert!(
+            guard.contains("stopElapsedTimer()"),
+            "a detached node must stop the timer, not keep ticking: {guard}"
+        );
+        assert!(
+            guard.contains("return"),
+            "a detached node must not be painted into: {guard}"
+        );
+    }
 }

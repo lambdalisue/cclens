@@ -104,17 +104,32 @@ function stopElapsedTimer() {
 /**
  * Drive the elapsed-seconds copy with a local timer: analyze jobs emit only
  * `started` and terminal frames, so there is no progress tail to subscribe
- * to — the seconds come from the client clock against `startedAt`.
+ * to — the seconds come from the client clock against `startedAt`. Each
+ * interval tick paints only while its node stays mounted: an unmounted band
+ * (another tab) stops the timer instead of ticking into a detached node,
+ * and the next `renderWorkflowBand` restarts it from `startedAt`.
  */
 function startElapsedTimer(node, lang) {
   stopElapsedTimer();
   const startedAt = (analyzeJob && analyzeJob.startedAt) || Date.now();
-  const paint = () => {
+  const render = () => {
     node.textContent = t(lang, "workflow.status_running", {
       seconds: Math.max(0, Math.round((Date.now() - startedAt) / 1000)),
     });
   };
-  paint();
+  const paint = () => {
+    if (!node.isConnected) {
+      // The band was unmounted (another tab): painting into the detached
+      // node updates nothing visible, so stop ticking until the job ends.
+      stopElapsedTimer();
+      return;
+    }
+    render();
+  };
+  // The initial paint runs while the freshly built band is not yet
+  // attached, so it goes through `render` directly — the attachment guard
+  // is for the interval ticks only.
+  render();
   elapsedTimer = setInterval(paint, 1000);
 }
 

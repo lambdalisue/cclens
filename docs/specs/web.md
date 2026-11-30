@@ -383,7 +383,9 @@ DNS rebinding) and local argv snooping:
   never coexist. The in-page analyze keeps its job in one module-level slot:
   `POST /api/analyze` → 202 with a job id → the shared job SSE, whose analyze
   stream emits no progress frames, so the elapsed-seconds copy runs on a
-  client timer. The 409 answers (`already_running`, `frozen_mode`,
+  client timer whose interval paints only while its node stays mounted — an
+  unmounted band (another tab) stops the timer instead of ticking into a
+  detached node, and the next band render restarts it from `startedAt`. The 409 answers (`already_running`, `frozen_mode`,
   `harness_locked`) render as guidance — they name a state, not a failure —
   404 as a lost-job alert, and completion reloads through the existing
   `onReload` route so the screen keeps one data path under the

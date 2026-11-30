@@ -532,13 +532,18 @@ launches the harness's agent seeded with it:
 - **Interactive** (`claude`): a session that applies edits on agreement.
 - **Headless** (`opencode run --format json`): streams only the agent's text,
   logs raw tool output to a private file (`--verbose` restores the raw stream),
-  and prints the plan without editing. The output opens with a proposal-only
-  status line stating no files were changed, so a truncated read still shows it.
+  and prints the plan without editing.
 
 The private log lives for the whole run. A failure keeps it and names it in the
 error; a success removes it (the raw stream may echo secrets) unless
-`SANIWALENS_KEEP_RUN_LOG=1`. The child and heartbeat thread are torn down on
-every exit path (`cli/headless.rs`). `--timeout <DURATION>` (e.g. `30s`, `2m`,
+`SANIWALENS_KEEP_RUN_LOG=1` — a CLI opt-in only: the web plan flow keeps the
+log as a per-run parameter (it must read the log to extract the plan) and
+deletes it itself the moment the plan file carries the content, so the server
+process never rewrites its environment. Ingestion is bounded: a stream line or
+a whole run's output past the run budget (`RUN_OUTPUT_BUDGET`, derived from
+`PLAN_MAX_BYTES`) ends the run in a typed over-budget failure — never a
+timeout — and the log stops with it. The child and heartbeat thread are torn
+down on every exit path (`cli/headless.rs`). `--timeout <DURATION>` (e.g. `30s`, `2m`,
 `500ms`) bounds a headless run (default `5m` when the flag is absent): on expiry the child is killed and reaped and
 the error names the raw log. The bound applies to the streamed quiet route and
 to the `--verbose` route alike; an explicit value is never silently discarded.

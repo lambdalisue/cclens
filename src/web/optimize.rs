@@ -57,12 +57,6 @@ use super::jobs::{JobEvent, new_job_id};
 /// does (under a process-wide lock, since env is process-wide).
 const STUB_ENV: &str = "SANIWALENS_WEB_PLAN_STUB";
 
-/// Keep the raw run log for plan extraction: a successful headless run
-/// removes its log (it may echo secrets) unless the keep opt-in is set, but
-/// the plan worker must read the log to extract the plan text. Set only when
-/// absent, so an explicit operator choice is respected.
-const KEEP_RUN_LOG_ENV: &str = "SANIWALENS_KEEP_RUN_LOG";
-
 // ---- Harness → roots mapping (finalized here per the Task 1 handoff) ----
 //
 // Production mapping: `claude` → `$CLAUDE_CONFIG_DIR` (non-empty) else
@@ -443,6 +437,12 @@ struct PlanRunParams {
     plans_dir: PathBuf,
     job_id: String,
     timeout: Option<Duration>,
+    /// Whether the raw run log survives a successful run. The web flow pins
+    /// `true` because the log is the plan text's source: the run keeps it,
+    /// `run_plan_once` deletes it the moment the plan file carries the
+    /// content. The decision travels with the run — never a process-env
+    /// write, which would race every concurrent env reader.
+    keep: bool,
 }
 
 /// Why a plan run failed. Paths and statuses only — the briefing and plan
@@ -461,6 +461,9 @@ enum PlanError {
     EmptyPlan,
     /// The extracted plan exceeds the parse budget.
     OverBudget { bytes: usize },
+    /// The advisor's raw output passed the run budget — the headless
+    /// reader's own typed refusal, never a deadline.
+    RunOverBudget { bytes: usize },
     /// The plan file could not be saved.
     Save(String),
 }
@@ -491,6 +494,10 @@ impl PlanError {
                 "plan_over_budget",
                 format!("the plan text is {bytes} bytes, over the parse budget"),
             ),
+            Self::RunOverBudget { bytes } => (
+                "plan_over_budget",
+                format!("the advisor's output is {bytes} bytes, over the run budget"),
+            ),
             Self::Save(_) => ("plan_failed", "failed to save the plan file".to_string()),
         }
     }
@@ -519,6 +526,12 @@ impl std::fmt::Display for PlanError {
                 write!(
                     f,
                     "plan_over_budget: the plan text is {bytes} bytes, over the parse budget"
+                )
+            }
+            Self::RunOverBudget { bytes } => {
+                write!(
+                    f,
+                    "plan_over_budget: the advisor's output is {bytes} bytes, over the run budget"
                 )
             }
             Self::Save(detail) => write!(f, "plan_failed: {detail}"),
@@ -567,6 +580,11 @@ struct ShutdownAwareAdvisor {
     jobs: Arc<crate::web::JobManager>,
     job_id: String,
     harness: crate::adapter::harness::Harness,
+    /// Whether the raw run log survives a successful run. A run parameter —
+    /// the web flow pins `true` and deletes the log itself once the plan
+    /// file carries the content — never a process-env write, which would
+    /// race every concurrent env reader in the server process.
+    keep: bool,
 }
 
 impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
@@ -597,7 +615,7 @@ impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
             render,
             headless::Beat::default(),
             timeout,
-            headless::keep_run_log(),
+            self.keep,
             &self.stop,
             Some(&|text: &str| {
                 jobs.push_event(&job_id, JobEvent::progress(&job_id, harness, text));
@@ -610,6 +628,28 @@ impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
 /// `BriefingFile` pointer through `runner`, extract the plan from the kept
 /// run log, save it to `plans/` (`0600`, `plan-<job_id>.md`), and parse it
 /// with the strict parser. The `runner` seam is where unit tests swap in a
+/// Map a failed advisor run to its plan-error kind, for every caller: the
+/// headless reader's typed run-budget refusal is its own kind (never
+/// mistaken for a deadline), the `HeadlessRun` deadline is recognized
+/// across the whole error chain, and anything else stays a plain run
+/// failure. One choke point, so the message signature and the typed path
+/// never drift apart.
+fn classify_run_error(err: anyhow::Error) -> PlanError {
+    for cause in err.chain() {
+        if let Some(over) = cause.downcast_ref::<headless::RunOutputOverBudget>() {
+            return PlanError::RunOverBudget { bytes: over.bytes };
+        }
+    }
+    if err
+        .chain()
+        .any(|cause| cause.to_string().contains("timeout"))
+    {
+        PlanError::Timeout
+    } else {
+        PlanError::RunFailed(err.to_string())
+    }
+}
+
 /// stub [`AdvisorLaunch`]; production passes `ProcessAdvisor`, whose
 /// `headless` route owns the `HeadlessRun` guard (kill/reap/timeout).
 fn run_plan_once(
@@ -653,20 +693,18 @@ fn run_plan_once(
     let render = params.harness.run_line_renderer();
     let (status, log_path) = runner
         .headless(&binary, &leading, &prompt, render, params.timeout)
-        .map_err(|err| {
-            let text = err.to_string();
-            if text.contains("timeout") {
-                PlanError::Timeout
-            } else {
-                PlanError::RunFailed(text)
-            }
-        })?;
+        .map_err(classify_run_error)?;
     if !status.success() {
         let _ = std::fs::remove_file(&log_path);
         return Err(PlanError::AdvisorFailed(status.to_string()));
     }
     let (log_text, _log_truncated) = read_capped(&log_path, crate::cli::handoff::PLAN_MAX_BYTES)
-        .map_err(|err| PlanError::Briefing(err.to_string()))?;
+        .map_err(|err| {
+            // The log may echo secrets: whatever went wrong reading it, it
+            // goes now — a read failure never leaves it in temp.
+            let _ = std::fs::remove_file(&log_path);
+            PlanError::Briefing(err.to_string())
+        })?;
     // The plan file carries the content from here on; the raw log may echo
     // secrets, so it goes now (mirroring the `--apply` handoff).
     let _ = std::fs::remove_file(&log_path);
@@ -790,6 +828,10 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
         job_id: job_id.clone(),
         // The HeadlessRun boundary, reused — no new timeout constant.
         timeout: Some(headless::DEFAULT_BRIEFING_TIMEOUT),
+        // The raw log is the plan text's source, so the run keeps it;
+        // `run_plan_once` deletes it the moment the plan file carries the
+        // content. The decision stays a run parameter — no env write.
+        keep: true,
     };
     let jobs = Arc::clone(&state.jobs);
     let worker_job_id = job_id.clone();
@@ -798,13 +840,6 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
     match std::thread::Builder::new()
         .name(format!("saniwalens-web-plan-{job_id}"))
         .spawn(move || {
-            // The raw log must survive a successful run so the plan text can
-            // be extracted from it; set only when absent.
-            if std::env::var_os(KEEP_RUN_LOG_ENV).is_none() {
-                unsafe {
-                    std::env::set_var(KEEP_RUN_LOG_ENV, "1");
-                }
-            }
             jobs.push_event(
                 &worker_job_id,
                 JobEvent::started(&worker_job_id, params.harness),
@@ -817,6 +852,7 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
                 jobs: Arc::clone(&jobs),
                 job_id: worker_job_id.clone(),
                 harness: params.harness,
+                keep: params.keep,
             };
             match run_plan_once(&mut advisor, &params) {
                 Ok(plan_path) => {
@@ -1375,6 +1411,7 @@ mod tests {
             plans_dir: plans.to_path_buf(),
             job_id: format!("job-{}", scratch_tag(scratch)),
             timeout: None,
+            keep: true,
         }
     }
 
@@ -1553,17 +1590,26 @@ mod tests {
         let timeout: anyhow::Result<(std::process::ExitStatus, PathBuf)> = Err(anyhow::anyhow!(
             "the advisor did not finish before the timeout"
         ));
-        let err = timeout.map_err(|err| {
-            let text = err.to_string();
-            if text.contains("timeout") {
-                PlanError::Timeout
-            } else {
-                PlanError::RunFailed(text)
-            }
-        });
+        let err = timeout.map_err(classify_run_error);
         let err = err.unwrap_err();
         assert!(matches!(err, PlanError::Timeout));
         assert_eq!(err.sse_parts().0, "plan_timeout");
+    }
+
+    #[test]
+    fn a_typed_over_budget_run_failure_is_its_own_kind() {
+        // The headless reader's cap failure carries its own type through the
+        // anyhow chain: the classifier maps it to the run-budget code and can
+        // never mistake it for a deadline failure.
+        let over = headless::RunOutputOverBudget { bytes: 70_000 };
+        let err = anyhow::Error::new(over).context("read the advisor's output");
+        let mapped = classify_run_error(err.context("raw output: /tmp/synthetic-run.log"));
+        assert!(
+            matches!(mapped, PlanError::RunOverBudget { bytes: 70_000 }),
+            "{mapped:?}"
+        );
+        assert_eq!(mapped.sse_parts().0, "plan_over_budget");
+        assert!(!mapped.sse_parts().1.contains("timeout"));
     }
 
     fn briefing_state(scratch: &ScratchDir, db: &Path) -> WebState {

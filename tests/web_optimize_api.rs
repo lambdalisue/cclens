@@ -870,6 +870,63 @@ fn full_flow_briefing_plan_sse_apply_rollback() {
     handle.shutdown();
 }
 
+/// A successful web plan run is hygienic: the raw run log (which may echo
+/// secrets) is gone from temp once the plan file carries the content, and the
+/// run never rewrites the process environment — the keep decision travels as
+/// a run parameter, not a global env write racing concurrent readers.
+#[cfg(unix)]
+#[test]
+fn a_successful_web_plan_run_leaves_no_raw_log_and_no_env_write() {
+    let _stub_guard = STUB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = ScratchDir::new("saniwalens-web-opt", "log-hygiene");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let target = dir.join("config").join("opencode").join("opencode.json");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, "before\n").unwrap();
+
+    let plan_text = strict_block(&target, "before\n", "after\n");
+    let pid_file = dir.join("stub.pid");
+    let stub = write_success_stub(&dir, "stub-advisor.sh", &plan_text, &pid_file);
+    let _stub_env = StubEnvGuard::set(&stub);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let plan = post_optimize(
+        addr,
+        &token,
+        "/api/optimize/plan",
+        &serde_json::json!({ "harness": "opencode" }),
+    );
+    assert_eq!(plan.status, 202, "{}", String::from_utf8_lossy(&plan.body));
+    let job_id = plan.json()["job_id"].as_str().unwrap().to_string();
+    let (event, _data) = read_sse_terminal(addr, &token, &job_id);
+    assert_eq!(event, "done");
+
+    let prefix = format!("saniwalens-run-{}-", std::process::id());
+    let leftover: Vec<String> = std::env::temp_dir()
+        .read_dir()
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(&prefix))
+        .collect();
+    assert!(leftover.is_empty(), "raw run logs survived: {leftover:?}");
+    assert!(
+        std::env::var_os("SANIWALENS_KEEP_RUN_LOG").is_none(),
+        "the plan worker rewrote the process environment"
+    );
+
+    handle.shutdown();
+}
+
 #[cfg(unix)]
 #[test]
 fn plan_streams_progress_lines_before_done() {

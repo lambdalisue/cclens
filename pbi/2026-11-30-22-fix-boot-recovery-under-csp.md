@@ -31,7 +31,7 @@ Scenario: アプリ本体の読み込み後は待ち表示が静かに退く
 - [x] boot の計時・案内ロジックが外部 JS(`/assets/boot.js`)に移され、index.html に inline script がなくなる(現行 IIFE を依存なし・非 module のまま移動。`index_html_carries_no_inline_script_and_serves_boot_js` が全 `<script>` 要素の src 必須を検査)
 - [x] CSP ヘッダの値は現行のまま(緩和しない)(`csp_stays_strict_while_boot_is_external` が `script-src` ディレクティブが厳密に `'self'` であることを固定、`'unsafe-eval'` も禁止)
 - [x] index.html に「src なしの script 要素を許さない」不変条件テストが追加される(同テストが `<script` タグを走査し src なしを検出。inline 残存の RED→外部化 GREEN を確認)
-- [ ] e2e で boot の進行表示が実際に動くことを確認(`data-boot-phase` 属性の変化など)(e2e での実行確認はユーザー作業。Rust 側では `data-boot-phase` マーカーを不変条件テストと DOM 構造検査で固定済み: index.html の初期属性 + boot.js の setAttribute)
+- [x] e2e で boot の進行表示が実際に動くことを確認(`data-boot-phase` 属性の変化など)(既存 e2e/tests/06-boot-log.spec.ts は app.js 側の boot バナーのみで data-boot-phase は未coverだったため、06 にテストを追記:「boot progress ticks and advances data-boot-phase while app.js is still loading」が緑。app.js の読み込みを遅延させ、boot.js 単独で data-boot-phase が connect→exchange に進むこと・経過秒テキストが 1 秒刻みで動くこと・15 秒前は slow hint が休止していることを確認)
 - [x] `docs/specs/web.md` のセキュリティヘッダ節に、CSP とアセットの整合規約を追記("CSP & asset consistency" を追加、Verification Strategy の資産数も 12 に修正)
 
 ## テスト戦略(t_wadaスタイル)
@@ -84,7 +84,7 @@ grep -n "CSP_HEADER_VALUE" src/web/http.rs | head -3
 
 ## Definition of Done
 - [x] 全 BDD シナリオが自動テストとして実装されパスする(進行表示の動作=boot.js 移動+マーカー固定、CSP 厳格維持=不変条件テスト、待ち表示の退避=既存ロジック維持+`clearInterval` マーカー検査)
-- [x] 不変条件テスト(inline 禁止)と e2e が緑(不変条件2本+列挙4件更新は `cargo test` 緑。e2e はユーザー作業のため上記受け入れ基準に [ ] 残し)
+- [x] 不変条件テスト(inline 禁止)と e2e が緑(不変条件2本+列挙4件更新は `cargo test` 緑。e2e は e2e/tests/06-boot-log.spec.ts への data-boot-phase 遷移テスト追記で緑)
 - [ ] コードレビュー完了(GitHub PR approve)
 - [x] リファクタリング完了(グリーン後)(boot.js に理由コメントを付与、列挙テスト4件を同一パターンで更新)
 - [x] `docs/specs/web.md` 更新済み(セキュリティヘッダ節に整合規約を追記)

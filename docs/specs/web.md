@@ -457,7 +457,11 @@ body).
   `supports_subagent_split`, `supports_skill_usage`, `supports_denials`,
   `gap_notes`), `profiles`, resolved `language` + `language_source`, `frozen`,
   `store_exists`, `store_path`, `analyzed_at`, `session_count`, `project_count`,
-  and `projects`.
+  and `projects`. `profiles` and the startup-resolved language are read
+  best-effort from the live `config.toml`: a missing file is the normal empty
+  case, and a file that cannot be read or parsed degrades to empty profiles
+  after being recorded on stderr — the dashboard page must load without a
+  config file, but never silently.
 
 ### Read Endpoints (Slices 1-2 ― Landed)
 - `GET /api/views/doctor?harness=&scope=&last=&since=&until=` (Slice 1):
@@ -523,7 +527,14 @@ body).
 - `GET /api/config` & `POST /api/config` (Slice 3 Task 2 ― Landed): Inspect and
   update `config.toml` (`default_harness`, `language`, `profiles`). `GET`
   returns the file's own values plus the resolved effective defaults and is
-  allowed under `--frozen`. `POST` (`Origin` + token, `64 KiB` cap,
+  allowed under `--frozen`. The `resolved_*` fields answer what the file
+  alone resolves to (same precedence, flags and locale aside); the startup
+  vote — `--language`, the process locale — lives in `GET /api/meta`.
+  Unlike `/api/meta`'s best-effort read, this surface is strict: a file
+  that cannot be read or parsed is a `500 internal_error`, because the
+  editing surface must not pretend a broken file exists. Both endpoints
+  read the file through the one shared loader (`config_file::load`).
+  `POST` (`Origin` + token, `64 KiB` cap,
   `409 Conflict` under `--frozen`) validates every value before writing
   (known harness / known language / `profile_name_is_valid` names, `400`
   otherwise) and persists through the shared line-based TOML upsert in

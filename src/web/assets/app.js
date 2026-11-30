@@ -1167,15 +1167,18 @@ const actions = {
               if (data.stage === "advisor" && Number.isFinite(data.done)) {
                 opt.plan.events = data.done;
               }
-              // Heartbeats restate the stage and carry no new tool marker,
-              // so only a frame with a `detail` extends the live tail. The
-              // pure helper owns the run-length compression, the raw tail,
-              // and the cap.
-              if (!data.heartbeat && typeof data.detail === "string" && data.detail) {
-                opt.plan.liveLog = pushProgressLine(
-                  Array.isArray(opt.plan.liveLog) ? opt.plan.liveLog : [],
-                  data.detail,
-                );
+              // Heartbeats restate the stage and carry no tool marker; a
+              // regular frame batches every marker since the previous one,
+              // so each extends the live tail in order. The pure helper owns
+              // the run-length compression, the raw tail, and the cap.
+              if (!data.heartbeat && Array.isArray(data.details)) {
+                let log = Array.isArray(opt.plan.liveLog) ? opt.plan.liveLog : [];
+                for (const marker of data.details) {
+                  if (typeof marker === "string" && marker) {
+                    log = pushProgressLine(log, marker);
+                  }
+                }
+                opt.plan.liveLog = log;
               }
             }
             rerender();

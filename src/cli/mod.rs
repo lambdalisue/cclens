@@ -784,7 +784,7 @@ pub(crate) fn run_analyze(
 
 /// [`run_analyze`] reporting its stages to `progress` (the Web worker's
 /// digest); the guard runs inside the prepare stage.
-pub fn run_analyze_with_progress(
+pub(crate) fn run_analyze_with_progress(
     harness: &Harness,
     projects: Option<PathBuf>,
     db: &Path,

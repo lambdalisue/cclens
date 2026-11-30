@@ -504,7 +504,7 @@ fn the_progress_digest_renders_through_one_formatter_and_skips_heartbeats_in_the
         "if (planStreamController === controller)",
     );
     assert!(
-        consumer.contains("!data.heartbeat") && consumer.contains("data.detail"),
-        "only a non-heartbeat frame with a tool marker may extend the live tail"
+        consumer.contains("!data.heartbeat") && consumer.contains("data.details"),
+        "only a non-heartbeat frame's batched tool markers may extend the live tail"
     );
 }

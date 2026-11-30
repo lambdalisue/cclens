@@ -17,10 +17,16 @@ use std::time::Duration;
 /// second reaches the browser as a handful of summaries.
 pub const DIGEST_WINDOW: Duration = Duration::from_millis(250);
 
-/// The longest a running job may stay silent: once this long has passed since
-/// the last frame, the next tick sends a heartbeat restating the current
-/// stage with its elapsed time.
-pub const HEARTBEAT_AFTER: Duration = Duration::from_secs(2);
+/// Once this long has passed since the last frame, the next tick sends a
+/// heartbeat restating the current stage with its elapsed time. The promise
+/// on the wire is "never silent for more than 2 s"; firing at 1.5 s leaves
+/// room for a late ticker wake-up and the trip through the stream.
+pub const HEARTBEAT_AFTER: Duration = Duration::from_millis(1500);
+
+/// The most tool markers one frame carries. Markers are batched rather than
+/// folded away, so the browser's tool tail keeps every call; the cap bounds a
+/// frame's size under a runaway burst, dropping the oldest of that batch.
+pub const MAX_DETAILS_PER_FRAME: usize = 64;
 
 /// The coarse stages a job moves through. The wire name (snake_case) is the
 /// browser's i18n key suffix, so the copy never travels on the stream.
@@ -131,6 +137,9 @@ pub struct DigestFrame {
     pub heartbeat: bool,
     /// How many updates this frame summarizes (0 for a heartbeat).
     pub folded: usize,
+    /// Every `detail` reported since the previous frame, oldest first
+    /// (newest [`MAX_DETAILS_PER_FRAME`] kept; empty for a heartbeat).
+    pub details: Vec<String>,
 }
 
 impl DigestFrame {
@@ -154,7 +163,8 @@ impl DigestFrame {
 ///
 /// - A stage change is sent at once, so the page never lags a transition.
 /// - Updates within one stage are folded: at most one frame per
-///   [`DIGEST_WINDOW`], carrying the newest update.
+///   [`DIGEST_WINDOW`], carrying the newest update plus every `detail`
+///   reported in between, so a marker is batched, never lost.
 /// - When [`HEARTBEAT_AFTER`] has passed since the last frame, [`Digest::tick`]
 ///   sends a heartbeat restating the current stage.
 ///
@@ -168,6 +178,7 @@ pub struct Digest {
     last_emit: Duration,
     /// Updates folded since the last frame that has not been sent yet.
     unsent: usize,
+    pending_details: std::collections::VecDeque<String>,
 }
 
 impl Default for Digest {
@@ -185,6 +196,7 @@ impl Digest {
             stage_started: Duration::ZERO,
             last_emit: Duration::ZERO,
             unsent: 0,
+            pending_details: std::collections::VecDeque::new(),
         }
     }
 
@@ -196,6 +208,12 @@ impl Digest {
             .is_none_or(|current| current.stage != update.stage);
         if stage_changed {
             self.stage_started = now;
+        }
+        if let Some(detail) = &update.detail {
+            if self.pending_details.len() == MAX_DETAILS_PER_FRAME {
+                self.pending_details.pop_front();
+            }
+            self.pending_details.push_back(detail.clone());
         }
         self.current = Some(update);
         self.unsent += 1;
@@ -234,6 +252,11 @@ impl Digest {
     fn emit(&mut self, now: Duration, heartbeat: bool) -> Option<DigestFrame> {
         let update = self.current.clone()?;
         let folded = if heartbeat { 0 } else { self.unsent };
+        let details = if heartbeat {
+            Vec::new()
+        } else {
+            self.pending_details.drain(..).collect()
+        };
         self.unsent = 0;
         self.last_emit = now;
         Some(DigestFrame {
@@ -241,6 +264,7 @@ impl Digest {
             stage_elapsed: now.saturating_sub(self.stage_started),
             heartbeat,
             folded,
+            details,
         })
     }
 }
@@ -303,18 +327,18 @@ mod tests {
     }
 
     #[test]
-    fn heartbeat_fires_exactly_at_two_seconds_of_silence_and_not_before() {
+    fn heartbeat_fires_exactly_at_the_threshold_and_not_before() {
         let mut digest = Digest::default();
         digest.update(ms(0), ProgressUpdate::stage(Stage::Store));
-        assert_eq!(digest.tick(ms(1999)), None);
-        let beat = digest.tick(ms(2000)).expect("2.0s of silence");
+        assert_eq!(digest.tick(ms(1499)), None);
+        let beat = digest.tick(ms(1500)).expect("1.5s of silence");
         assert!(beat.heartbeat);
         assert_eq!(beat.folded, 0);
         assert_eq!(beat.update.stage, Stage::Store);
-        assert_eq!(beat.stage_elapsed, ms(2000));
+        assert_eq!(beat.stage_elapsed, ms(1500));
         assert_eq!(
             digest.next_due(),
-            Some(ms(4000)),
+            Some(ms(3000)),
             "the next beat counts from this one"
         );
     }
@@ -325,9 +349,9 @@ mod tests {
         digest.update(ms(0), ProgressUpdate::counted(Stage::Read, 1, 1));
         digest.update(ms(3000), ProgressUpdate::stage(Stage::Store));
         let beat = digest
-            .tick(ms(5000))
+            .tick(ms(4500))
             .expect("silence after the stage change");
-        assert_eq!(beat.stage_elapsed, ms(2000));
+        assert_eq!(beat.stage_elapsed, ms(1500));
     }
 
     #[test]
@@ -369,6 +393,81 @@ mod tests {
         assert_eq!(worst, HEARTBEAT_AFTER);
     }
 
+    /// The wire promise is "never silent for more than 2s"; the ticker wakes
+    /// a little late and the frame still has to cross the stream, so the
+    /// heartbeat itself must fire well inside that bound.
+    #[test]
+    fn the_heartbeat_leaves_jitter_headroom_under_the_two_second_promise() {
+        const PROMISE: Duration = Duration::from_secs(2);
+        const JITTER_BUDGET: Duration = Duration::from_millis(400);
+        assert!(
+            HEARTBEAT_AFTER + JITTER_BUDGET <= PROMISE,
+            "heartbeat {HEARTBEAT_AFTER:?} leaves no room for scheduling jitter"
+        );
+        let mut digest = Digest::default();
+        digest.update(ms(0), ProgressUpdate::stage(Stage::Store));
+        let mut last = Duration::ZERO;
+        let mut worst = Duration::ZERO;
+        // A ticker that wakes up to 100ms late on every beat.
+        let mut now = Duration::ZERO;
+        while now < Duration::from_secs(20) {
+            now = digest.next_due().unwrap() + ms(100);
+            if digest.tick(now).is_some() {
+                worst = worst.max(now - last);
+                last = now;
+            }
+        }
+        assert!(worst < PROMISE, "worst gap {worst:?}");
+    }
+
+    #[test]
+    fn every_tool_marker_inside_one_window_rides_the_next_frame_in_order() {
+        let mut digest = Digest::default();
+        digest.update(ms(0), ProgressUpdate::tally(Stage::Advisor, 0));
+        digest.update(
+            ms(10),
+            ProgressUpdate::tally(Stage::Advisor, 1).with_detail("→ read"),
+        );
+        digest.update(
+            ms(20),
+            ProgressUpdate::tally(Stage::Advisor, 2).with_detail("→ shell"),
+        );
+        digest.update(
+            ms(30),
+            ProgressUpdate::tally(Stage::Advisor, 3).with_detail("→ shell"),
+        );
+        let frame = digest.tick(DIGEST_WINDOW).expect("window closed");
+        assert_eq!(frame.details, vec!["→ read", "→ shell", "→ shell"]);
+        assert_eq!(frame.update.done, Some(3));
+        let beat = digest
+            .tick(DIGEST_WINDOW + HEARTBEAT_AFTER)
+            .expect("heartbeat");
+        assert!(beat.details.is_empty(), "a heartbeat carries no markers");
+    }
+
+    #[test]
+    fn carried_markers_are_capped_per_frame_keeping_the_newest() {
+        let mut digest = Digest::default();
+        digest.update(ms(0), ProgressUpdate::tally(Stage::Advisor, 0));
+        let burst = MAX_DETAILS_PER_FRAME + 10;
+        for i in 1..=burst {
+            digest.update(
+                ms(1),
+                ProgressUpdate::tally(Stage::Advisor, i).with_detail(format!("→ t{i}")),
+            );
+        }
+        let frame = digest.tick(DIGEST_WINDOW).expect("window closed");
+        assert_eq!(frame.details.len(), MAX_DETAILS_PER_FRAME);
+        assert_eq!(
+            frame.details.last().map(String::as_str),
+            Some(format!("→ t{burst}").as_str())
+        );
+        assert_eq!(
+            frame.folded, burst,
+            "the fold count still covers the whole burst"
+        );
+    }
+
     #[test]
     fn next_due_is_the_window_end_while_updates_wait() {
         let mut digest = Digest::default();
@@ -385,6 +484,7 @@ mod tests {
             stage_elapsed: ms(5400),
             heartbeat: true,
             folded: 0,
+            details: Vec::new(),
         };
         assert_eq!(frame.plain_text(), "read 12/40 (5s elapsed)");
         let tally = DigestFrame {
@@ -392,6 +492,7 @@ mod tests {
             stage_elapsed: ms(0),
             heartbeat: false,
             folded: 1,
+            details: vec!["read".to_string()],
         };
         assert_eq!(
             tally.plain_text(),

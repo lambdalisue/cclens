@@ -148,8 +148,13 @@ server would serialize concurrent reads and block during `analyze`.
   The pure `Digest` (`src/core/progress.rs`, clock injected) sends a stage
   change at once, folds same-stage updates to at most one frame per 250 ms
   window (the rate cap that keeps a burst of hundreds of updates a second
-  readable), and after 2 s without a frame emits a heartbeat restating the
-  stage with its elapsed time. The web shell (`ProgressPump`,
+  readable) while batching every `detail` reported in that window into the
+  frame's `details` (at most 64, newest kept), so the cap thins counts but
+  never drops a tool marker in normal runs, and after 1.5 s without a frame
+  emits a heartbeat restating the stage with its elapsed time. The
+  heartbeat fires at 1.5 s rather than at the 2 s promise itself because the
+  ticker wakes late by scheduling jitter and the frame still has to cross the
+  stream; firing exactly at 2 s made every quiet gap land just over it. The web shell (`ProgressPump`,
   `src/web/progress.rs`) owns the clock and a ticker thread that sleeps to the
   digest's next due time; the worker drops the pump before recording the
   terminal, which stops and joins the ticker, and the registry also drops any
@@ -157,9 +162,11 @@ server would serialize concurrent reads and block during `analyze`.
   Frames carry only the stage, counts, elapsed time, and the fixed-vocabulary
   tool marker — never a path or a prompt body. The replay history is shaped
   for late subscribers rather than as a log: heartbeats are live-only, and
-  each stage keeps its entry frame plus its latest update, so a long run can
-  neither push `started` out of the capped history nor replay a flood of
-  beats. Apply and rollback are synchronous requests answered in one
+  each stage keeps its entry frame plus its latest count-only update, so a
+  long analyze can neither push `started` out of the capped history nor
+  replay a flood of beats; a frame carrying tool markers is always kept
+  (capped like the rest of the history), because those markers are the plan
+  tail a reconnecting reader rebuilds. Apply and rollback are synchronous requests answered in one
   response, not jobs, so they have no stream to digest.
 - **Job terminal guarantee**: A started job always reaches a true terminal
   event (`done` or `error`) no matter how it fails, because a stuck spinner
@@ -595,7 +602,8 @@ body).
   Trigger incremental `analyze` for the selected harness (`202 Accepted` with
   `{ "job_id" }`; `409 Conflict` with `already_running` / `frozen_mode` /
   `harness_locked`) and stream `started`, digest `progress` frames
-  (`stage`, `done`/`total`, `elapsed_ms`, `heartbeat`, `folded`, and a plain
+  (`stage`, `done`/`total`, `elapsed_ms`, `heartbeat`, `folded`, `details`
+  when the frame batches tool markers, and a plain
   English `text`), then `done` with the stats as `text/event-stream` frames
   (token in `X-Saniwalens-Token` header, never in the query).
 - `GET /api/config` & `POST /api/config` (Slice 3 Task 2 ― Landed): Inspect and
@@ -702,11 +710,11 @@ body).
   `tests/web_optimize_api.rs` via a pid file plus a `kill -0` reap assertion).
   The wait defaults to `5m` (`DEFAULT_BRIEFING_TIMEOUT`, shared with the CLI).
   Every rendered progress marker (`→ tool`) the terminal shows also reaches
-  the plan job's digest as the `advisor` stage's `detail` (and the frame's
-  `text`), so the plan tab shows a live tail of what the advisor is doing;
-  markers inside one 250 ms window fold to the newest, heartbeats keep a
-  `.plan-digest` line naming the stage through quiet stretches, and only a
-  non-heartbeat frame with a `detail` extends the tail. The browser
+  the plan job's digest as the `advisor` stage's `detail`, and the next frame
+  carries every marker since the previous one in `details` (joined in its
+  `text`), so the plan tab shows a live tail of what the advisor is doing
+  with no marker lost to the rate cap; heartbeats keep a `.plan-digest` line
+  naming the stage through quiet stretches and never extend the tail. The browser
   compresses the tail itself: consecutive identical labels collapse
   into run-length summaries (`→ shell ×38`, one pure helper
   `pushProgressLine` in `src/web/assets/optimize.js`), alternating kinds are

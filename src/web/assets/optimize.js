@@ -99,6 +99,11 @@ export function parseSseFrame(raw) {
  */
 export function formatProgressDigest(lang, digest, nowMs) {
   if (!digest || typeof digest.stage !== "string") return "";
+  if (!digest.harness) {
+    // Every job frame names its harness; a frame without one is a server
+    // contract break, so say so instead of guessing the unit silently.
+    console.warn("saniwalens progress: frame carries no harness; unit copy falls back to claude");
+  }
   const label = t(lang, `progress.stage_${digest.stage}`, {
     unit: t(lang, `progress.unit_${digest.harness || "claude"}`),
   });

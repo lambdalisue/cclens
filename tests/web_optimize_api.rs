@@ -1091,10 +1091,8 @@ fn plan_streams_progress_lines_before_done() {
                 .to_string()
         })
         .collect();
-    // The replay history keeps each stage's entry frame and its latest
-    // update, so a reader that joins after the run sees the newest marker.
     assert!(
-        texts.iter().any(|text| text.starts_with("→ ")),
+        texts.iter().any(|text| text.contains("read")),
         "progress tail names no tool: {texts:?}"
     );
     for (_, data) in &progress {
@@ -1736,6 +1734,7 @@ fn bulk_progress(job_id: &str, bytes: usize) -> JobEvent {
             stage_elapsed: Duration::ZERO,
             heartbeat: false,
             folded: 1,
+            details: vec!["x".repeat(bytes)],
         },
     )
 }

@@ -2740,9 +2740,10 @@ fn integration_analyze_streams_stage_progress_between_started_and_done() {
     handle.shutdown();
 }
 
-/// A stage that reports nothing for over 2s still streams heartbeat
-/// `progress` frames, restating the stage, while the job runs; none of them
-/// stay in the replay history.
+/// A stage that reports nothing for several seconds still streams heartbeat
+/// `progress` frames, restating the stage, so the stream is never silent for
+/// more than 2s as a live reader sees it; none of the beats stay in the
+/// replay history.
 #[test]
 fn integration_a_slow_analyze_stage_streams_heartbeats() {
     use saniwalens::core::progress::{ProgressUpdate, Stage};
@@ -2755,7 +2756,7 @@ fn integration_a_slow_analyze_stage_streams_heartbeats() {
     let hook: AnalyzeHook = Arc::new(move |_, _, _, progress| {
         progress.report(ProgressUpdate::stage(Stage::Store));
         let _ = entered_tx.lock().unwrap().send(());
-        std::thread::sleep(Duration::from_millis(2600));
+        std::thread::sleep(Duration::from_millis(5000));
         Ok(AnalyzeStats {
             sessions: 0,
             skipped: 0,
@@ -2777,15 +2778,40 @@ fn integration_a_slow_analyze_stage_streams_heartbeats() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the worker entered the slow stage");
     let mut sse = open_sse(addr, &token, &job_id);
-    let frames = sse_frames(&read_sse_chunks(&mut sse));
-    let beats: Vec<&serde_json::Value> = frames
+    // Time each frame as it arrives on the socket: the gap a live reader
+    // sees is the server's guarantee, independent of any client repaint.
+    let mut timed: Vec<(Instant, String, serde_json::Value)> = Vec::new();
+    loop {
+        let chunk = read_one_sse_chunk(&mut sse);
+        let at = Instant::now();
+        let frames = sse_frames(&[chunk]);
+        let terminal = frames
+            .iter()
+            .any(|(event, _)| event == "done" || event == "error");
+        timed.extend(frames.into_iter().map(|(event, data)| (at, event, data)));
+        if terminal {
+            break;
+        }
+    }
+    let worst = timed
+        .windows(2)
+        .map(|pair| pair[1].0 - pair[0].0)
+        .max()
+        .expect("more than one frame");
+    let summary: Vec<(&String, &serde_json::Value)> =
+        timed.iter().map(|(_, event, data)| (event, data)).collect();
+    assert!(
+        worst <= Duration::from_secs(2),
+        "the stream went silent for {worst:?}: {summary:?}"
+    );
+    let beats: Vec<&serde_json::Value> = timed
         .iter()
-        .filter(|(event, data)| event == "progress" && data["heartbeat"] == true)
-        .map(|(_, data)| data)
+        .filter(|(_, event, data)| event == "progress" && data["heartbeat"] == true)
+        .map(|(_, _, data)| data)
         .collect();
-    assert!(!beats.is_empty(), "no heartbeat in {frames:?}");
+    assert!(beats.len() >= 2, "too few heartbeats in {summary:?}");
     assert!(beats.iter().all(|beat| beat["stage"] == "store"));
-    assert!(beats[0]["elapsed_ms"].as_u64().unwrap() >= 2000);
+    assert!(beats[0]["elapsed_ms"].as_u64().unwrap() >= 1500);
 
     let mut replay = open_sse(addr, &token, &job_id);
     let replayed = sse_frames(&read_sse_chunks(&mut replay));

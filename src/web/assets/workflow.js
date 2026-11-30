@@ -116,7 +116,7 @@ function paintDigest(lang) {
 /**
  * Drive the running copy with a local timer: the overall elapsed seconds
  * against `startedAt`, and the digest line, whose stage and counts come from
- * the server's `progress` frames (at most 2 s apart, heartbeats included)
+ * the server's `progress` frames (heartbeats every 1.5 s of silence)
  * while its seconds run on locally between them. Each interval tick paints
  * only while its node stays mounted: an unmounted band (another tab) stops
  * the timer instead of ticking into a detached node, and the next

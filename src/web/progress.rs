@@ -29,6 +29,11 @@ struct Shared {
 impl Shared {
     /// Run `step` on the digest at the current offset and emit its frame
     /// while still holding the lock, so frames leave in decision order.
+    ///
+    /// Lock order: this digest mutex, then (inside `emit`) the job
+    /// registry's manager lock and the record's state lock. Nothing in the
+    /// registry calls back into a pump, so the order never reverses and the
+    /// worker and ticker threads cannot deadlock on it.
     fn step(&self, step: impl FnOnce(&mut Digest, Duration) -> Option<DigestFrame>) {
         let mut digest = self
             .digest

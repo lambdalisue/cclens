@@ -131,10 +131,10 @@ pub enum JobEvent {
     },
     /// One digest frame of a running job (`core::progress::Digest`): the
     /// stage, its counts, the time spent in it, and whether the frame is a
-    /// heartbeat. Never terminal. `text` is the advisor's tool marker when
-    /// the frame carries one (the same short text the terminal shows), else
-    /// a plain English summary; the browser renders its own copy from the
-    /// structured fields.
+    /// heartbeat. Never terminal. `details` are the advisor's tool markers
+    /// batched since the previous frame (the same short text the terminal
+    /// shows); `text` joins them, or is a plain English summary when there
+    /// are none. The browser renders its own copy from the structured fields.
     Progress {
         job_id: String,
         harness: String,
@@ -143,8 +143,8 @@ pub enum JobEvent {
         done: Option<usize>,
         #[serde(skip_serializing_if = "Option::is_none")]
         total: Option<usize>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        details: Vec<String>,
         elapsed_ms: u64,
         heartbeat: bool,
         folded: usize,
@@ -232,11 +232,15 @@ impl JobEvent {
             stage: update.stage,
             done: update.done,
             total: update.total,
-            detail: update.detail.clone(),
+            details: frame.details.clone(),
             elapsed_ms: u64::try_from(frame.stage_elapsed.as_millis()).unwrap_or(u64::MAX),
             heartbeat: frame.heartbeat,
             folded: frame.folded,
-            text: update.detail.clone().unwrap_or_else(|| frame.plain_text()),
+            text: if frame.details.is_empty() {
+                frame.plain_text()
+            } else {
+                frame.details.join(" ")
+            },
         }
     }
 
@@ -306,14 +310,25 @@ struct JobState {
 
 impl JobState {
     /// Store `event` for replay. Heartbeats are live-only, and a stage keeps
-    /// at most its entry frame plus its latest update, so a long run cannot
-    /// push `started` out of the capped history or replay a flood of beats.
+    /// at most its entry frame plus its latest count-only update, so a long
+    /// run cannot push `started` out of the capped history or replay a flood
+    /// of beats. A frame carrying tool markers is always appended: the
+    /// markers are the plan tail a reconnecting reader rebuilds, and the
+    /// digest already caps how often such frames arrive.
     fn remember(&mut self, event: &JobEvent) {
         if let JobEvent::Progress {
-            stage, heartbeat, ..
+            stage,
+            heartbeat,
+            details,
+            ..
         } = event
         {
             if *heartbeat {
+                return;
+            }
+            if !details.is_empty() {
+                self.tail_replaceable = false;
+                self.push_capped(event);
                 return;
             }
             let same_stage = matches!(
@@ -330,6 +345,10 @@ impl JobState {
         } else {
             self.tail_replaceable = false;
         }
+        self.push_capped(event);
+    }
+
+    fn push_capped(&mut self, event: &JobEvent) {
         self.events.push(event.clone());
         if self.events.len() > MAX_JOB_EVENTS {
             let overflow = self.events.len() - MAX_JOB_EVENTS;
@@ -745,11 +764,17 @@ mod tests {
     }
 
     fn frame(update: ProgressUpdate, heartbeat: bool) -> DigestFrame {
+        let details = if heartbeat {
+            Vec::new()
+        } else {
+            update.detail.iter().cloned().collect()
+        };
         DigestFrame {
             update,
             stage_elapsed: std::time::Duration::from_millis(5400),
             heartbeat,
             folded: usize::from(!heartbeat),
+            details,
         }
     }
 
@@ -795,15 +820,53 @@ mod tests {
     }
 
     #[test]
-    fn a_detail_frame_keeps_the_terminal_tool_marker_as_its_text() {
-        let event = progress(
-            "job-1",
-            ProgressUpdate::tally(Stage::Advisor, 1).with_detail("→ read"),
+    fn a_batched_frame_carries_every_tool_marker_and_names_them_in_its_text() {
+        let mut batched = frame(
+            ProgressUpdate::tally(Stage::Advisor, 2).with_detail("→ shell"),
+            false,
         );
-        let JobEvent::Progress { text, .. } = event else {
-            panic!("progress constructor builds a progress event");
-        };
-        assert_eq!(text, "→ read");
+        batched.details = vec!["→ read".to_string(), "→ shell".to_string()];
+        let event = JobEvent::progress("job-1", Harness::Opencode, &batched);
+        let body: serde_json::Value = serde_json::from_str(
+            event
+                .sse_text()
+                .strip_prefix("event: progress\ndata: ")
+                .expect("progress event name")
+                .trim_end(),
+        )
+        .expect("progress frame carries JSON");
+        assert_eq!(body["details"], serde_json::json!(["→ read", "→ shell"]));
+        assert_eq!(body["text"], "→ read → shell");
+    }
+
+    #[test]
+    fn frames_carrying_tool_markers_are_all_kept_for_replay() {
+        let jobs = manager();
+        assert!(jobs.try_start("job-1", Harness::Opencode));
+        jobs.push_event(
+            "job-1",
+            progress("job-1", ProgressUpdate::tally(Stage::Advisor, 0)),
+        );
+        for (i, tool) in ["→ read", "→ shell", "→ read"].into_iter().enumerate() {
+            jobs.push_event(
+                "job-1",
+                progress(
+                    "job-1",
+                    ProgressUpdate::tally(Stage::Advisor, i + 1).with_detail(tool),
+                ),
+            );
+        }
+        let (history, _) = jobs.subscribe("job-1").expect("known job");
+        let texts: Vec<&str> = history
+            .iter()
+            .filter_map(|event| match event {
+                JobEvent::Progress { details, .. } if !details.is_empty() => {
+                    Some(details[0].as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["→ read", "→ shell", "→ read"]);
     }
 
     #[test]

@@ -28,24 +28,24 @@ Scenario: keep の指定は実行ごとの引数で伝わる
 ```
 
 ## 受け入れ基準
-- [ ] 1 行あたり・実行あたりの出力上限がある。超過は明示的な失敗になり、上限値は既存の `PLAN_MAX_BYTES` 系と整合する
-- [ ] ログ書き込みも同じ上限で打ち切られる(ディスクへの無上限追記がない)
-- [ ] keep の指定が環境変数ではなく実行パラメータで伝わる(プロセス全体の env 書き換えがなくなる)
-- [ ] Web の成功実行では生ログが削除される(失敗時の残置は現行どおり、ただしパスの開示方針は PBI 14 に委ねる)
-- [ ] `docs/specs/cli.md`(headless)に上限とログの規約を追記
+- [x] 1 行あたり・実行あたりの出力上限がある。超過は明示的な失敗になり、上限値は既存の `PLAN_MAX_BYTES` 系と整合する — reader を `read_bounded_piece` に置換し、行長・総量とも `RUN_OUTPUT_BUDGET`(=`PLAN_MAX_BYTES` 由来の導出定数、単一ソース)で停止。超過は型付き `RunOutputOverBudget`(anyhow chain で downcast 可能)で、timeout と誤分類されない。テスト `the_piece_budget_boundary_is_exact` / `the_run_total_budget_is_charged_across_pieces` / `a_giant_single_line_fails_explicitly_within_the_budget` / `an_unterminated_final_piece_still_returns`。なお 1 倍ではなく 4 倍導出にした理由: 実セッションは plan 素材 64KB を超える tool JSONL を正当に流す(PBI 2026-11-21-24 の truncation marker が存在する程度に)。1 倍だと当該 marker 機構が死滅し verbose な --apply セッションが回帰するため、ハード上限は対応帯域の上に置いた
+- [x] ログ書き込みも同じ上限で打ち切られる(ディスクへの無上限追記がない) — reader が同一バジェットで停止するためログ総量もバジェット内。`a_giant_single_line_fails_explicitly_within_the_budget` がログ長を検証
+- [x] keep の指定が環境変数ではなく実行パラメータで伝わる(プロセス全体の env 書き換えがなくなる) — `PlanRunParams.keep` / `ShutdownAwareAdvisor.keep` を追加し、worker の `unsafe { std::env::set_var }` を削除。CLI の env 読み(`SANIWALENS_KEEP_RUN_LOG=1`)は既存利用者のため維持
+- [x] Web の成功実行では生ログが削除される(失敗時の残置は現行どおり、ただしパスの開示方針は PBI 14 に委ねる) — 成功時の削除は現行どおり + 読み取り失敗経路でも削除するよう修正。E2E `a_successful_web_plan_run_leaves_no_raw_log_and_no_env_write`(temp に痕跡なし・env 非改変)
+- [x] `docs/specs/cli.md`(headless)に上限とログの規約を追記 — 済(PBI 08 で陳腐化したステータス行の記述も同節から削除)
 
 ## テスト戦略(t_wadaスタイル)
 
 ### E2Eテスト
-- 既存の stub advisor e2e が壊れないこと(回帰)
+- 既存の stub advisor e2e が壊れないこと(回帰) — `cargo test` 1392 件全 Green(web_optimize_api / e2e_golden_harness を含む)。handoff の truncation marker テスト(PBI 2026-11-21-24)もフィクスチャ変更なしで Green
 
 ### 統合テスト
-- 巨大 1 行を出す stub(unix)→ 実行が明示的失敗で終わり、ログは上限内
-- Web での成功実行 → 生ログが存在しない
+- 巨大 1 行を出す stub(unix)→ 実行が明示的失敗で終わり、ログは上限内 — `a_giant_single_line_fails_explicitly_within_the_budget`(型付き失敗、メッセージに timeout を含まない、ログ ≤ バジェット)
+- Web での成功実行 → 生ログが存在しない — `a_successful_web_plan_run_leaves_no_raw_log_and_no_env_write`
 
 ### 単体テスト
-- 行長・総量上限の判定(境界値: 上限ちょうど/1 バイト超)
-- keep パラメータの伝播(env を読まないことの pin)
+- 行長・総量上限の判定(境界値: 上限ちょうど/1 バイト超) — `the_piece_budget_boundary_is_exact` / `the_run_total_budget_is_charged_across_pieces`、EOF の未終端 piece も `an_unterminated_final_piece_still_returns` で固定
+- keep パラメータの伝播(env を読まないことの pin) — E2E が `SANIWALENS_KEEP_RUN_LOG` 非改変を検証、分類は `plan_timeout_maps_by_message_signature` / `a_typed_over_budget_run_failure_is_its_own_kind`
 
 ## 実装アプローチ
 - **Outside-In**: 統合テスト(巨大出力、web 成功後のログ不在)を赤で書く
@@ -84,8 +84,8 @@ grep -n "KEEP_RUN_LOG_ENV\|set_var" src/web/optimize.rs src/cli/headless.rs
 - 上限超過の失敗は「timeout」と誤分類されやすい(PBI 14 の文字列照合)。明示的な種別を返し、14 と合わせる
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 巨大出力・ログ衛生のテストが緑
+- [x] 全 BDD シナリオが自動テストとして実装されパスする
+- [x] 巨大出力・ログ衛生のテストが緑
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/cli.md` 更新済み
+- [x] リファクタリング完了(グリーン後) — 上限判定を `read_bounded_piece` 純関数に切り出し、失敗分類を `classify_run_error` に集約(PBI 14 の文字列照合からの脱却地点)
+- [x] `docs/specs/cli.md` 更新済み

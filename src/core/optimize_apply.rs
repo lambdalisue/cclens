@@ -392,6 +392,21 @@ pub struct ProposalOnly {
     pub line: usize,
 }
 
+/// The plan block shape, verbatim: the one example the headless instructions
+/// teach the advisor and the one shape [`parse_plan`] reads — a single source
+/// both sides derive from, with the prompt-example→parser contract test
+/// pinning the agreement. The path is deliberately a placeholder that names
+/// nothing real, so an advisor echoing the example back can never turn it into
+/// an applied edit (the allowlist refuses the path at apply time).
+pub const PLAN_BLOCK_EXAMPLE: &str = "\
+### change /absolute/path/to/config.json
+sha-before: 0000000000000000000000000000000000000000000000000000000000000000
+--- before
+the file's current content, verbatim
+--- after
+the file's new content, verbatim
+--- end";
+
 /// A parsed plan: auto-applicable changes versus human-review items. An empty
 /// plan (free prose, no blocks) parses to empty halves, not an error.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -422,19 +437,17 @@ impl std::error::Error for PlanParseError {}
 
 /// Parse plan text into applicable changes and proposal-only items.
 ///
-/// The strict block shape is:
-/// ```text
-/// ### change <path>
-/// sha-before: <64 lowercase hex>
-/// --- before
-/// <original lines>
-/// --- after
-/// <replacement lines>
-/// --- end
-/// ```
+/// The strict block shape is [`PLAN_BLOCK_EXAMPLE`] verbatim: `### change
+/// <path>`, a `sha-before:` line with 64 lowercase hex characters, and the
+/// `--- before` / `--- after` / `--- end` fences, all spelled exactly — case
+/// and spacing are part of the contract.
+///
 /// A `### change` block with any defect (empty path, malformed hash,
 /// missing fence) becomes a [`ProposalOnly`] item — never an applicable
 /// change — so ambiguous advisor prose cannot turn into an automatic edit.
+/// A header that *intends* a block but misses the spelling (`### Change`,
+/// leading whitespace, no path) also quarantines: a near miss must never
+/// vanish silently into an empty plan.
 pub fn parse_plan(text: &str) -> Result<ParsedPlan, PlanParseError> {
     if text.len() > PLAN_PARSE_MAX_BYTES {
         return Err(PlanParseError::OverBudget { bytes: text.len() });
@@ -445,6 +458,16 @@ pub fn parse_plan(text: &str) -> Result<ParsedPlan, PlanParseError> {
     while i < lines.len() {
         let line_no = i + 1;
         let Some(path_text) = lines[i].strip_prefix("### change ") else {
+            if intended_change_header(lines[i]) {
+                plan.proposal_only.push(ProposalOnly {
+                    path: None,
+                    reason: "a change-like header is not spelled exactly \
+                             `### change <path>` (case, spacing, and the path are part of \
+                             the contract; see the shape the instructions teach)"
+                        .to_string(),
+                    line: line_no,
+                });
+            }
             i += 1;
             continue;
         };
@@ -537,6 +560,22 @@ pub fn parse_plan(text: &str) -> Result<ParsedPlan, PlanParseError> {
         });
     }
     Ok(plan)
+}
+
+/// Whether a line looks like it intends a `### change` block header but does
+/// not spell it exactly — a case variant (`### Change`), leading whitespace,
+/// a glued form (`###change`), or a bare header with no path. Prose headings
+/// like `### changes to make` do not count: after `change` must come the
+/// line's end or whitespace, so ordinary plan prose stays out of quarantine.
+fn intended_change_header(line: &str) -> bool {
+    let Some(rest) = line.trim().strip_prefix("###").map(str::trim_start) else {
+        return false;
+    };
+    let after = match rest.get(..6) {
+        Some(head) if head.eq_ignore_ascii_case("change") => &rest[6..],
+        _ => return false,
+    };
+    after.is_empty() || after.starts_with(char::is_whitespace)
 }
 
 // ---- line diff ----
@@ -816,6 +855,55 @@ mod tests {
         // At the cap the text still parses; one byte more refuses.
         let filler = "x".repeat(PLAN_PARSE_MAX_BYTES);
         assert!(parse_plan(&filler).is_ok());
+    }
+
+    #[test]
+    fn plan_parser_quarantines_a_near_miss_change_header() {
+        // A header that intends a block but misses the exact spelling
+        // (`### Change`, stray leading whitespace, no path at all) must not
+        // vanish silently: it quarantines with a reason, so an advisor's
+        // near-miss output is visible instead of an empty plan with no trace.
+        let body = format!(
+            "sha-before: {}\n--- before\nold\n--- after\nnew\n--- end\n",
+            sha256_hex(b"old\n")
+        );
+        for header in [
+            "### Change /tmp/example/repo/AGENTS.md",
+            "  ### change /tmp/example/repo/AGENTS.md",
+            "###change /tmp/example/repo/AGENTS.md",
+            "### change",
+        ] {
+            let parsed = parse_plan(&format!("{header}\n{body}")).unwrap();
+            assert!(parsed.applicable.is_empty(), "{header}");
+            assert_eq!(parsed.proposal_only.len(), 1, "{header}");
+            assert!(
+                parsed.proposal_only[0].reason.contains("### change"),
+                "{header}: {}",
+                parsed.proposal_only[0].reason
+            );
+        }
+    }
+
+    #[test]
+    fn plan_parser_quarantines_fence_whitespace_variants_loudly() {
+        // Fence lines are matched exactly, and a variant (`--- before ` with a
+        // trailing space) quarantines the block with the fence reason — never
+        // a silent skip that would read as an empty plan.
+        let header = format!(
+            "### change /tmp/example/repo/AGENTS.md\nsha-before: {}\n",
+            sha256_hex(b"old\n")
+        );
+        let parsed = parse_plan(&format!(
+            "{header}--- before \nold\n--- after\nnew\n--- end\n"
+        ))
+        .unwrap();
+        assert!(parsed.applicable.is_empty());
+        assert_eq!(parsed.proposal_only.len(), 1);
+        assert!(
+            parsed.proposal_only[0].reason.contains("fence"),
+            "{}",
+            parsed.proposal_only[0].reason
+        );
     }
 
     #[test]

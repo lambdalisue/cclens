@@ -11,7 +11,7 @@
 //! (`docs/specs/harness.md`).
 
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -169,10 +169,10 @@ impl HeadlessRun {
                 return Ok(status);
             }
             if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                anyhow::bail!("the server shut down while the advisor was running");
+                return Err(anyhow::Error::new(RunInterrupted));
             }
             if Instant::now() >= deadline {
-                anyhow::bail!("the advisor did not exit before the timeout");
+                return Err(anyhow::Error::new(RunTimeout));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -260,6 +260,35 @@ pub(crate) fn resolve_timeout(value: Option<&str>) -> Result<Option<Duration>> {
 /// The context prefix that carries the raw log's path. One constant so the
 /// failure path and the test-side reader cannot drift apart.
 const RAW_LOG_CONTEXT: &str = "raw output";
+
+/// The run hit the `HeadlessRun` deadline: the child is killed and reaped on
+/// the way out. Its own type, so no downstream classifier ever re-derives a
+/// deadline from prose — the word "timeout" in some other message cannot
+/// become one, and a wording change cannot unmake one.
+#[derive(Debug)]
+pub(crate) struct RunTimeout;
+
+impl std::fmt::Display for RunTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the advisor did not finish before the timeout")
+    }
+}
+
+impl std::error::Error for RunTimeout {}
+
+/// The server shut the run down: an interruption, never a deadline. Its own
+/// type for the same reason — the shutdown path must stay distinguishable
+/// from every deadline failure.
+#[derive(Debug)]
+pub(crate) struct RunInterrupted;
+
+impl std::fmt::Display for RunInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server shut down while the advisor was running")
+    }
+}
+
+impl std::error::Error for RunInterrupted {}
 
 /// The environment variable that keeps the advisor's raw run log after a
 /// successful headless run, for post-mortem inspection. Mirrors
@@ -393,6 +422,101 @@ enum RawSink<'a> {
     Stream(&'a mut dyn Write),
 }
 
+/// The run-output budget, in bytes: derived from [`PLAN_MAX_BYTES`], the cap
+/// the downstream readers enforce — one source, no drift. The multiple is
+/// deliberate: a real session legitimately streams more raw JSONL tool noise
+/// than the `PLAN_MAX_BYTES` of plan material that gets read back (the
+/// capture's capped read and its truncation marker exist for exactly that
+/// band), so the hard stop sits above the supported band and is the typed
+/// backstop for runaway output, never a silent clip.
+const RUN_OUTPUT_BUDGET: usize = 4 * super::handoff::PLAN_MAX_BYTES;
+
+/// Why a run's output was refused: the current line or the whole output
+/// passed [`RUN_OUTPUT_BUDGET`]. Its own type — not a string signature — so
+/// no downstream classifier can mistake it for a deadline failure, and the
+/// failure says what actually happened.
+#[derive(Debug)]
+pub(crate) struct RunOutputOverBudget {
+    pub(crate) bytes: usize,
+}
+
+impl std::fmt::Display for RunOutputOverBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the advisor's output passed the {RUN_OUTPUT_BUDGET}-byte run budget at {} bytes",
+            self.bytes
+        )
+    }
+}
+
+impl std::error::Error for RunOutputOverBudget {}
+
+/// How reading one bounded piece ended: a piece, end of stream, an I/O error,
+/// or the typed over-budget refusal.
+#[derive(Debug)]
+enum PieceError {
+    Io(std::io::Error),
+    OverBudget(RunOutputOverBudget),
+}
+
+/// Read one newline-terminated piece (the terminator included) from `source`
+/// without ever holding more than the budget in memory: the piece grows in
+/// buffered steps, and once either the piece (one line) or the run total
+/// (`used`, charged here) passes the budget the read fails with the typed
+/// over-budget error instead of growing without limit — so the channel and
+/// the run log are bounded by the same constant the downstream readers use.
+/// `Ok(None)` is end of stream; a final unterminated piece still returns.
+fn read_bounded_piece(
+    source: &mut impl std::io::BufRead,
+    piece: &mut Vec<u8>,
+    used: &mut usize,
+) -> Result<Option<()>, PieceError> {
+    piece.clear();
+    loop {
+        let available = match source.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(PieceError::Io(err)),
+        };
+        if available.is_empty() {
+            return if piece.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(()))
+            };
+        }
+        let take = available
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(available.len(), |nl| nl + 1);
+        let terminated = available[take - 1] == b'\n';
+        *used += take;
+        piece.extend_from_slice(&available[..take]);
+        source.consume(take);
+        if piece.len() > RUN_OUTPUT_BUDGET || *used > RUN_OUTPUT_BUDGET {
+            return Err(PieceError::OverBudget(RunOutputOverBudget { bytes: *used }));
+        }
+        if terminated {
+            return Ok(Some(()));
+        }
+    }
+}
+
+/// Decode a piece as one rendered line: strip the terminator the way
+/// `BufRead::lines` does and require UTF-8 as it did, so the quiet run's
+/// downstream rendering sees exactly the lines it always saw.
+fn decode_piece(piece: &[u8]) -> std::io::Result<String> {
+    let body = piece.strip_suffix(b"\n").unwrap_or(piece);
+    let body = body.strip_suffix(b"\r").unwrap_or(body);
+    String::from_utf8(body.to_vec()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
+}
+
 /// The shared skeleton of both logged runs: start the guard, bound the wait,
 /// drive the chosen sink, then apply the run-log lifecycle.
 #[allow(clippy::too_many_arguments)]
@@ -497,13 +621,37 @@ fn drive_render(
 ) -> Result<(ExitStatus, bool)> {
     let stdout = spawn_piped(run, binary, leading, prompt)?;
 
-    // A reader thread makes the deadline reach the blocking `read_line`: the
-    // main loop waits on the channel, so a hung child cannot pin it.
+    // A reader thread makes the deadline reach the blocking read: the main
+    // loop waits on the channel, so a hung child cannot pin it. The reader
+    // ingests bounded pieces, so a model-influenced firehose fails the run
+    // at the budget instead of ballooning the channel or the log.
     let (line_tx, line_rx) = channel();
     let reader = std::thread::spawn(move || {
-        for line in std::io::BufReader::new(stdout).lines() {
-            if line_tx.send(line).is_err() {
-                break;
+        let mut source = std::io::BufReader::new(stdout);
+        let mut piece = Vec::new();
+        let mut used = 0usize;
+        loop {
+            match read_bounded_piece(&mut source, &mut piece, &mut used) {
+                Ok(Some(())) => match decode_piece(&piece) {
+                    Ok(line) => {
+                        if line_tx.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = line_tx.send(Err(anyhow::Error::new(err)));
+                        break;
+                    }
+                },
+                Ok(None) => break,
+                Err(PieceError::OverBudget(over)) => {
+                    let _ = line_tx.send(Err(anyhow::Error::new(over)));
+                    break;
+                }
+                Err(PieceError::Io(err)) => {
+                    let _ = line_tx.send(Err(anyhow::Error::new(err)));
+                    break;
+                }
             }
         }
     });
@@ -563,18 +711,26 @@ fn drive_stream(
 
     let (chunk_tx, chunk_rx) = channel();
     let reader = std::thread::spawn(move || {
+        // The same bounded ingestion as the quiet run: pieces stop at the
+        // budget, so the raw relay and the log cannot grow without limit.
         let mut source = std::io::BufReader::new(stdout);
-        let mut chunk = Vec::new();
+        let mut piece = Vec::new();
+        let mut used = 0usize;
         loop {
-            match source.read_until(b'\n', &mut chunk) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if chunk_tx.send(Ok(std::mem::take(&mut chunk))).is_err() {
+            match read_bounded_piece(&mut source, &mut piece, &mut used) {
+                Ok(Some(())) => {
+                    let chunk = std::mem::take(&mut piece);
+                    if chunk_tx.send(Ok(chunk)).is_err() {
                         break;
                     }
                 }
-                Err(err) => {
-                    let _ = chunk_tx.send(Err(err));
+                Ok(None) => break,
+                Err(PieceError::OverBudget(over)) => {
+                    let _ = chunk_tx.send(Err(anyhow::Error::new(over)));
+                    break;
+                }
+                Err(PieceError::Io(err)) => {
+                    let _ = chunk_tx.send(Err(anyhow::Error::new(err)));
                     break;
                 }
             }
@@ -620,13 +776,15 @@ const STOP_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// The next item from the reader, or `None` when the reader disconnected.
 /// With a deadline, a silent child becomes a timeout instead of an indefinite
 /// wait; with `stop` set, a server shutdown bails promptly so the guard drops
-/// — and reaps — instead of waiting out the deadline. Generic over the item the reader sends — rendered runs send lines,
-/// the verbose stream sends raw chunks.
+/// — and reaps — instead of waiting out the deadline. Generic over the item
+/// the reader sends — rendered runs send lines, the verbose stream sends raw
+/// chunks; errors travel as anyhow so a typed failure (the run-budget
+/// refusal) keeps its type down the caller's chain.
 fn next_line<T>(
-    lines: &Receiver<std::io::Result<T>>,
+    lines: &Receiver<Result<T, anyhow::Error>>,
     deadline: Option<Instant>,
     stop: Option<&AtomicBool>,
-) -> Result<Option<std::io::Result<T>>> {
+) -> Result<Option<Result<T, anyhow::Error>>> {
     if deadline.is_none() && stop.is_none() {
         return match lines.recv() {
             Ok(line) => Ok(Some(line)),
@@ -635,11 +793,11 @@ fn next_line<T>(
     }
     loop {
         if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            anyhow::bail!("the server shut down while the advisor was running");
+            return Err(anyhow::Error::new(RunInterrupted));
         }
         let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
         if remaining.is_some_and(|left| left.is_zero()) {
-            anyhow::bail!("the advisor did not finish before the timeout");
+            return Err(anyhow::Error::new(RunTimeout));
         }
         let wait = remaining.map_or(STOP_POLL_INTERVAL, |left| left.min(STOP_POLL_INTERVAL));
         match lines.recv_timeout(wait) {
@@ -693,6 +851,167 @@ mod tests {
         assert!(!should_remove_run_log(true, true));
         assert!(!should_remove_run_log(false, false));
         assert!(!should_remove_run_log(false, true));
+    }
+
+    #[test]
+    fn the_piece_budget_boundary_is_exact() {
+        // A piece exactly at the budget passes; one byte over refuses with
+        // the typed over-budget error naming the run total.
+        let line = format!("{}\n", "A".repeat(RUN_OUTPUT_BUDGET - 1));
+        let mut source: &[u8] = line.as_bytes();
+        let mut piece = Vec::new();
+        let mut used = 0usize;
+        assert!(
+            read_bounded_piece(&mut source, &mut piece, &mut used)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(piece.len(), RUN_OUTPUT_BUDGET);
+
+        let line = format!("{}\n", "A".repeat(RUN_OUTPUT_BUDGET));
+        let mut source: &[u8] = line.as_bytes();
+        let mut piece = Vec::new();
+        let mut used = 0usize;
+        assert!(matches!(
+            read_bounded_piece(&mut source, &mut piece, &mut used),
+            Err(PieceError::OverBudget(_))
+        ));
+    }
+
+    #[test]
+    fn the_run_total_budget_is_charged_across_pieces() {
+        // Pieces summing to exactly the budget pass; the first byte past it
+        // refuses, so a firehose of small lines cannot outgrow the run.
+        let half = RUN_OUTPUT_BUDGET / 2;
+        let data = format!(
+            "{}\n{}\n{}\n",
+            "A".repeat(half - 1),
+            "B".repeat(half - 1),
+            "C"
+        );
+        let mut source: &[u8] = data.as_bytes();
+        let mut piece = Vec::new();
+        let mut used = 0usize;
+        assert!(
+            read_bounded_piece(&mut source, &mut piece, &mut used)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            read_bounded_piece(&mut source, &mut piece, &mut used)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(used, RUN_OUTPUT_BUDGET);
+        assert!(matches!(
+            read_bounded_piece(&mut source, &mut piece, &mut used),
+            Err(PieceError::OverBudget(_))
+        ));
+    }
+
+    #[test]
+    fn an_unterminated_final_piece_still_returns() {
+        // EOF with leftover bytes is a final piece, not a silent loss — the
+        // advisor's last line may lack its newline.
+        let mut source: &[u8] = b"last line without newline";
+        let mut piece = Vec::new();
+        let mut used = 0usize;
+        assert!(
+            read_bounded_piece(&mut source, &mut piece, &mut used)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(piece, b"last line without newline");
+        let mut piece = Vec::new();
+        assert!(
+            read_bounded_piece(&mut source, &mut piece, &mut used)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_deadline_failure_is_typed() {
+        // A run killed at its deadline carries the typed deadline failure, so
+        // no classifier ever re-derives a deadline from prose.
+        let err = run_headless(
+            "/bin/sh",
+            &["-c", "sleep 30"],
+            "ignored",
+            None,
+            fast_beat(),
+            Some(Duration::from_millis(50)),
+            false,
+        )
+        .expect_err("the deadline ends the run");
+        assert!(
+            err.chain()
+                .any(|cause| cause.downcast_ref::<RunTimeout>().is_some()),
+            "{err:#}"
+        );
+        assert!(
+            err.chain()
+                .any(|cause| cause.to_string().contains("timeout")),
+            "the deadline still names itself: {err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shutdown_failure_is_typed() {
+        // A server shutdown during the run is the typed interruption — never
+        // a deadline failure by word or by accident.
+        let stop = AtomicBool::new(true);
+        let err = run_headless_abortable_with_progress(
+            "/bin/sh",
+            &["-c", "sleep 30"],
+            "ignored",
+            None,
+            fast_beat(),
+            Some(Duration::from_secs(30)),
+            false,
+            &stop,
+            None,
+        )
+        .expect_err("the shutdown flag ends the run");
+        assert!(
+            err.chain()
+                .any(|cause| cause.downcast_ref::<RunInterrupted>().is_some()),
+            "{err:#}"
+        );
+        assert!(!err.to_string().contains("timeout"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_giant_single_line_fails_explicitly_within_the_budget() {
+        // The stub floods one newline-free line past the run budget: the run
+        // must end in the typed over-budget failure — not a hang and never a
+        // timeout — and the raw log may not exceed the budget either.
+        let script = format!("yes A | head -c {}", RUN_OUTPUT_BUDGET + 1);
+        let err = run_headless(
+            "/bin/sh",
+            &["-c", &script],
+            "ignored",
+            None,
+            fast_beat(),
+            Some(Duration::from_secs(10)),
+            false,
+        )
+        .expect_err("the over-budget output refuses the run");
+        assert!(
+            err.chain()
+                .any(|cause| cause.downcast_ref::<RunOutputOverBudget>().is_some()),
+            "{err:#}"
+        );
+        assert!(!err.to_string().contains("timeout"), "{err}");
+        let log = raw_log_path(&err).expect("the failure names the kept log");
+        let len = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            (len as usize) <= RUN_OUTPUT_BUDGET,
+            "the log holds {len} bytes"
+        );
     }
 
     #[test]

@@ -35,27 +35,27 @@ Scenario: 言語に関係なく契約はひとつ
 ```
 
 ## 受け入れ基準
-- [ ] headless 用の指示文に、`### change` / `sha-before:` / `--- before` / `--- after` / `--- end` の実例が含まれる
-- [ ] 指示文が「最終メッセージで plan 本文を text として出力する」ことを明示する(headless は text パートの有無のみで readable を判定するため、ツール実行だけで終わると empty plan になる)
-- [ ] 指示文が「分析は briefing に含まれる。追加探索は必要最小限」という期待を伝える(実機で 116 回のツール実行の後に本文ゼロで終わった実績がある)
-- [ ] 「プロンプトから例を抽出して parser に流す」契約テストが緑(プロンプト側の文言変更が parser と乖離したら赤になる)
-- [ ] en ランに日本語のステータス行を要求しない(要求するなら、それを消費する実装が存在する)
-- [ ] fence 行の前後空白・`### Change` のような表記ゆれは、quarantine か明示エラーのどちらかで**無音に無視されない**
-- [ ] `docs/specs/web.md` の plan run 節に、advisor への形式契約が追記されている
+- [x] headless 用の指示文に、`### change` / `sha-before:` / `--- before` / `--- after` / `--- end` の実例が含まれる — `PLAN_BLOCK_EXAMPLE`(`src/core/optimize_apply.rs`)を headless 指示に埋め込み。テスト `headless_instructions_teach_the_plan_block_shape`
+- [x] 指示文が「最終メッセージで plan 本文を text として出力する」ことを明示する(headless は text パートの有無のみで readable を判定するため、ツール実行だけで終わると empty plan になる) — 同指示文に「your final message must carry the plan as plain text」と明記
+- [x] 指示文が「分析は briefing に含まれる。追加探索は必要最小限」という期待を伝える(実機で 116 回のツール実行の後に本文ゼロで終わった実績がある) — 「keep further exploration minimal」を指示文に追加(同テストが固定)
+- [x] 「プロンプトから例を抽出して parser に流す」契約テストが緑(プロンプト側の文言変更が parser と乖離したら赤になる) — `the_prompt_example_parses_and_cannot_apply_verbatim`(抽出例→applicable 1 件+例のパスは allowlist 外で逐語出力は適用不可)
+- [x] en ランに日本語のステータス行を要求しない(要求するなら、それを消費する実装が存在する) — 消費する実装が存在しないため ja を含め要求自体を削除。`headless_instructions_do_not_demand_unconsumed_wording`(en/ja 両方で固定文言なし)
+- [x] fence 行の前後空白・`### Change` のような表記ゆれは、quarantine か明示エラーのどちらかで**無音に無視されない** — near-miss ヘッダ判定 `intended_change_header` で quarantine。`plan_parser_quarantines_a_near_miss_change_header` / `plan_parser_quarantines_fence_whitespace_variants_loudly`
+- [x] `docs/specs/web.md` の plan run 節に、advisor への形式契約が追記されている
 
 ## テスト戦略(t_wadaスタイル)
 
 ### E2Eテスト
-- 既存の stub advisor e2e が壊れないこと(回帰)
+- 既存の stub advisor e2e が壊れないこと(回帰) — `cargo test` 1386 件全 Green(stub e2e 含む)
 
 ### 統合テスト
-- ブリーフィング文字列から形式例を抽出し、`parse_plan` が applicable を返す(プロンプト↔parser 契約)
-- 表記ゆれ(`### Change`、fence 後の空白)が無音に捨てられない
+- ブリーフィング文字列から形式例を抽出し、`parse_plan` が applicable を返す(プロンプト↔parser 契約) — `the_prompt_example_parses_and_cannot_apply_verbatim`
+- 表記ゆれ(`### Change`、fence 後の空白)が無音に捨てられない — near-miss/fence の 2 テスト
 
 ### 単体テスト
-- 指示文組み立て: mode=headless で例示を含む / interactive で含まない
-- 指示文組み立て: 最終メッセージでの本文出力指示と「探索は最小限」の文言を headless で含む
-- 言語別に例示が同一であること
+- 指示文組み立て: mode=headless で例示を含む / interactive で含まない — `headless_instructions_teach_the_plan_block_shape` / `interactive_instructions_do_not_teach_the_headless_block_shape`
+- 指示文組み立て: 最終メッセージでの本文出力指示と「探索は最小限」の文言を headless で含む — 同上
+- 言語別に例示が同一であること — 例示は言語非依存の定数 1 箇所(`PLAN_BLOCK_EXAMPLE`)で、言語差は `language_sentence_block` のみ
 
 ## 実装アプローチ
 - **Outside-In**: 契約テスト(プロンプト例→parser)を赤で書き、指示文の拡充で緑にする
@@ -95,8 +95,8 @@ grep -n "Deliver a concrete" src/core/optimize.rs
 - interactive モードの文言は対象外。headless の契約だけを変える
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 契約テスト(プロンプト例→parser)が追加され緑
+- [x] 全 BDD シナリオが自動テストとして実装されパスする
+- [x] 契約テスト(プロンプト例→parser)が追加され緑
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/web.md` 更新済み
+- [x] リファクタリング完了(グリーン後) — 例示を `PLAN_BLOCK_EXAMPLE` 定数 1 箇所に集約し、parser の doc-comment は定数参照に統一
+- [x] `docs/specs/web.md` 更新済み

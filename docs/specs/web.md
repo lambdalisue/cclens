@@ -616,6 +616,33 @@ body).
   like the event replay history);
   saving `plans/plan-<job_id>.md` (`0600`) for
   `GET /api/optimize/plans/:job_id` (strict-parse result with line diffs);
+  the advisor is taught the contract itself: headless instructions embed the
+  exact block shape (`PLAN_BLOCK_EXAMPLE` in `core/optimize_apply.rs`) and
+  demand it as plain text in the final message (a headless run captures text
+  parts only, so tool calls alone leave nothing), with further exploration
+  capped because the briefing already carries the analysis; a
+  prompt-example-to-`parse_plan` contract test pins the two sides together,
+  the example's placeholder path names nothing real so a verbatim echo can
+  never be applied, near-miss headers (`### Change`, stray spacing)
+  quarantine instead of vanishing, and no unconsumed fixed wording travels
+  in the prompt;
+  a failed plan run is a structured SSE `error` whose kind is mapped from
+  typed causes, never from prose: `plan_timeout` (the headless deadline
+  type), `plan_interrupted` (the server-shutdown type — an interruption,
+  never a deadline), `plan_over_budget` (the run-budget refusal of the
+  bounded reader, or the plan text over the parse budget via the exhaustive
+  `PlanParseError` mapping — a fold would dress a future parse failure up
+  as a byte count), `plan_format` (readable final text but no change
+  block), `plan_truncated_log` (the raw log was cut at the read cap before
+  plan text arrived; on success the saved plan instead carries the same
+  truncation marker the CLI handoff appends), `empty_plan` (no readable
+  text at all), `advisor_failed` (non-zero exit), `plan_failed`
+  (briefing/save/spawn); the failure display carries no temp paths or
+  bodies (those ride server stderr);
+  user directives carry one limit, core's `DIRECTIVE_MAX_CHARS`, binding
+  the whitespace-collapsed single-line form: over the limit is a `400`
+  naming the true limit, accepted notes travel uncut and the response
+  echoes exactly what the briefing will carry;
   interactive harnesses get `409` with the CLI alternative;
   `POST /api/optimize/apply` / `rollback` map the transaction errors to
   `403` (allowlist) / `409` (checksum drift, frozen, external edit) and name
@@ -629,8 +656,21 @@ body).
   is finalized here: `claude` → `$CLAUDE_CONFIG_DIR` else `~/.claude`,
   `opencode` → `$XDG_CONFIG_HOME/opencode` else `~/.config/opencode`,
   `kilocode` → `$XDG_CONFIG_HOME/kilo` else `~/.config/kilo`, plus the
-  store's known project roots ― pinned by `tests/web_optimize_api.rs`
-  (stub-subprocess E2E through the real `HeadlessRun`, synthetic fixtures).
+  store's known project roots. The boundary's authority is the user's
+  actual environment, never the database's text: a project root is adopted
+  only when it is an absolute path that exists as a directory today
+  (`adopt_project_roots`, a store-free filter), so a poisoned transcript
+  `cwd` opens nothing and a moved-away or deleted project root drops out
+  of the boundary by design; when nothing resolves at all, the pre-existing
+  `roots_unresolved` `409` still fails the request explicitly instead of
+  an empty boundary denying every path. A root reaches the briefing only
+  through the same single-line contract as excerpts (`single_line_capped`:
+  whitespace runs collapse to one space, capped at `EXAMPLE_EXCERPT_CHARS`
+  with an ellipsis), so a poisoned root can add neither a line nor a
+  heading that would read as advisor instruction. Pinned by
+  `tests/web_optimize_api.rs`
+  (stub-subprocess E2E through the real `HeadlessRun`, synthetic fixtures)
+  and by unit/integration tests in `src/web/optimize.rs`.
   The browser surface on top of those endpoints (Task 4) is the Optimize tab
   (`src/web/assets/optimize.js`, rendered through `src/web/assets/views_extra.js`
   with state and SSE streaming in `src/web/assets/app.js`): health cards and

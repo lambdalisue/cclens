@@ -57,12 +57,6 @@ use super::jobs::{JobEvent, JobKind, new_job_id};
 /// does (under a process-wide lock, since env is process-wide).
 const STUB_ENV: &str = "SANIWALENS_WEB_PLAN_STUB";
 
-/// Keep the raw run log for plan extraction: a successful headless run
-/// removes its log (it may echo secrets) unless the keep opt-in is set, but
-/// the plan worker must read the log to extract the plan text. Set only when
-/// absent, so an explicit operator choice is respected.
-const KEEP_RUN_LOG_ENV: &str = "SANIWALENS_KEEP_RUN_LOG";
-
 // ---- Harness → roots mapping (finalized here per the Task 1 handoff) ----
 //
 // Production mapping: `claude` → `$CLAUDE_CONFIG_DIR` (non-empty) else
@@ -93,6 +87,20 @@ pub fn global_root_for(
     }
 }
 
+/// The project roots the boundary adopts: absolute paths that exist as
+/// directories **today**. Store roots are transcript-sourced strings (a
+/// `cwd` line, a storage DB's directory column), so any of them may be
+/// poisoned, stale (a moved-away or deleted project), or garbage; the
+/// boundary's authority is the user's actual environment, not the database's
+/// text. Store-free and env-free on purpose: the filter knows nothing about
+/// where the strings came from, only that adoption requires existence.
+pub(crate) fn adopt_project_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    roots
+        .into_iter()
+        .filter(|root| root.is_absolute() && root.is_dir())
+        .collect()
+}
+
 /// The write boundary for one request: the harness's global root plus every
 /// project root the store knows. Fails when nothing resolves — editing
 /// against an empty boundary would deny every path one by one instead of
@@ -109,14 +117,15 @@ fn allow_roots_for(state: &WebState, harness: Harness) -> Result<apply_core::All
         code: "store_not_found",
         message: format!("no analyzed store found for harness '{}'", harness.label()),
     })?;
-    let mut projects: Vec<PathBuf> = store
-        .session_roots()
-        .map_err(WebError::Internal)?
-        .into_iter()
-        .map(|(root, _project)| root)
-        .filter(|root| !root.is_empty())
-        .map(PathBuf::from)
-        .collect();
+    let mut projects: Vec<PathBuf> = adopt_project_roots(
+        store
+            .session_roots()
+            .map_err(WebError::Internal)?
+            .into_iter()
+            .map(|(root, _project)| root)
+            .map(PathBuf::from)
+            .collect(),
+    );
     projects.sort();
     projects.dedup();
     if global.is_none() && projects.is_empty() {
@@ -265,17 +274,28 @@ fn resolve_scope_request(
                     ),
                 });
             }
+            // The one limit is core's DIRECTIVE_MAX_CHARS, and it binds the
+            // sanitized single-line form — what the user said collapses
+            // first, then counts. A note over the limit is refused with the
+            // true limit in the message; an accepted note is never cut, so
+            // the response echoes exactly what the briefing will carry.
+            let mut directives = Vec::new();
             for item in list {
-                if item.chars().count() > 2000 {
-                    return Err(WebError::BadRequest {
-                        code: "directive_too_long",
-                        message: "each directive must be at most 2000 characters".to_string(),
-                    });
+                match optimize_mod::collapse_directive(item) {
+                    None => {}
+                    Some(clean) if clean.chars().count() > optimize_mod::DIRECTIVE_MAX_CHARS => {
+                        return Err(WebError::BadRequest {
+                            code: "directive_too_long",
+                            message: format!(
+                                "each directive must be at most {} characters",
+                                optimize_mod::DIRECTIVE_MAX_CHARS
+                            ),
+                        });
+                    }
+                    Some(clean) => directives.push(clean),
                 }
             }
-            list.iter()
-                .filter_map(|d| optimize_mod::sanitize_directive(d))
-                .collect()
+            directives
         }
     };
     Ok(ResolvedScope {
@@ -430,6 +450,12 @@ struct PlanRunParams {
     plans_dir: PathBuf,
     job_id: String,
     timeout: Option<Duration>,
+    /// Whether the raw run log survives a successful run. The web flow pins
+    /// `true` because the log is the plan text's source: the run keeps it,
+    /// `run_plan_once` deletes it the moment the plan file carries the
+    /// content. The decision travels with the run — never a process-env
+    /// write, which would race every concurrent env reader.
+    keep: bool,
 }
 
 /// Why a plan run failed. Paths and statuses only — the briefing and plan
@@ -446,8 +472,19 @@ enum PlanError {
     AdvisorFailed(String),
     /// The advisor produced no extractable text.
     EmptyPlan,
+    /// The advisor's final message carried readable text but no change
+    /// block — a format problem, stated as one, never as a byte count.
+    NoChangeBlocks,
+    /// The raw run log was cut at the plan read cap before the plan text
+    /// arrived: the failure says the cut instead of guessing "no text".
+    LogTruncated,
+    /// The server shut the plan run down: an interruption, never a deadline.
+    Interrupted,
     /// The extracted plan exceeds the parse budget.
     OverBudget { bytes: usize },
+    /// The advisor's raw output passed the run budget — the headless
+    /// reader's own typed refusal, never a deadline.
+    RunOverBudget { bytes: usize },
     /// The plan file could not be saved.
     Save(String),
 }
@@ -474,9 +511,26 @@ impl PlanError {
                 "empty_plan",
                 "the advisor produced no readable text, so no plan file was written".to_string(),
             ),
+            Self::NoChangeBlocks => (
+                "plan_format",
+                "the advisor's final message carries no change blocks".to_string(),
+            ),
+            Self::LogTruncated => (
+                "plan_truncated_log",
+                "the raw run log was cut at the plan read cap; no plan text arrived within it"
+                    .to_string(),
+            ),
+            Self::Interrupted => (
+                "plan_interrupted",
+                "the server shut down while the plan was running".to_string(),
+            ),
             Self::OverBudget { bytes } => (
                 "plan_over_budget",
                 format!("the plan text is {bytes} bytes, over the parse budget"),
+            ),
+            Self::RunOverBudget { bytes } => (
+                "plan_over_budget",
+                format!("the advisor's output is {bytes} bytes, over the run budget"),
             ),
             Self::Save(_) => ("plan_failed", "failed to save the plan file".to_string()),
         }
@@ -502,10 +556,28 @@ impl std::fmt::Display for PlanError {
                 f,
                 "empty_plan: the advisor produced no readable text, so no plan file was written"
             ),
+            Self::NoChangeBlocks => write!(
+                f,
+                "plan_format: the advisor's final message carries no change blocks"
+            ),
+            Self::LogTruncated => write!(
+                f,
+                "plan_truncated_log: the raw run log was cut at the plan read cap; no plan text arrived within it"
+            ),
+            Self::Interrupted => write!(
+                f,
+                "plan_interrupted: the server shut down while the plan was running"
+            ),
             Self::OverBudget { bytes } => {
                 write!(
                     f,
                     "plan_over_budget: the plan text is {bytes} bytes, over the parse budget"
+                )
+            }
+            Self::RunOverBudget { bytes } => {
+                write!(
+                    f,
+                    "plan_over_budget: the advisor's output is {bytes} bytes, over the run budget"
                 )
             }
             Self::Save(detail) => write!(f, "plan_failed: {detail}"),
@@ -554,6 +626,11 @@ struct ShutdownAwareAdvisor {
     jobs: Arc<crate::web::JobManager>,
     job_id: String,
     harness: crate::adapter::harness::Harness,
+    /// Whether the raw run log survives a successful run. A run parameter —
+    /// the web flow pins `true` and deletes the log itself once the plan
+    /// file carries the content — never a process-env write, which would
+    /// race every concurrent env reader in the server process.
+    keep: bool,
 }
 
 impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
@@ -584,7 +661,7 @@ impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
             render,
             headless::Beat::default(),
             timeout,
-            headless::keep_run_log(),
+            self.keep,
             &self.stop,
             Some(&|text: &str| {
                 jobs.push_event(&job_id, JobEvent::progress(&job_id, harness, text));
@@ -597,6 +674,25 @@ impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
 /// `BriefingFile` pointer through `runner`, extract the plan from the kept
 /// run log, save it to `plans/` (`0600`, `plan-<job_id>.md`), and parse it
 /// with the strict parser. The `runner` seam is where unit tests swap in a
+/// Map a failed advisor run to its plan-error kind, for every caller: the
+/// headless failures carry their own types (deadline, shutdown interruption,
+/// run-budget refusal) and the classifier maps types — prose can neither
+/// forge a deadline nor lose one. Anything untyped stays a plain run failure.
+fn classify_run_error(err: anyhow::Error) -> PlanError {
+    for cause in err.chain() {
+        if cause.downcast_ref::<headless::RunTimeout>().is_some() {
+            return PlanError::Timeout;
+        }
+        if cause.downcast_ref::<headless::RunInterrupted>().is_some() {
+            return PlanError::Interrupted;
+        }
+        if let Some(over) = cause.downcast_ref::<headless::RunOutputOverBudget>() {
+            return PlanError::RunOverBudget { bytes: over.bytes };
+        }
+    }
+    PlanError::RunFailed(err.to_string())
+}
+
 /// stub [`AdvisorLaunch`]; production passes `ProcessAdvisor`, whose
 /// `headless` route owns the `HeadlessRun` guard (kill/reap/timeout).
 fn run_plan_once(
@@ -640,20 +736,18 @@ fn run_plan_once(
     let render = params.harness.run_line_renderer();
     let (status, log_path) = runner
         .headless(&binary, &leading, &prompt, render, params.timeout)
-        .map_err(|err| {
-            let text = err.to_string();
-            if text.contains("timeout") {
-                PlanError::Timeout
-            } else {
-                PlanError::RunFailed(text)
-            }
-        })?;
+        .map_err(classify_run_error)?;
     if !status.success() {
         let _ = std::fs::remove_file(&log_path);
         return Err(PlanError::AdvisorFailed(status.to_string()));
     }
-    let (log_text, _log_truncated) = read_capped(&log_path, crate::cli::handoff::PLAN_MAX_BYTES)
-        .map_err(|err| PlanError::Briefing(err.to_string()))?;
+    let (log_text, log_truncated) = read_capped(&log_path, crate::cli::handoff::PLAN_MAX_BYTES)
+        .map_err(|err| {
+            // The log may echo secrets: whatever went wrong reading it, it
+            // goes now — a read failure never leaves it in temp.
+            let _ = std::fs::remove_file(&log_path);
+            PlanError::Briefing(err.to_string())
+        })?;
     // The plan file carries the content from here on; the raw log may echo
     // secrets, so it goes now (mirroring the `--apply` handoff).
     let _ = std::fs::remove_file(&log_path);
@@ -667,16 +761,39 @@ fn run_plan_once(
         .collect();
     let plan = crate::adapter::harness::extract_plan_text(&rendered);
     if plan.trim().is_empty() {
-        return Err(PlanError::EmptyPlan);
+        // The cut matters: readable text may live beyond it, so "no readable
+        // text" would be a guess — the failure says the cut instead.
+        return Err(if log_truncated {
+            PlanError::LogTruncated
+        } else {
+            PlanError::EmptyPlan
+        });
     }
     if plan.len() > apply_core::PLAN_PARSE_MAX_BYTES {
         return Err(PlanError::OverBudget { bytes: plan.len() });
     }
-    let parsed =
-        apply_core::parse_plan(&plan).map_err(|_| PlanError::OverBudget { bytes: plan.len() })?;
+    // The variant-driven mapping: a fold would dress every future parse
+    // failure up as a byte count. Exhaustive on purpose — adding a
+    // `PlanParseError` variant breaks here until it maps honestly.
+    let parsed = apply_core::parse_plan(&plan).map_err(|err| match err {
+        apply_core::PlanParseError::OverBudget { bytes } => PlanError::OverBudget { bytes },
+    })?;
     if parsed.applicable.is_empty() && parsed.proposal_only.is_empty() {
-        return Err(PlanError::EmptyPlan);
+        // Readable text, but no block anywhere: a format problem, stated as
+        // one — and the cut still outranks it as the possible cause.
+        return Err(if log_truncated {
+            PlanError::LogTruncated
+        } else {
+            PlanError::NoChangeBlocks
+        });
     }
+    // The CLI twin (`complete_handoff`) marks a log cut the same way: the
+    // saved plan never reads as complete when the raw log was not.
+    let plan = if log_truncated {
+        format!("{plan}{}", crate::cli::handoff::PLAN_TRUNCATION_MARKER)
+    } else {
+        plan
+    };
     crate::cli::deliver::create_private_dir_all(&params.plans_dir)
         .map_err(|err| PlanError::Save(err.to_string()))?;
     let plan_path = params.plans_dir.join(format!("plan-{}.md", params.job_id));
@@ -782,6 +899,10 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
         job_id: job_id.clone(),
         // The HeadlessRun boundary, reused — no new timeout constant.
         timeout: Some(headless::DEFAULT_BRIEFING_TIMEOUT),
+        // The raw log is the plan text's source, so the run keeps it;
+        // `run_plan_once` deletes it the moment the plan file carries the
+        // content. The decision stays a run parameter — no env write.
+        keep: true,
     };
     let jobs = Arc::clone(&state.jobs);
     let worker_job_id = job_id.clone();
@@ -795,13 +916,6 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
             // below owns the Ok/Err terminals; the guard only covers the
             // path where the body never reaches one.
             jobs.run_terminal_guarded(&worker_job_id, params.harness, JobKind::Plan, || {
-                // The raw log must survive a successful run so the plan text can
-                // be extracted from it; set only when absent.
-                if std::env::var_os(KEEP_RUN_LOG_ENV).is_none() {
-                    unsafe {
-                        std::env::set_var(KEEP_RUN_LOG_ENV, "1");
-                    }
-                }
                 jobs.push_event(
                     &worker_job_id,
                     JobEvent::started(&worker_job_id, params.harness),
@@ -814,6 +928,7 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
                     jobs: Arc::clone(&jobs),
                     job_id: worker_job_id.clone(),
                     harness: params.harness,
+                    keep: params.keep,
                 };
                 match run_plan_once(&mut advisor, &params) {
                     Ok(plan_path) => {
@@ -1361,6 +1476,7 @@ mod tests {
             plans_dir: plans.to_path_buf(),
             job_id: format!("job-{}", scratch_tag(scratch)),
             timeout: None,
+            keep: true,
         }
     }
 
@@ -1373,12 +1489,19 @@ mod tests {
     }
 
     fn seed_store_with_session(db_path: &Path) {
+        seed_store_with_root(db_path, "/tmp/synthetic-root");
+    }
+
+    /// Seed one session whose `root` is exactly `root` — the string the store
+    /// hands back, so a poisoned fixture can name any text a transcript's
+    /// `cwd` line could carry. Synthetic strings only, never real paths.
+    fn seed_store_with_root(db_path: &Path, root: &str) {
         let mut store = Store::open(db_path, OpenMode::ReadWrite).unwrap();
         let meta = SessionMeta {
             id: "s1".to_string(),
             project: "repo".to_string(),
             slug: "repo".to_string(),
-            root: "/tmp/synthetic-root".to_string(),
+            root: root.to_string(),
             source_path: "/tmp/synthetic.jsonl".to_string(),
             sub_tokens: 0,
             sub_agent_count: 0,
@@ -1525,24 +1648,171 @@ mod tests {
     }
 
     #[test]
-    fn plan_timeout_maps_by_message_signature() {
-        // The HeadlessRun deadline surfaces as an anyhow error mentioning the
-        // timeout; the mapping must turn exactly that into the structured
-        // `plan_timeout` code.
-        let timeout: anyhow::Result<(std::process::ExitStatus, PathBuf)> = Err(anyhow::anyhow!(
-            "the advisor did not finish before the timeout"
-        ));
-        let err = timeout.map_err(|err| {
-            let text = err.to_string();
-            if text.contains("timeout") {
-                PlanError::Timeout
-            } else {
-                PlanError::RunFailed(text)
-            }
-        });
-        let err = err.unwrap_err();
-        assert!(matches!(err, PlanError::Timeout));
-        assert_eq!(err.sse_parts().0, "plan_timeout");
+    fn a_deadline_is_classified_by_type_not_by_word() {
+        // The headless deadline travels as its own type: the classifier maps
+        // the type, never the prose — and an unrelated error that merely
+        // contains the word "timeout" stays a plain run failure.
+        let err =
+            anyhow::Error::new(headless::RunTimeout).context("raw output: /tmp/synthetic-run.log");
+        let mapped = classify_run_error(err);
+        assert!(matches!(mapped, PlanError::Timeout), "{mapped:?}");
+        assert_eq!(mapped.sse_parts().0, "plan_timeout");
+
+        let worded = anyhow::anyhow!("invalid --timeout 'zz' (e.g. 30s)");
+        let mapped = classify_run_error(worded);
+        assert!(
+            matches!(mapped, PlanError::RunFailed(_)),
+            "a word is not a deadline: {mapped:?}"
+        );
+    }
+
+    #[test]
+    fn a_shutdown_interrupts_the_run_instead_of_timing_out() {
+        // A server shutdown is its own kind: the failure says interrupted,
+        // never timeout — the substring coincidence must not resurrect.
+        let err = anyhow::Error::new(headless::RunInterrupted)
+            .context("raw output: /tmp/synthetic-run.log");
+        let mapped = classify_run_error(err);
+        assert!(matches!(mapped, PlanError::Interrupted), "{mapped:?}");
+        assert_eq!(mapped.sse_parts().0, "plan_interrupted");
+        assert!(!mapped.sse_parts().1.contains("timeout"));
+    }
+
+    #[test]
+    fn readable_text_without_change_blocks_is_a_format_problem() {
+        // Prose-only final text (within every budget) must surface as a
+        // format problem with no byte count in sight — not as an over-budget
+        // fold, and not as "no readable text", which would also be a lie.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "format-only");
+        let db = scratch.join("store.db");
+        seed_store_with_session(&db);
+        let plans = scratch.join("plans");
+        let log = scratch.join("run.log");
+        std::fs::write(
+            &log,
+            format!(
+                "{}\n{}\n",
+                text_event("I looked around and propose cleanup, see the list."),
+                text_event("Second paragraph of the same prose plan.")
+            ),
+        )
+        .unwrap();
+
+        let params = opencode_params(&scratch, &db, &plans);
+        let mut stub = StubAdvisor::succeeding(log);
+        let err = run_plan_once(&mut stub, &params).unwrap_err();
+        assert!(matches!(err, PlanError::NoChangeBlocks), "{err:?}");
+        let (code, message) = err.sse_parts();
+        assert_eq!(code, "plan_format", "{message}");
+        assert!(!message.contains("bytes"), "{message}");
+        assert!(!plans.exists(), "no plan file on a format failure");
+    }
+
+    #[test]
+    fn a_truncated_log_names_the_cut_when_the_plan_text_vanishes() {
+        // The capped read cut the log at the read cap: whatever readable text
+        // the advisor wrote may live beyond the cut, so "no readable text"
+        // would be a guess — the failure must say the log was cut.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "cut-log");
+        let db = scratch.join("store.db");
+        seed_store_with_session(&db);
+        let plans = scratch.join("plans");
+        let log = scratch.join("run.log");
+        let filler = "{\"type\":\"tool_use\",\"part\":{\"type\":\"tool\",\"tool\":\"read\"}}\n";
+        let mut body = String::new();
+        while body.len() <= crate::cli::handoff::PLAN_MAX_BYTES + 1 {
+            body.push_str(filler);
+        }
+        std::fs::write(&log, body).unwrap();
+
+        let params = opencode_params(&scratch, &db, &plans);
+        let mut stub = StubAdvisor::succeeding(log);
+        let err = run_plan_once(&mut stub, &params).unwrap_err();
+        assert!(matches!(err, PlanError::LogTruncated), "{err:?}");
+        let (code, message) = err.sse_parts();
+        assert_eq!(code, "plan_truncated_log", "{message}");
+        assert!(
+            !message.contains('/'),
+            "no temp paths in the page: {message}"
+        );
+        assert!(!plans.exists(), "no plan file when the text never arrived");
+    }
+
+    #[test]
+    fn the_saved_plan_marks_a_truncated_log_like_the_cli_twin() {
+        // A plan that arrived within the read cap while the log itself was
+        // cut keeps the CLI twin's visible marker: the saved plan never reads
+        // as complete when the raw log was not.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "cut-marked");
+        let db = scratch.join("store.db");
+        seed_store_with_session(&db);
+        let plans = scratch.join("plans");
+        let target = scratch.join("opencode.json");
+        std::fs::write(&target, "before\n").unwrap();
+        let block = format!(
+            "### change {}\nsha-before: {}\n--- before\nbefore\n--- after\nafter\n--- end\n",
+            target.display(),
+            sha256_hex(b"before\n")
+        );
+        let filler = "{\"type\":\"tool_use\",\"part\":{\"type\":\"tool\",\"tool\":\"read\"}}\n";
+        let mut log = text_event(&block) + "\n";
+        while log.len() <= crate::cli::handoff::PLAN_MAX_BYTES + 1 {
+            log.push_str(filler);
+        }
+        let log_path = scratch.join("run.log");
+        std::fs::write(&log_path, log).unwrap();
+
+        let params = opencode_params(&scratch, &db, &plans);
+        let mut stub = StubAdvisor::succeeding(log_path);
+        let saved = run_plan_once(&mut stub, &params).expect("the block arrived within the cap");
+        let text = std::fs::read_to_string(&saved).unwrap();
+        assert!(
+            text.ends_with(crate::cli::handoff::PLAN_TRUNCATION_MARKER),
+            "the cut is visible at the plan's end: {text:?}"
+        );
+        let parsed = apply_core::parse_plan(&text).unwrap();
+        assert_eq!(
+            parsed.applicable.len(),
+            1,
+            "the marker never breaks the parse"
+        );
+    }
+
+    #[test]
+    fn the_directive_limit_is_the_core_limit_and_it_binds_the_clean_form() {
+        // The one limit is core's DIRECTIVE_MAX_CHARS, and it binds the
+        // sanitized single-line form: whitespace collapses before the count,
+        // so an input that folds under the limit arrives uncut.
+        use crate::core::optimize::{DIRECTIVE_MAX_CHARS, collapse_directive, sanitize_directive};
+        // 2 400 one-char words: 4 800 raw chars, 4 799 collapsed (single
+        // spaces join, no trailing space).
+        let raw = "a b c d ".repeat(600);
+        let clean = collapse_directive(raw.trim_end()).expect("non-empty note collapses");
+        assert_eq!(clean.chars().count(), 8 * 600 - 1);
+        assert!(
+            sanitize_directive(raw.trim_end())
+                .expect("long note caps, not drops")
+                .chars()
+                .count()
+                <= DIRECTIVE_MAX_CHARS + 1,
+            "the CLI render still caps"
+        );
+    }
+
+    #[test]
+    fn a_typed_over_budget_run_failure_is_its_own_kind() {
+        // The headless reader's cap failure carries its own type through the
+        // anyhow chain: the classifier maps it to the run-budget code and can
+        // never mistake it for a deadline failure.
+        let over = headless::RunOutputOverBudget { bytes: 70_000 };
+        let err = anyhow::Error::new(over).context("read the advisor's output");
+        let mapped = classify_run_error(err.context("raw output: /tmp/synthetic-run.log"));
+        assert!(
+            matches!(mapped, PlanError::RunOverBudget { bytes: 70_000 }),
+            "{mapped:?}"
+        );
+        assert_eq!(mapped.sse_parts().0, "plan_over_budget");
+        assert!(!mapped.sse_parts().1.contains("timeout"));
     }
 
     fn briefing_state(scratch: &ScratchDir, db: &Path) -> WebState {
@@ -1615,5 +1885,107 @@ mod tests {
             cmd.starts_with("saniwalens optimize --harness claude"),
             "{cmd}"
         );
+    }
+
+    #[test]
+    fn adopt_project_roots_keeps_only_existing_directories() {
+        // The store's roots are transcript-sourced strings; the boundary only
+        // adopts the ones that name a real directory in this environment.
+        // A moved-away or deleted project root vanishes from the boundary —
+        // that is the intended behavior, pinned here too.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "adopt-roots");
+        let real = scratch.join("real-project");
+        std::fs::create_dir_all(&real).unwrap();
+        let file_root = scratch.join("a-file");
+        std::fs::write(&file_root, "not a directory").unwrap();
+        let adopted = adopt_project_roots(vec![
+            real.clone(),
+            scratch.join("missing-project"),
+            file_root,
+            PathBuf::new(),
+            PathBuf::from("saniwalens-synthetic-relative-root"),
+        ]);
+        assert_eq!(adopted, vec![real]);
+    }
+
+    #[test]
+    fn apply_refuses_targets_under_a_poisoned_store_root() {
+        // One poisoned transcript line must not open a write boundary: the
+        // apply refuses the whole path with `not_allowed` and nothing —
+        // target or backup generation — touches the disk.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "poisoned-apply");
+        let db = scratch.join("store.db");
+        let poisoned = scratch.join("missing-project");
+        seed_store_with_root(&db, &poisoned.display().to_string());
+        let state = briefing_state(&scratch, &db);
+
+        let target = poisoned.join(".claude").join("settings.json");
+        let body = serde_json::to_vec(&serde_json::json!({
+            "items": [{
+                "path": target.display().to_string(),
+                "expected_sha256": sha256_hex(b"before\n"),
+                "new_body": "after\n",
+            }],
+        }))
+        .unwrap();
+        let req = RawRequest {
+            method: Method::Post,
+            path: "/api/optimize/apply",
+            query: "",
+            host: Some("127.0.0.1:4567"),
+            origin: Some("http://127.0.0.1:4567"),
+            token: Some("token"),
+            body: &body,
+            body_too_large: false,
+        };
+        let err = handle_apply(&state, &req).unwrap_err();
+        assert!(matches!(err, WebError::Forbidden("not_allowed")), "{err:?}");
+        assert_eq!(err.status_code(), 403);
+        assert!(
+            !target.exists(),
+            "the poisoned boundary must not be written"
+        );
+        assert!(
+            !scratch.join("state").exists(),
+            "no backup generation may appear for a refused batch"
+        );
+    }
+
+    #[test]
+    fn apply_with_only_poisoned_roots_fails_explicitly() {
+        // Every project root poisoned and no global root resolvable: the
+        // pre-existing explicit `roots_unresolved` 409 must survive the
+        // adoption filter — never an empty boundary that denies one-by-one.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "poisoned-unresolved");
+        let db = scratch.join("store.db");
+        seed_store_with_root(&db, "/tmp/synthetic-missing-root");
+        let mut state = briefing_state(&scratch, &db);
+        // Drop every global source and pin the opencode mapping (which reads
+        // no process env), so the global root cannot resolve.
+        state.default_harness = Harness::Opencode;
+        state.home = None;
+        state.env_roots.config_home = None;
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "items": [{
+                "path": "/tmp/synthetic-missing-root/.opencode/AGENTS.md",
+                "expected_sha256": sha256_hex(b"before\n"),
+                "new_body": "after\n",
+            }],
+        }))
+        .unwrap();
+        let req = RawRequest {
+            method: Method::Post,
+            path: "/api/optimize/apply",
+            query: "",
+            host: Some("127.0.0.1:4567"),
+            origin: Some("http://127.0.0.1:4567"),
+            token: Some("token"),
+            body: &body,
+            body_too_large: false,
+        };
+        let err = handle_apply(&state, &req).unwrap_err();
+        assert_eq!(err.status_code(), 409, "{err:?}");
+        assert_eq!(err.error_code(), "roots_unresolved");
     }
 }

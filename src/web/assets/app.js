@@ -34,6 +34,7 @@ import {
   postApply,
   postBriefing,
   postRollback,
+  pushProgressLine,
   startPlan,
   subscribePlanEvents,
 } from "/assets/optimize.js";
@@ -1146,11 +1147,12 @@ const actions = {
             opt.plan.elapsedMs = Date.now() - startedAt;
             const text = frame && frame.data && typeof frame.data.text === "string" ? frame.data.text : "";
             if (frame && frame.event === "progress" && text) {
-              if (!Array.isArray(opt.plan.liveLog)) opt.plan.liveLog = [];
-              opt.plan.liveLog.push(text);
-              if (opt.plan.liveLog.length > 30) {
-                opt.plan.liveLog.splice(0, opt.plan.liveLog.length - 30);
-              }
+              // The pure helper owns the run-length compression, the raw
+              // tail, and the cap — same paths in, summarized tail out.
+              opt.plan.liveLog = pushProgressLine(
+                Array.isArray(opt.plan.liveLog) ? opt.plan.liveLog : [],
+                text,
+              );
             }
             rerender();
           }
@@ -1172,6 +1174,9 @@ const actions = {
       if (isCurrentPlanJob(opt.plan, jobId)) {
         opt.plan.status = "error";
         opt.plan.error = apiDetail(err);
+        // A failure may carry its run's event statistics (only `empty_plan`
+        // does today); kept beside the message, rendered only when present.
+        opt.plan.stats = err && err.stats ? err.stats : null;
       }
       rerender();
     }

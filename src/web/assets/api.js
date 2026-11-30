@@ -9,11 +9,14 @@
 let sessionToken = null;
 
 export class ApiError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, stats = null) {
     super(message || `HTTP ${status}`);
     this.name = "ApiError";
     this.status = status;
     this.code = code || "unknown";
+    // Only a plan failure that carries event statistics sets this (today:
+    // `empty_plan`). Counts alone — never paths or advisor output.
+    this.stats = stats || null;
   }
 }
 

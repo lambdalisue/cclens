@@ -116,6 +116,11 @@ pub enum JobEvent {
         kind: JobKind,
         code: &'static str,
         message: String,
+        /// The failed plan run's per-kind event counts — counts only, so they
+        /// cannot carry a path or a body. `None` for every other failure and
+        /// omitted from the frame, keeping the analyze error shape unchanged.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stats: Option<crate::web::optimize::PlanRunStats>,
     },
     /// One advisor progress line of a running plan job (the same short text
     /// the terminal shows). Never terminal: a burst of tool calls must not
@@ -174,18 +179,27 @@ impl JobEvent {
             kind: JobKind::Analyze,
             code: "analyze_failed",
             message: "analyze failed; see the server stderr log for details".to_string(),
+            stats: None,
         }
     }
 
     /// The plan pipeline failed: same safe-shape rule as [`JobEvent::error`],
-    /// labeled [`JobKind::Plan`].
-    pub fn plan_error(job_id: &str, harness: Harness, code: &'static str, message: String) -> Self {
+    /// labeled [`JobKind::Plan`]. `stats` rides only when the failure kind
+    /// carries it (today: `empty_plan`); counts cannot name a path.
+    pub fn plan_error(
+        job_id: &str,
+        harness: Harness,
+        code: &'static str,
+        message: String,
+        stats: Option<crate::web::optimize::PlanRunStats>,
+    ) -> Self {
         Self::Error {
             job_id: job_id.to_string(),
             harness: harness.label().to_string(),
             kind: JobKind::Plan,
             code,
             message,
+            stats,
         }
     }
 
@@ -424,6 +438,7 @@ impl JobManager {
                     harness,
                     "plan_failed",
                     "the plan run failed; see the server stderr log for details".to_string(),
+                    None,
                 ),
             };
             self.finish(job_id, harness, fallback);
@@ -930,8 +945,13 @@ mod tests {
         assert!(text.contains("\"sessions\":0"), "{text}");
         let err = JobEvent::error("abc", Harness::Claude);
         assert!(err.sse_text().contains("\"kind\":\"analyze\""), "{err:?}");
-        let plan_err =
-            JobEvent::plan_error("abc", Harness::Claude, "plan_failed", "boom".to_string());
+        let plan_err = JobEvent::plan_error(
+            "abc",
+            Harness::Claude,
+            "plan_failed",
+            "boom".to_string(),
+            None,
+        );
         assert!(
             plan_err.sse_text().contains("\"kind\":\"plan\""),
             "{plan_err:?}"

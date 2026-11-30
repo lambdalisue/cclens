@@ -613,7 +613,12 @@ body).
   Every rendered progress marker (`→ tool`) the terminal shows also streams as
   a non-terminal `progress` SSE frame, so the plan tab shows a live tail of
   what the advisor is doing (`src/web/jobs.rs` `JobEvent::progress`, capped
-  like the event replay history);
+  like the event replay history); the SSE shape stays unchanged while the
+  browser compresses the tail itself: consecutive identical labels collapse
+  into run-length summaries (`→ shell ×38`, one pure helper
+  `pushProgressLine` in `src/web/assets/optimize.js`), alternating kinds are
+  never folded, and the newest few entries stay raw so the current flow
+  stays followable;
   saving `plans/plan-<job_id>.md` (`0600`) for
   `GET /api/optimize/plans/:job_id` (strict-parse result with line diffs);
   the advisor is taught the contract itself: headless instructions embed the
@@ -636,7 +641,12 @@ body).
   block), `plan_truncated_log` (the raw log was cut at the read cap before
   plan text arrived; on success the saved plan instead carries the same
   truncation marker the CLI handoff appends), `empty_plan` (no readable
-  text at all), `advisor_failed` (non-zero exit), `plan_failed`
+  text at all — the only error kind that also carries the run's per-kind
+  event statistics, `stats: {events, by_kind, text_events}`, aggregated by
+  a pure function over the classified line stream in `src/web/optimize.rs`,
+  so "tools ran, text never did" is distinguishable on screen from "nothing
+  streamed"; counts alone cannot carry a path or a body, and every other
+  error kind keeps the plain frame), `advisor_failed` (non-zero exit), `plan_failed`
   (briefing/save/spawn); the failure display carries no temp paths or
   bodies (those ride server stderr);
   user directives carry one limit, core's `DIRECTIVE_MAX_CHARS`, binding

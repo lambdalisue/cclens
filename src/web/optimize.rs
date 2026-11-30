@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use crate::adapter::harness::Harness;
+use crate::adapter::harness::{Harness, RunLine};
 use crate::cli::headless;
 use crate::core::optimize::{self as optimize_mod, AdvisorLanguage};
 use crate::core::optimize_apply as apply_core;
@@ -458,6 +458,53 @@ struct PlanRunParams {
     keep: bool,
 }
 
+/// Per-kind event counts of one plan run, taken at the `RunLine`
+/// classification the run pipeline already owns. Counts only — no paths, no
+/// advisor output — so the aggregate can ride a browser-facing SSE frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct PlanRunStats {
+    /// Every streamed line, of every kind.
+    pub events: usize,
+    /// The breakdown by `RunLine` kind.
+    pub by_kind: RunKindCounts,
+    /// Lines carrying readable text — the `empty_plan` headline: a run with
+    /// events but no text points at the advisor's behavior, a run with no
+    /// events at all points at the pipe or the adapter.
+    pub text_events: usize,
+}
+
+/// The `RunLine` kinds as fixed SSE keys. A struct, not a map: the kinds are
+/// exactly the enum's variants, so a new variant must extend this shape (and
+/// its tests) instead of silently appearing in the frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RunKindCounts {
+    pub text: usize,
+    pub progress: usize,
+    pub silent: usize,
+}
+
+impl PlanRunStats {
+    /// Aggregate one classified line stream. Pure: same lines, same counts —
+    /// the plan pipeline re-renders the kept run log through the same
+    /// renderer the streaming loop used, so these are the streamed run's own
+    /// counts, and the `empty_plan` branch is only reachable un-truncated.
+    pub fn of_lines(lines: &[RunLine]) -> Self {
+        let mut by_kind = RunKindCounts::default();
+        for line in lines {
+            match line {
+                RunLine::Text(_) => by_kind.text += 1,
+                RunLine::Progress(_) => by_kind.progress += 1,
+                RunLine::Silent => by_kind.silent += 1,
+            }
+        }
+        Self {
+            events: lines.len(),
+            by_kind,
+            text_events: by_kind.text,
+        }
+    }
+}
+
 /// Why a plan run failed. Paths and statuses only — the briefing and plan
 /// bodies never travel in an error.
 #[derive(Debug)]
@@ -470,8 +517,11 @@ enum PlanError {
     Timeout,
     /// The advisor exited non-zero (status carried, log kept then removed).
     AdvisorFailed(String),
-    /// The advisor produced no extractable text.
-    EmptyPlan,
+    /// The advisor produced no extractable text. The run's per-kind event
+    /// counts ride along: "tools ran, text never did" (advisor behavior) and
+    /// "nothing streamed" (pipe or adapter) are different defects, and only
+    /// the counts tell them apart.
+    EmptyPlan { stats: PlanRunStats },
     /// The advisor's final message carried readable text but no change
     /// block — a format problem, stated as one, never as a byte count.
     NoChangeBlocks,
@@ -491,48 +541,66 @@ enum PlanError {
 
 impl PlanError {
     /// The structured SSE `error` code plus a browser-safe message (no bodies,
-    /// no temp paths — those ride stderr).
-    fn sse_parts(&self) -> (&'static str, String) {
+    /// no temp paths — those ride stderr). Only `EmptyPlan` carries its event
+    /// stats: counts alone, which is why they cannot leak a path or a body.
+    fn sse_parts(&self) -> (&'static str, String, Option<&PlanRunStats>) {
         match self {
             Self::Briefing(_) => (
                 "plan_failed",
                 "failed to build the optimization briefing".to_string(),
+                None,
             ),
-            Self::RunFailed(_) => ("plan_failed", "failed to launch the advisor".to_string()),
+            Self::RunFailed(_) => (
+                "plan_failed",
+                "failed to launch the advisor".to_string(),
+                None,
+            ),
             Self::Timeout => (
                 "plan_timeout",
                 "the advisor did not finish before the timeout".to_string(),
+                None,
             ),
             Self::AdvisorFailed(status) => (
                 "advisor_failed",
                 format!("the advisor exited with {status}"),
+                None,
             ),
-            Self::EmptyPlan => (
+            Self::EmptyPlan { stats } => (
                 "empty_plan",
                 "the advisor produced no readable text, so no plan file was written".to_string(),
+                Some(stats),
             ),
             Self::NoChangeBlocks => (
                 "plan_format",
                 "the advisor's final message carries no change blocks".to_string(),
+                None,
             ),
             Self::LogTruncated => (
                 "plan_truncated_log",
                 "the raw run log was cut at the plan read cap; no plan text arrived within it"
                     .to_string(),
+                None,
             ),
             Self::Interrupted => (
                 "plan_interrupted",
                 "the server shut down while the plan was running".to_string(),
+                None,
             ),
             Self::OverBudget { bytes } => (
                 "plan_over_budget",
                 format!("the plan text is {bytes} bytes, over the parse budget"),
+                None,
             ),
             Self::RunOverBudget { bytes } => (
                 "plan_over_budget",
                 format!("the advisor's output is {bytes} bytes, over the run budget"),
+                None,
             ),
-            Self::Save(_) => ("plan_failed", "failed to save the plan file".to_string()),
+            Self::Save(_) => (
+                "plan_failed",
+                "failed to save the plan file".to_string(),
+                None,
+            ),
         }
     }
 }
@@ -552,9 +620,11 @@ impl std::fmt::Display for PlanError {
             Self::AdvisorFailed(status) => {
                 write!(f, "advisor_failed: the advisor exited with {status}")
             }
-            Self::EmptyPlan => write!(
+            Self::EmptyPlan { stats } => write!(
                 f,
-                "empty_plan: the advisor produced no readable text, so no plan file was written"
+                "empty_plan: the advisor produced no readable text, so no plan file was written \
+                 ({} events: text {}, progress {}, silent {})",
+                stats.events, stats.by_kind.text, stats.by_kind.progress, stats.by_kind.silent
             ),
             Self::NoChangeBlocks => write!(
                 f,
@@ -762,11 +832,16 @@ fn run_plan_once(
     let plan = crate::adapter::harness::extract_plan_text(&rendered);
     if plan.trim().is_empty() {
         // The cut matters: readable text may live beyond it, so "no readable
-        // text" would be a guess — the failure says the cut instead.
+        // text" would be a guess — the failure says the cut instead. The
+        // un-truncated empty plan carries the run's event stats: the lines
+        // were re-rendered above through the same classification the stream
+        // used, so the counts are the streamed run's own.
         return Err(if log_truncated {
             PlanError::LogTruncated
         } else {
-            PlanError::EmptyPlan
+            PlanError::EmptyPlan {
+                stats: PlanRunStats::of_lines(&rendered),
+            }
         });
     }
     if plan.len() > apply_core::PLAN_PARSE_MAX_BYTES {
@@ -947,11 +1022,17 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
                     }
                     Err(err) => {
                         eprintln!("saniwalens web: plan job {worker_job_id} failed: {err:#}");
-                        let (code, message) = err.sse_parts();
+                        let (code, message, stats) = err.sse_parts();
                         jobs.finish(
                             &worker_job_id,
                             params.harness,
-                            JobEvent::plan_error(&worker_job_id, params.harness, code, message),
+                            JobEvent::plan_error(
+                                &worker_job_id,
+                                params.harness,
+                                code,
+                                message,
+                                stats.copied(),
+                            ),
                         );
                     }
                 }
@@ -1397,6 +1478,7 @@ pub(crate) fn route_optimize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::harness::RunLine;
     use crate::core::optimize_apply::sha256_hex;
     use crate::scratch::ScratchDir;
     use crate::store::{IngestBatch, SessionMeta};
@@ -1626,9 +1708,36 @@ mod tests {
     }
 
     #[test]
+    fn run_stats_count_events_by_kind() {
+        // The classified line stream aggregates into per-kind counts, so an
+        // `empty_plan` frame can say "the advisor ran tools and never spoke"
+        // instead of only "no readable text".
+        let lines = vec![
+            RunLine::Progress("read".to_string()),
+            RunLine::Progress("shell".to_string()),
+            RunLine::Silent,
+            RunLine::Text("Plan: batch wiki edits".to_string()),
+        ];
+        let stats = PlanRunStats::of_lines(&lines);
+        assert_eq!(stats.events, 4);
+        assert_eq!(stats.text_events, 1);
+        assert_eq!(stats.by_kind.text, 1);
+        assert_eq!(stats.by_kind.progress, 2);
+        assert_eq!(stats.by_kind.silent, 1);
+    }
+
+    #[test]
+    fn run_stats_zero_events_boundary_is_all_zero() {
+        let stats = PlanRunStats::of_lines(&[]);
+        assert_eq!(stats, PlanRunStats::default());
+        assert_eq!(stats.text_events, 0);
+    }
+
+    #[test]
     fn plan_run_refuses_an_empty_extraction() {
         // Noise-only log lines render Silent, so nothing extracts and no plan
-        // file is written.
+        // file is written — and the failure carries the run's event stats so
+        // "tools ran, text never did" is distinguishable from "0 events".
         let scratch = ScratchDir::new("saniwalens-web-opt-unit", "empty-plan");
         let db = scratch.join("store.db");
         seed_store_with_session(&db);
@@ -1643,8 +1752,43 @@ mod tests {
         let params = opencode_params(&scratch, &db, &plans);
         let mut stub = StubAdvisor::succeeding(log);
         let err = run_plan_once(&mut stub, &params).unwrap_err();
-        assert!(matches!(err, PlanError::EmptyPlan), "{err:?}");
+        let PlanError::EmptyPlan { stats } = err else {
+            panic!("expected EmptyPlan, got {err:?}");
+        };
+        assert_eq!(stats.events, 1);
+        assert_eq!(stats.text_events, 0);
+        assert_eq!(stats.by_kind.progress, 1);
         assert!(!plans.exists(), "no plan file on an empty extraction");
+    }
+
+    #[test]
+    fn an_empty_plan_error_frame_carries_counts_never_paths_or_output() {
+        // The stats are new passengers on the browser-facing frame, so the
+        // existing privacy line (no temp paths, no advisor output) must hold
+        // for them too: counts only, not a single path separator.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "empty-plan-privacy");
+        let db = scratch.join("store.db");
+        seed_store_with_session(&db);
+        let plans = scratch.join("plans");
+        let log = scratch.join("run.log");
+        std::fs::write(
+            &log,
+            "{\"type\":\"tool_use\",\"part\":{\"type\":\"tool\",\"tool\":\"read\"}}\n",
+        )
+        .unwrap();
+
+        let params = opencode_params(&scratch, &db, &plans);
+        let mut stub = StubAdvisor::succeeding(log);
+        let err = run_plan_once(&mut stub, &params).unwrap_err();
+        let (code, message, stats) = err.sse_parts();
+        assert_eq!(code, "empty_plan");
+        let stats = stats.expect("EmptyPlan carries its event stats");
+        let frame =
+            serde_json::json!({ "code": code, "message": message, "stats": stats }).to_string();
+        assert!(
+            !frame.contains('/') && !frame.contains('\\'),
+            "no path may ride the error frame: {frame}"
+        );
     }
 
     #[test]
@@ -1702,8 +1846,9 @@ mod tests {
         let mut stub = StubAdvisor::succeeding(log);
         let err = run_plan_once(&mut stub, &params).unwrap_err();
         assert!(matches!(err, PlanError::NoChangeBlocks), "{err:?}");
-        let (code, message) = err.sse_parts();
+        let (code, message, stats) = err.sse_parts();
         assert_eq!(code, "plan_format", "{message}");
+        assert!(stats.is_none(), "only EmptyPlan carries stats");
         assert!(!message.contains("bytes"), "{message}");
         assert!(!plans.exists(), "no plan file on a format failure");
     }
@@ -1729,8 +1874,9 @@ mod tests {
         let mut stub = StubAdvisor::succeeding(log);
         let err = run_plan_once(&mut stub, &params).unwrap_err();
         assert!(matches!(err, PlanError::LogTruncated), "{err:?}");
-        let (code, message) = err.sse_parts();
+        let (code, message, stats) = err.sse_parts();
         assert_eq!(code, "plan_truncated_log", "{message}");
+        assert!(stats.is_none(), "only EmptyPlan carries stats");
         assert!(
             !message.contains('/'),
             "no temp paths in the page: {message}"

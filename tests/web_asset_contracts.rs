@@ -318,3 +318,80 @@ fn cli_scope_arguments_are_shell_quoted_by_one_shared_rule() {
         "the explain panel must quote its scope value"
     );
 }
+
+// ---- PBI 2026-11-30-24: the live log summarizes, the failure carries stats ----
+
+/// The plan run's progress tail compresses consecutive identical labels
+/// through one pure helper (the newest few stay raw), and an `empty_plan`
+/// failure carries its per-kind event statistics to the screen — counts
+/// only, never paths.
+#[test]
+fn the_progress_log_compresses_runs_and_the_failure_carries_stats() {
+    let opt = asset("/assets/optimize.js");
+    let app = asset("/assets/app.js");
+
+    // One pure compression helper and one formatter, exported like the
+    // generation helpers so a future JS test runner can exercise them.
+    assert_eq!(
+        opt.matches("export function pushProgressLine").count(),
+        1,
+        "the run-length rule must be defined exactly once"
+    );
+    assert_eq!(
+        opt.matches("export function formatProgressLine").count(),
+        1,
+        "the entry format must be defined exactly once"
+    );
+    assert!(
+        opt.contains("PROGRESS_LOG_RAW_TAIL"),
+        "the raw tail must be a named constant, not a bare literal"
+    );
+
+    // app.js pushes through the helper: the raw ring buffer is gone, so no
+    // path may bypass the compression.
+    assert!(
+        !app.contains(".liveLog.push("),
+        "the raw live-log push must be gone"
+    );
+    assert!(
+        app.contains("pushProgressLine("),
+        "the live log must flow through the compression helper"
+    );
+
+    // The error stream forwards the stats payload and the plan state keeps
+    // it beside the message.
+    assert!(
+        opt.contains("frame.data && frame.data.stats"),
+        "the SSE error frame must forward its stats payload"
+    );
+    assert!(
+        app.contains("opt.plan.stats = err && err.stats"),
+        "the plan state must keep the failure's stats"
+    );
+
+    // Rendering: each live-log entry goes through the formatter (advisor
+    // output still lands in `textContent`), and the stats line renders only
+    // when the failure carried one.
+    let plan_view = between(
+        opt.as_str(),
+        "const tail = el(\"ul\", \"mono plan-live-log\")",
+        "if (plan && plan.status === \"error\")",
+    );
+    assert!(
+        plan_view.contains("formatProgressLine(entry)"),
+        "the live log must render through the entry formatter"
+    );
+    let err_view = between(
+        opt.as_str(),
+        "if (plan && plan.status === \"error\")",
+        "if (opt.resultError)",
+    );
+    assert!(
+        err_view.contains("plan.stats && typeof plan.stats.events === \"number\""),
+        "the stats line must branch on the payload's presence"
+    );
+    assert!(
+        err_view.contains("optimize.plan_stats"),
+        "the stats line must use the dictionary key in both languages"
+    );
+}

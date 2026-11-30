@@ -439,6 +439,28 @@ fn strict_block(path: &Path, before: &str, after: &str) -> String {
     )
 }
 
+/// A stub advisor that streams only tool-use lines and exits 0 — the real
+/// shape of the 2026-11-30 incident: the advisor ran tools and never spoke,
+/// so the plan run ends `empty_plan` with events but no text.
+#[cfg(unix)]
+fn write_tool_only_stub(dir: &Path, name: &str, tools: &[&str], pid_file: &Path) -> PathBuf {
+    let path = dir.join(name);
+    let mut script = format!("#!/bin/sh\necho $$ > \"{}\"\n", pid_file.display());
+    for tool in tools {
+        script.push_str(&format!(
+            "printf '{{\"type\":\"tool_use\",\"part\":{{\"type\":\"tool\",\"tool\":\"{tool}\"}}}}\\n'\n"
+        ));
+    }
+    std::fs::write(&path, script).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+    }
+    path
+}
+
 /// A stub advisor that first emits two tool-use lines (the terminal's
 /// `→ read` / `→ shell` markers) and then the plan text, so the plan run's
 /// SSE tail can be asserted frame by frame.
@@ -1013,6 +1035,72 @@ fn plan_streams_progress_lines_before_done() {
 
 #[cfg(unix)]
 #[test]
+fn an_empty_plan_error_frame_carries_event_stats() {
+    let _stub_guard = STUB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = ScratchDir::new("saniwalens-web-opt", "empty-plan-stats");
+    let project = dir.join("work").join("repo");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = dir.join("store.db");
+    seed_store_with_project(&db, &project);
+
+    let pid_file = dir.join("stub.pid");
+    let stub = write_tool_only_stub(
+        &dir,
+        "silent-advisor.sh",
+        &["read", "shell", "read"],
+        &pid_file,
+    );
+    let _stub_env = StubEnvGuard::set(&stub);
+
+    let handle =
+        ServerHandle::spawn(test_config(&dir, Some(db), false, Harness::Opencode), 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let plan = post_optimize(
+        addr,
+        &token,
+        "/api/optimize/plan",
+        &serde_json::json!({ "harness": "opencode" }),
+    );
+    assert_eq!(plan.status, 202, "{}", String::from_utf8_lossy(&plan.body));
+    let job_id = plan.json()["job_id"].as_str().unwrap().to_string();
+    // The tool-only stub streams progress frames, so read them all and take
+    // the terminal one.
+    let frames = read_sse_all(addr, &token, &job_id);
+    let (event, data) = frames.last().expect("frames").clone();
+    let data: serde_json::Value = serde_json::from_str(&data).expect("terminal data is JSON");
+    assert_eq!(event, "error");
+    assert_eq!(data["code"], "empty_plan");
+    assert_eq!(data["kind"], "plan");
+    // The incident's diagnostic, on the frame: 3 streamed events, all
+    // progress, zero text — "the advisor ran tools and never spoke", not
+    // "the pipe was empty".
+    assert_eq!(data["stats"]["events"], 3);
+    assert_eq!(data["stats"]["text_events"], 0);
+    assert_eq!(data["stats"]["by_kind"]["progress"], 3);
+    assert_eq!(data["stats"]["by_kind"]["text"], 0);
+    assert_eq!(data["stats"]["by_kind"]["silent"], 0);
+    // The stats are counts only: no scratch path may ride the frame.
+    let raw = data.to_string();
+    assert!(!raw.contains('/') && !raw.contains('\\'), "{raw}");
+
+    // No plan file was written for the failed run.
+    let got = send_http(
+        addr,
+        "GET",
+        &format!("/api/optimize/plans/{job_id}"),
+        &[("X-Saniwalens-Token", &token)],
+        &[],
+    );
+    assert_eq!(got.status, 404);
+
+    handle.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
 fn advisor_failure_is_a_structured_sse_error_and_no_plan() {
     let _stub_guard = STUB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = ScratchDir::new("saniwalens-web-opt", "advisor-fail");
@@ -1042,6 +1130,9 @@ fn advisor_failure_is_a_structured_sse_error_and_no_plan() {
     let (event, data) = read_sse_terminal(addr, &token, &job_id);
     assert_eq!(event, "error");
     assert_eq!(data["code"], "advisor_failed");
+    // Only `empty_plan` carries event stats; every other failure keeps the
+    // plain shape.
+    assert!(data.get("stats").is_none(), "{data}");
     assert!(pid_is_dead(&pid_file), "failed stub child was not reaped");
 
     let got = send_http(

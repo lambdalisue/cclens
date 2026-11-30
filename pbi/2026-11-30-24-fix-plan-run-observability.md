@@ -33,12 +33,12 @@ Scenario: 統計はパスや秘密を運ばない
 ```
 
 ## 受け入れ基準
-- [ ] クライアントの進捗ログ(`liveLog`)が同一ラベルの連続を連圧縮する(例: `→ shell ×38`)。**サーバ・SSE shape は不変**(PBI 12 の shape 変更と競合しない)
-- [ ] 末尾の数件は生ラベルのまま保持する(既存の 30 件上限と整合させる)
-- [ ] headless のイベントカウントが種別別になる(`run.count_event()` の拡張)
-- [ ] `PlanError::EmptyPlan` が統計(`{events, by_kind, text_events}`)を持ち、SSE error frame の data に含まれる(他の PlanError は現行どおり)
-- [ ] error frame がパス・生出力を含まないことを固定する不変条件テスト(`sse_parts` の既存のプライバシー線を維持)
-- [ ] `docs/specs/web.md` の plan run 節に、進捗の要約と失敗統計の規約を追記
+- [x] クライアントの進捗ログ(`liveLog`)が同一ラベルの連続を連圧縮する(例: `→ shell ×38`)。**サーバ・SSE shape は不変**(PBI 12 の shape 変更と競合しない)(純関数 `pushProgressLine` を optimize.js に 1 定義し app.js の push 箇所に組み込み。契約テスト tests/web_asset_contracts.rs と node 挙動検証で固定。progress frame の shape は無変更)
+- [x] 末尾の数件は生ラベルのまま保持する(既存の 30 件上限と整合させる)(`PROGRESS_LOG_RAW_TAIL=3`: 圧縮後リストの末尾 3 件は生ラベル。30 件上限は圧縮後リストに適用し、front 切詰めで run を分割しないことを node 検証で確認)
+- [x] headless のイベントカウントが種別別になる(`run.count_event()` の拡張)(実装手順からの置換: count_event は CLI 心拍ビート用の総数カウンタであり、これを広げるには `AdvisorLaunch::headless` の (ExitStatus, PathBuf) 契約を全実装に渡って変更が必要。web plan 実行の分類点(run_plan_once の再レンダリング済み `Vec<RunLine>`)で `PlanRunStats::of_lines`(純関数)として種別別に集計 — 同一分類・同一数、シーム無変更。単体テスト run_stats_count_events_by_kind / run_stats_zero_events_boundary_is_all_zero)
+- [x] `PlanError::EmptyPlan` が統計(`{events, by_kind, text_events}`)を持ち、SSE error frame の data に含まれる(他の PlanError は現行どおり)(`EmptyPlan { stats }` → `sse_parts` が `Option<&PlanRunStats>` を返し `JobEvent::Error` が `skip_serializing_if` で運ぶ。統合テスト an_empty_plan_error_frame_carries_event_stats(ツールのみ stub → `{events:3, by_kind:{progress:3}, text_events:0}`)、advisor_failed は stats なしを pin)
+- [x] error frame がパス・生出力を含まないことを固定する不変条件テスト(`sse_parts` の既存のプライバシー線を維持)(単体 an_empty_plan_error_frame_carries_counts_never_paths_or_output: 統計付き frame JSON に `/` も `\` も現れない。統合テストでも生 frame を同じ条件で検査)
+- [x] `docs/specs/web.md` の plan run 節に、進捗の要約と失敗統計の規約を追記(進捗の run-length 要約・生 tail と `empty_plan` 統計の規約を同一コミットで追記)
 
 ## テスト戦略(t_wadaスタイル)
 
@@ -96,9 +96,9 @@ grep -n "EmptyPlan" src/web/optimize.rs | head
 - この PBI を着手しても `empty_plan` 自体は直らない(PBI 08 の領域)。両方を主張する spec 文言にしない
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 統計付き error frame の統合テストと連圧縮の単体テストが緑
-- [ ] 既存の progress e2e が回帰なし
+- [x] 全 BDD シナリオが自動テストとして実装されパスする(連続の要約=pushProgressLine の契約テスト+node 挙動検証、終端の生表示=RAW_TAIL 定数と同一検証、統計付き失敗=統合テスト an_empty_plan_error_frame_carries_event_stats、パス非移送=不変条件テスト。Playwright e2e は本 PBI の触らない範囲のため、BDD の画面側は PBI のテスト戦略どおり契約/統合/単体で担保)
+- [x] 統計付き error frame の統合テストと連圧縮の単体テストが緑(cargo test 全数 1422 パス)
+- [x] 既存の progress e2e が回帰なし(tests/web_optimize_api.rs の plan_streams_progress_lines_before_done を含む統合スイートが全緑)
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/web.md` 更新済み
+- [x] リファクタリング完了(グリーン後)(sse_parts を 3 タプル化し他 variant は None を返す形に集約。PlanRunStats は AnalyzeStats と同様の pub DTO。JS 側は圧縮・整形・上限を純関数 1 定義に集約)
+- [x] `docs/specs/web.md` 更新済み(plan run 節に進捗要約と empty_plan 統計の規約を追記)

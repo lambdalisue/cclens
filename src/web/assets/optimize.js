@@ -90,6 +90,58 @@ export function parseSseFrame(raw) {
 }
 
 /**
+ * Progress-log shape: the compressed live log holds at most
+ * `PROGRESS_LOG_MAX` entries, and the last `PROGRESS_LOG_RAW_TAIL` of them
+ * stay raw so the newest lines keep reading as the advisor emitted them.
+ */
+export const PROGRESS_LOG_MAX = 30;
+export const PROGRESS_LOG_RAW_TAIL = 3;
+
+/**
+ * One live-log entry's display text: a run of consecutive identical labels
+ * renders as `label ×N`, a single occurrence as the bare label. The label is
+ * advisor output, so the result still goes through `textContent` at render.
+ */
+export function formatProgressLine(entry) {
+  return entry.count === 1 ? entry.label : `${entry.label} ×${entry.count}`;
+}
+
+/**
+ * Push one progress line into the live log, run-length compressing
+ * *consecutive* identical labels: 38 identical `→ shell` lines collapse to
+ * one `→ shell ×38` entry (plus the raw tail), while alternating kinds stay
+ * as separate entries so no flow information is dropped. Pure: returns a new
+ * array, never mutating the input.
+ *
+ * The definition, pinned by the contract tests: an entry whose right
+ * neighbour is the same label merges into it only once it has left the raw
+ * tail, so the newest `PROGRESS_LOG_RAW_TAIL` entries always read raw; a
+ * run's count survives the front trim at `PROGRESS_LOG_MAX` because the
+ * compression pass leaves no same-label pair outside the raw tail for the
+ * trim to cut through.
+ */
+export function pushProgressLine(
+  list,
+  text,
+  { max = PROGRESS_LOG_MAX, tail = PROGRESS_LOG_RAW_TAIL } = {},
+) {
+  const next = list.map((entry) => ({ ...entry }));
+  next.push({ label: text, count: 1 });
+  for (let i = 0; i + 1 < next.length; ) {
+    if (i + 1 < next.length - tail && next[i].label === next[i + 1].label) {
+      next[i + 1].count += next[i].count;
+      next.splice(i, 1);
+    } else {
+      i += 1;
+    }
+  }
+  while (next.length > max) {
+    next.shift();
+  }
+  return next;
+}
+
+/**
  * Stream `GET /api/jobs/:id/events` (the shared Slice 3 job route) until a
  * terminal `done` / `error` frame. Resolves with the terminal frame; rejects
  * with `ApiError` on transport failure or with the stream's `error` payload.
@@ -122,7 +174,15 @@ export async function subscribePlanEvents(jobId, { signal, onEvent }) {
       if (frame.event === "error") {
         const detail =
           frame.data && frame.data.message ? frame.data.message : "plan_failed";
-        throw new ApiError(500, frame.data && frame.data.code, detail);
+        // A failure may carry the run's event statistics (today: only
+        // `empty_plan`); `ApiError` forwards them so the plan state can show
+        // "tools ran, text never did" versus "nothing streamed".
+        throw new ApiError(
+          500,
+          frame.data && frame.data.code,
+          detail,
+          frame.data && frame.data.stats,
+        );
       }
     }
   }
@@ -425,8 +485,10 @@ function renderPlanCard(state, actions) {
     if (Array.isArray(plan.liveLog) && plan.liveLog.length > 0) {
       const tail = el("ul", "mono plan-live-log");
       tail.setAttribute("aria-label", t(lang, "optimize.plan_live_label"));
-      for (const line of plan.liveLog) {
-        tail.append(el("li", "", line));
+      for (const entry of plan.liveLog) {
+        // The raw label is advisor output: the formatted string still lands
+        // in `textContent`, never HTML.
+        tail.append(el("li", "", formatProgressLine(entry)));
       }
       sec.append(tail);
     }
@@ -437,6 +499,18 @@ function renderPlanCard(state, actions) {
     err.setAttribute("role", "alert");
     err.textContent = t(lang, "optimize.plan_failed", { detail: plan.error || "plan_failed" });
     sec.append(err);
+    // Only a failure that carried its run's event statistics shows the line
+    // (today: `empty_plan`) — the shape stays absent for every other code.
+    if (plan.stats && typeof plan.stats.events === "number") {
+      sec.append(
+        el("p", "mono section-desc", t(lang, "optimize.plan_stats", {
+          events: plan.stats.events,
+          text: plan.stats.by_kind?.text ?? 0,
+          progress: plan.stats.by_kind?.progress ?? 0,
+          silent: plan.stats.by_kind?.silent ?? 0,
+        })),
+      );
+    }
   }
 
   if (opt.resultError) {

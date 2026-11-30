@@ -531,9 +531,16 @@ body).
   `SqlQueryError` (`src/store/mod.rs`), not string matching: a timeout is
   `408 Request Timeout` (`query_timeout`), while a read-only violation and an
   invalid or failed query are deliberately one class — `400 BadRequest` with
-  `code: sql_error` and a message scrubbed of store paths
-  (`sanitize_sql_error`, `src/web/api.rs`) — so the wire cannot reveal which
-  SQLite internals rejected the statement.
+  `code: sql_error` and a message scrubbed of local paths
+  (`sanitize_sql_error`, `src/web/api.rs`) — the resolved store path and the
+  home directory are replaced verbatim (`[store]`, `[home]`; a verbatim
+  replace survives whitespace inside a path, which the token heuristic
+  cannot), then whole path-shaped tokens are masked (`[path]`), an embedded
+  path after punctuation is cut from its separator, and the slash-bearing
+  continuation of a whitespace-split path is masked (prose with a slash right
+  after a path is over-masked — the safe side of the ambiguity) — so the wire
+  cannot reveal which SQLite internals rejected the statement or where the
+  store lives.
 
 ### Action Endpoints (Slice 3 ― Landed)
 - `POST /api/analyze` + `GET /api/jobs/:id/events` (Slice 3 Task 1 ― Landed):

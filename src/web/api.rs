@@ -31,6 +31,7 @@ use crate::core::optimize::AdvisorLanguage;
 use crate::core::period::TimeRange;
 use crate::core::scope::ScopeFilter;
 use crate::core::subagent::SplitCoverage;
+use crate::session_env::home_dir;
 use crate::store::{OpenMode, SchemaObject, SqlQueryError, Store};
 
 use super::WebState;
@@ -1497,41 +1498,77 @@ fn read_projects_dir_best_effort(db_path: &PathBuf) -> Option<PathBuf> {
 /// end. Prose separators (`and/or`, `a/b`) survive: the path must start
 /// after a non-alphanumeric character.
 fn sanitize_sql_error(raw: &str, store_path: Option<&Path>) -> String {
+    sanitize_sql_error_with_home(raw, store_path, home_dir())
+}
+
+/// The pure core of [`sanitize_sql_error`] with the home directory injected,
+/// so tests pin the home layer without depending on the process environment.
+fn sanitize_sql_error_with_home(
+    raw: &str,
+    store_path: Option<&Path>,
+    home: Option<&str>,
+) -> String {
     if raw.contains("CANTOPEN") || raw.contains("unable to open database") {
         return "unable to open database".to_string();
     }
+    // Verbatim layers first, most specific first: the resolved store path,
+    // then the home directory. A verbatim replace survives whitespace inside
+    // the path, which the token heuristic below cannot.
     let raw = match store_path {
         Some(path) => raw.replace(&path.display().to_string(), "[store]"),
         None => raw.to_string(),
     };
-    let scrubbed: Vec<String> = raw
-        .split_whitespace()
-        .map(|tok| {
-            // The whole token is a path (edge punctuation trimmed first).
-            let unquoted =
-                tok.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';' | '(' | ')' | ':'));
-            let looks_unix_path = unquoted.starts_with('/') && unquoted.len() > 1;
-            let looks_win_path = unquoted.len() >= 3
-                && unquoted.as_bytes()[0].is_ascii_alphabetic()
-                && unquoted.as_bytes()[1] == b':'
-                && (unquoted.as_bytes()[2] == b'\\' || unquoted.as_bytes()[2] == b'/');
-            if looks_unix_path || looks_win_path || unquoted.contains('\\') {
-                return "[path]".to_string();
+    let raw = match home {
+        Some(home) if !home.is_empty() => raw.replace(home, "[home]"),
+        _ => raw,
+    };
+    let mut scrubbed: Vec<String> = Vec::new();
+    // Whether the previous token was masked as (part of) a path. A path that
+    // holds whitespace splits into several tokens, and the later ones still
+    // carry a '/' ("Projects/app.db"): masked too. Prose with a slash right
+    // after a path ("read/write") is therefore over-masked — the safe side
+    // of the ambiguity.
+    let mut after_path = false;
+    for tok in raw.split_whitespace() {
+        // The whole token is a path (edge punctuation trimmed first).
+        let unquoted = tok.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';' | '(' | ')' | ':'));
+        let looks_unix_path = unquoted.starts_with('/') && unquoted.len() > 1;
+        let looks_win_path = unquoted.len() >= 3
+            && unquoted.as_bytes()[0].is_ascii_alphabetic()
+            && unquoted.as_bytes()[1] == b':'
+            && (unquoted.as_bytes()[2] == b'\\' || unquoted.as_bytes()[2] == b'/');
+        if looks_unix_path || looks_win_path || unquoted.contains('\\') {
+            scrubbed.push("[path]".to_string());
+            after_path = true;
+            continue;
+        }
+        // The verbatim home layer fired inside this token; whatever follows
+        // it is a fragment under the home directory, so nothing survives.
+        if tok.starts_with("[home]") {
+            scrubbed.push("[home]".to_string());
+            after_path = true;
+            continue;
+        }
+        // A Windows drive anchored anywhere inside the token cuts from
+        // it (the drive letter is never prose).
+        if let Some(idx) = tok.find('/') {
+            let prose = tok[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            if !prose {
+                scrubbed.push(format!("{}[path]", &tok[..idx]));
+                after_path = true;
+                continue;
             }
-            // A Windows drive anchored anywhere inside the token cuts from
-            // it (the drive letter is never prose).
-            if let Some(idx) = tok.find('/') {
-                let prose = tok[..idx]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric());
-                if !prose {
-                    return format!("{}[path]", &tok[..idx]);
-                }
-            }
-            tok.to_string()
-        })
-        .collect();
+        }
+        if after_path && tok.contains('/') {
+            scrubbed.push("[path]".to_string());
+            continue;
+        }
+        after_path = false;
+        scrubbed.push(tok.to_string());
+    }
     scrubbed.join(" ")
 }
 
@@ -1556,7 +1593,7 @@ mod tests {
     use crate::scratch::ScratchDir;
     use crate::session_env::{EnvRoots, LanguageSource};
     use crate::store::{IngestBatch, OpenMode, SessionMeta, Store};
-    use crate::web::api::{broken_config_record, sanitize_sql_error};
+    use crate::web::api::{broken_config_record, sanitize_sql_error, sanitize_sql_error_with_home};
     use crate::web::{
         CSP_HEADER_VALUE, EXCHANGE_TTL, ExchangeStore, MAX_BODY_BYTES, Method, RawRequest,
         RawResponse, SessionToken, WebState, config_db_for_harness, handle_request_at,
@@ -3022,6 +3059,47 @@ mod tests {
                 Some(store)
             ),
             "busy:[store]!"
+        );
+    }
+
+    /// The home directory is a verbatim layer like the store path, and it is
+    /// the one that survives whitespace inside a path — the token heuristic
+    /// cannot. A whitespace-split path's slash-bearing continuation after the
+    /// first masked token is masked too.
+    #[test]
+    fn sanitize_sql_error_strips_the_home_layer_and_whitespace_path_continuations() {
+        // Whitespace under home: the verbatim replace carries the whole path
+        // where token splitting would leave fragments.
+        assert_eq!(
+            sanitize_sql_error_with_home(
+                "lock failed on /Users/u/My Projects/app.db: retrying",
+                None,
+                Some("/Users/u"),
+            ),
+            "lock failed on [home] [path] retrying",
+        );
+        // A path holding whitespace splits into tokens; the continuation
+        // right after the first masked token keeps a '/', so it is masked.
+        assert_eq!(
+            sanitize_sql_error_with_home("cannot read /var/data Projects/app.db now", None, None),
+            "cannot read [path] [path] now",
+        );
+        // Accepted residue: a non-slash fragment between the first masked
+        // token and a later slash-bearing one survives — masking it would
+        // eat prose like "whatever future wording".
+        assert_eq!(
+            sanitize_sql_error_with_home(
+                "cannot read /var/data My Projects/app.db now",
+                None,
+                None,
+            ),
+            "cannot read [path] My Projects/app.db now",
+        );
+        // Prose with a slash directly after a path is over-masked — the safe
+        // side of the ambiguity.
+        assert_eq!(
+            sanitize_sql_error_with_home("failed on /var/db: read/write error", None, None),
+            "failed on [path] [path] error",
         );
     }
 

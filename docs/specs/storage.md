@@ -195,10 +195,12 @@ cap is judged on the stored cell bytes before a row is converted, so the
 crossing row is dropped without ever being materialized as JSON. The crossing
 row is dropped like the row-limit sentinel, and the same `truncated`
 flag reports either cut. SQLite error text shown in web responses is scrubbed
-of local paths in three layers — the resolved store path replaced verbatim
-(`[store]`), whole path-shaped tokens masked (`[path]`), and an embedded path
-after punctuation cut from its separator — because the error wording is
-SQLite's to change, not ours.
+of local paths in layers — the resolved store path replaced verbatim
+(`[store]`), the home directory replaced verbatim (`[home]`, which survives
+whitespace inside a path), whole path-shaped tokens masked (`[path]`), and an
+embedded path after punctuation cut from its separator, plus the
+slash-bearing continuation of a whitespace-split path — because the error
+wording is SQLite's to change, not ours.
 
 `attrs_json` is the additive escape hatch: a new event kind or surface attribute
 lands there without a migration, and graduates to a column only if reports query

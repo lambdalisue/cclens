@@ -396,19 +396,29 @@ pub const DIRECTIVE_MAX_CHARS: usize = 500;
 /// short order sheet, not a second briefing.
 pub const DIRECTIVES_MAX_COUNT: usize = 20;
 
-/// One user note collapsed to a single line. Empty notes vanish, so blank
-/// adds never create an empty section.
-pub fn sanitize_directive(raw: &str) -> Option<String> {
+/// One user note collapsed to a single line, uncapped. Empty notes vanish,
+/// so blank adds never create an empty section. The uncapped form is the
+/// caller's length contract: the web flow rejects an over-limit note with
+/// the true limit, the CLI render caps it via [`sanitize_directive`].
+pub fn collapse_directive(raw: &str) -> Option<String> {
     let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let single = single.trim().to_string();
     if single.is_empty() {
         return None;
     }
-    let cut = single.chars().count() > DIRECTIVE_MAX_CHARS;
-    let mut text: String = single.chars().take(DIRECTIVE_MAX_CHARS).collect();
-    if cut {
-        text.push('…');
+    Some(single)
+}
+
+/// One user note collapsed to a single line and capped at
+/// [`DIRECTIVE_MAX_CHARS`]: a cut note ends with an ellipsis, so the
+/// truncation is visible in the briefing — never silent.
+pub fn sanitize_directive(raw: &str) -> Option<String> {
+    let single = collapse_directive(raw)?;
+    if single.chars().count() <= DIRECTIVE_MAX_CHARS {
+        return Some(single);
     }
+    let mut text: String = single.chars().take(DIRECTIVE_MAX_CHARS).collect();
+    text.push('…');
     Some(text)
 }
 

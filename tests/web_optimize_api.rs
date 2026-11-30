@@ -1368,6 +1368,54 @@ fn briefing_carries_user_directives_and_rejects_overflow() {
     );
     assert_eq!(resp.status, 400, "{}", String::from_utf8_lossy(&resp.body));
 
+    // The one directive limit is core's DIRECTIVE_MAX_CHARS, and the error
+    // names the true limit: exactly 500 characters is accepted, one over is
+    // refused with "500" — never the old 2000 facade, under which a note was
+    // accepted and then silently cut.
+    let at_limit = "x".repeat(500);
+    let resp = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/briefing",
+        &serde_json::json!({ "harness": "opencode", "directives": [at_limit] }),
+    );
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    assert!(
+        resp.json()["briefing"]
+            .as_str()
+            .unwrap()
+            .contains(&at_limit)
+    );
+
+    let over_limit = "y".repeat(501);
+    let resp = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/briefing",
+        &serde_json::json!({ "harness": "opencode", "directives": [over_limit] }),
+    );
+    assert_eq!(resp.status, 400, "{}", String::from_utf8_lossy(&resp.body));
+    let body = String::from_utf8_lossy(&resp.body);
+    assert!(body.contains("directive_too_long"), "{body}");
+    assert!(body.contains("500"), "{body}");
+
+    // The limit binds the whitespace-collapsed form: a long raw input whose
+    // words fold under 500 characters is accepted and travels uncut.
+    let padded = "word ".repeat(100); // 500 raw chars, 499 collapsed
+    let expected = "word".to_string() + &" word".repeat(99);
+    let resp = post_optimize(
+        handle.addr(),
+        &token,
+        "/api/optimize/briefing",
+        &serde_json::json!({ "harness": "opencode", "directives": [padded] }),
+    );
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let briefing = resp.json()["briefing"].as_str().unwrap().to_string();
+    assert!(
+        briefing.contains(&expected),
+        "the folded note arrives whole: {briefing}"
+    );
+
     handle.shutdown();
 }
 

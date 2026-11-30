@@ -169,10 +169,10 @@ impl HeadlessRun {
                 return Ok(status);
             }
             if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                anyhow::bail!("the server shut down while the advisor was running");
+                return Err(anyhow::Error::new(RunInterrupted));
             }
             if Instant::now() >= deadline {
-                anyhow::bail!("the advisor did not exit before the timeout");
+                return Err(anyhow::Error::new(RunTimeout));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -260,6 +260,35 @@ pub(crate) fn resolve_timeout(value: Option<&str>) -> Result<Option<Duration>> {
 /// The context prefix that carries the raw log's path. One constant so the
 /// failure path and the test-side reader cannot drift apart.
 const RAW_LOG_CONTEXT: &str = "raw output";
+
+/// The run hit the `HeadlessRun` deadline: the child is killed and reaped on
+/// the way out. Its own type, so no downstream classifier ever re-derives a
+/// deadline from prose — the word "timeout" in some other message cannot
+/// become one, and a wording change cannot unmake one.
+#[derive(Debug)]
+pub(crate) struct RunTimeout;
+
+impl std::fmt::Display for RunTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the advisor did not finish before the timeout")
+    }
+}
+
+impl std::error::Error for RunTimeout {}
+
+/// The server shut the run down: an interruption, never a deadline. Its own
+/// type for the same reason — the shutdown path must stay distinguishable
+/// from every deadline failure.
+#[derive(Debug)]
+pub(crate) struct RunInterrupted;
+
+impl std::fmt::Display for RunInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server shut down while the advisor was running")
+    }
+}
+
+impl std::error::Error for RunInterrupted {}
 
 /// The environment variable that keeps the advisor's raw run log after a
 /// successful headless run, for post-mortem inspection. Mirrors
@@ -764,11 +793,11 @@ fn next_line<T>(
     }
     loop {
         if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            anyhow::bail!("the server shut down while the advisor was running");
+            return Err(anyhow::Error::new(RunInterrupted));
         }
         let remaining = deadline.map(|end| end.saturating_duration_since(Instant::now()));
         if remaining.is_some_and(|left| left.is_zero()) {
-            anyhow::bail!("the advisor did not finish before the timeout");
+            return Err(anyhow::Error::new(RunTimeout));
         }
         let wait = remaining.map_or(STOP_POLL_INTERVAL, |left| left.min(STOP_POLL_INTERVAL));
         match lines.recv_timeout(wait) {
@@ -899,6 +928,59 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_deadline_failure_is_typed() {
+        // A run killed at its deadline carries the typed deadline failure, so
+        // no classifier ever re-derives a deadline from prose.
+        let err = run_headless(
+            "/bin/sh",
+            &["-c", "sleep 30"],
+            "ignored",
+            None,
+            fast_beat(),
+            Some(Duration::from_millis(50)),
+            false,
+        )
+        .expect_err("the deadline ends the run");
+        assert!(
+            err.chain()
+                .any(|cause| cause.downcast_ref::<RunTimeout>().is_some()),
+            "{err:#}"
+        );
+        assert!(
+            err.chain()
+                .any(|cause| cause.to_string().contains("timeout")),
+            "the deadline still names itself: {err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_shutdown_failure_is_typed() {
+        // A server shutdown during the run is the typed interruption — never
+        // a deadline failure by word or by accident.
+        let stop = AtomicBool::new(true);
+        let err = run_headless_abortable_with_progress(
+            "/bin/sh",
+            &["-c", "sleep 30"],
+            "ignored",
+            None,
+            fast_beat(),
+            Some(Duration::from_secs(30)),
+            false,
+            &stop,
+            None,
+        )
+        .expect_err("the shutdown flag ends the run");
+        assert!(
+            err.chain()
+                .any(|cause| cause.downcast_ref::<RunInterrupted>().is_some()),
+            "{err:#}"
+        );
+        assert!(!err.to_string().contains("timeout"), "{err}");
     }
 
     #[cfg(unix)]

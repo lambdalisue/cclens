@@ -33,26 +33,26 @@ Scenario: directive の上限は約束と一致する
 ```
 
 ## 受け入れ基準
-- [ ] parse 失敗と予算超過が別の失敗種別に分かれる(現在は単一 variant への畳み込み)
-- [ ] ログ切り詰めフラグ(`_log_truncated`)が破棄されず、失敗表示に反映される
-- [ ] timeout 分類が、エラーの種別(型)で行われる。`contains("timeout")` の照合を廃止
-- [ ] web の directive 上限と core の `DIRECTIVE_MAX_CHARS` が 1 つの定数に寄せられ、エラーメッセージが真の上限を語る
-- [ ] 切り詰めが起こる設計を選んだ場合、応答に明示される(無音切断の廃止)
-- [ ] `docs/specs/web.md` の plan run 節に、失敗種別の一覧を追記
+- [x] parse 失敗と予算超過が別の失敗種別に分かれる(現在は単一 variant への畳み込み) — web の写像を `PlanParseError` の exhaustive match に(variant 追加時は嘘でなくコンパイルエラーで止まる)。読めたテキストに block がない形式問題は新種別 `plan_format`(`NoChangeBlocks`)として現れ、バイト数の嘘は出ない。`readable_text_without_change_blocks_is_a_format_problem`
+- [x] ログ切り詰めフラグ(`_log_truncated`)が破棄されず、失敗表示に反映される — `read_capped` の判定を伝播: 抽出が空なら `plan_truncated_log` として切り詰めの事実を表示(temp パスは出さない)、成功時は CLI 双子と同じ `PLAN_TRUNCATION_MARKER` を保存 plan に付ける。`a_truncated_log_names_the_cut_when_the_plan_text_vanishes` / `the_saved_plan_marks_a_truncated_log_like_the_cli_twin`
+- [x] timeout 分類が、エラーの種別(型)で行われる。`contains("timeout")` の照合を廃止 — headless に `RunTimeout`(deadline)と `RunInterrupted`(shutdown 中断)の型を導入し、`classify_run_error` を型駆動に。shutdown は `plan_interrupted` として中断と明示。`a_deadline_is_classified_by_type_not_by_word`("timeout" という語を含む非 deadline エラーは RunFailed に落ちる) / `a_shutdown_interrupts_the_run_instead_of_timing_out` / headless 側 `the_deadline_failure_is_typed` / `the_shutdown_failure_is_typed`
+- [x] web の directive 上限と core の `DIRECTIVE_MAX_CHARS` が 1 つの定数に寄せられ、エラーメッセージが真の上限を語る — web の 2000 検証を廃止し、core 由来の 500(`DIRECTIVE_MAX_CHARS`)に統一。上限は整形後(空白圧縮後)の単行長に束縛し、エラーは "at most 500 characters" と語る。e2e で 500 境界(受理)/ 501(400+真の上限)/ 圧縮で 500 未満の長文(受理・未切断)を固定
+- [x] 切り詰めが起こる設計を選んだ場合、応答に明示される(無音切断の廃止) — web は「切らない」設計を選択(超過は 400 で拒否、受理は無切断)。CLI 描画側の切る設計は維持し、既存の省略記号で明示(無音ではない)。`the_directive_limit_is_the_core_limit_and_it_binds_the_clean_form`
+- [x] `docs/specs/web.md` の plan run 節に、失敗種別の一覧を追記 — 済(型駆動分類・directive 単一上限の方針も記載)
 
 ## テスト戦略(t_wadaスタイル)
 
 ### E2Eテスト
-- 既存の advisor 失敗 e2e(`advisor_failure_is_a_structured_sse_error_and_no_plan`)が壊れないこと(回帰)
+- 既存の advisor 失敗 e2e(`advisor_failure_is_a_structured_sse_error_and_no_plan`)が壊れないこと(回帰) — `cargo test` 1399 件全 Green
 
 ### 統合テスト
-- 形式壊れの plan → `plan_format` 相当のコードで SSE に流れる
-- 超過ログ → 切り詰めの事実を含む失敗
-- 実物の headless エラーを seam 経由で流し、timeout が正しく分類される
+- 形式壊れの plan → `plan_format` 相当のコードで SSE に流れる — `readable_text_without_change_blocks_is_a_format_problem`(stub log + `run_plan_once`)
+- 超過ログ → 切り詰めの事実を含む失敗 — `a_truncated_log_names_the_cut_when_the_plan_text_vanishes`、成功側は `the_saved_plan_marks_a_truncated_log_like_the_cli_twin`
+- 実物の headless エラーを seam 経由で流し、timeout が正しく分類される — `the_deadline_failure_is_typed` / `the_shutdown_failure_is_typed`(実 spawn)
 
 ### 単体テスト
-- 分類の純関数: headless の各エラー種別 → 画面向け種別
-- directive 上限: 499/500/501 文字の挙動
+- 分類の純関数: headless の各エラー種別 → 画面向け種別 — `a_deadline_is_classified_by_type_not_by_word` / `a_shutdown_interrupts_the_run_instead_of_timing_out`(語 "timeout" を含む非 deadline が RunFailed に落ちる反証も同梱)
+- directive 上限: 499/500/501 文字の挙動 — e2e で 500(受理)/501(400)/圧縮 499(受理・未切断)、単体は `the_directive_limit_is_the_core_limit_and_it_binds_the_clean_form`
 
 ## 実装アプローチ
 - **Outside-In**: 統合テスト(実物のエラー→分類)を赤で書く
@@ -93,8 +93,8 @@ grep -n "DIRECTIVE_MAX_CHARS" src/core/optimize.rs src/web/optimize.rs
 - directive の上限統一は**既存ユーザ入力への影響**がある(500 超が 400 になるか、切られなくなるか)。spec に方針を書いてから変える
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 実物エラー経由の分類テストが緑
+- [x] 全 BDD シナリオが自動テストとして実装されパスする
+- [x] 実物エラー経由の分類テストが緑
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/web.md` 更新済み
+- [x] リファクタリング完了(グリーン後) — `sanitize_directive` を `collapse_directive`(無切断)+切断ラッパに分解し、web は無切断設計・CLI は切断+省略記号と責務を明示
+- [x] `docs/specs/web.md` 更新済み

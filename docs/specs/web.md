@@ -579,6 +579,23 @@ body).
   never be applied, near-miss headers (`### Change`, stray spacing)
   quarantine instead of vanishing, and no unconsumed fixed wording travels
   in the prompt;
+  a failed plan run is a structured SSE `error` whose kind is mapped from
+  typed causes, never from prose: `plan_timeout` (the headless deadline
+  type), `plan_interrupted` (the server-shutdown type — an interruption,
+  never a deadline), `plan_over_budget` (the run-budget refusal of the
+  bounded reader, or the plan text over the parse budget via the exhaustive
+  `PlanParseError` mapping — a fold would dress a future parse failure up
+  as a byte count), `plan_format` (readable final text but no change
+  block), `plan_truncated_log` (the raw log was cut at the read cap before
+  plan text arrived; on success the saved plan instead carries the same
+  truncation marker the CLI handoff appends), `empty_plan` (no readable
+  text at all), `advisor_failed` (non-zero exit), `plan_failed`
+  (briefing/save/spawn); the failure display carries no temp paths or
+  bodies (those ride server stderr);
+  user directives carry one limit, core's `DIRECTIVE_MAX_CHARS`, binding
+  the whitespace-collapsed single-line form: over the limit is a `400`
+  naming the true limit, accepted notes travel uncut and the response
+  echoes exactly what the briefing will carry;
   interactive harnesses get `409` with the CLI alternative;
   `POST /api/optimize/apply` / `rollback` map the transaction errors to
   `403` (allowlist) / `409` (checksum drift, frozen, external edit) and name

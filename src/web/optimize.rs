@@ -272,17 +272,28 @@ fn resolve_scope_request(
                     ),
                 });
             }
+            // The one limit is core's DIRECTIVE_MAX_CHARS, and it binds the
+            // sanitized single-line form — what the user said collapses
+            // first, then counts. A note over the limit is refused with the
+            // true limit in the message; an accepted note is never cut, so
+            // the response echoes exactly what the briefing will carry.
+            let mut directives = Vec::new();
             for item in list {
-                if item.chars().count() > 2000 {
-                    return Err(WebError::BadRequest {
-                        code: "directive_too_long",
-                        message: "each directive must be at most 2000 characters".to_string(),
-                    });
+                match optimize_mod::collapse_directive(item) {
+                    None => {}
+                    Some(clean) if clean.chars().count() > optimize_mod::DIRECTIVE_MAX_CHARS => {
+                        return Err(WebError::BadRequest {
+                            code: "directive_too_long",
+                            message: format!(
+                                "each directive must be at most {} characters",
+                                optimize_mod::DIRECTIVE_MAX_CHARS
+                            ),
+                        });
+                    }
+                    Some(clean) => directives.push(clean),
                 }
             }
-            list.iter()
-                .filter_map(|d| optimize_mod::sanitize_directive(d))
-                .collect()
+            directives
         }
     };
     Ok(ResolvedScope {
@@ -459,6 +470,14 @@ enum PlanError {
     AdvisorFailed(String),
     /// The advisor produced no extractable text.
     EmptyPlan,
+    /// The advisor's final message carried readable text but no change
+    /// block — a format problem, stated as one, never as a byte count.
+    NoChangeBlocks,
+    /// The raw run log was cut at the plan read cap before the plan text
+    /// arrived: the failure says the cut instead of guessing "no text".
+    LogTruncated,
+    /// The server shut the plan run down: an interruption, never a deadline.
+    Interrupted,
     /// The extracted plan exceeds the parse budget.
     OverBudget { bytes: usize },
     /// The advisor's raw output passed the run budget — the headless
@@ -489,6 +508,19 @@ impl PlanError {
             Self::EmptyPlan => (
                 "empty_plan",
                 "the advisor produced no readable text, so no plan file was written".to_string(),
+            ),
+            Self::NoChangeBlocks => (
+                "plan_format",
+                "the advisor's final message carries no change blocks".to_string(),
+            ),
+            Self::LogTruncated => (
+                "plan_truncated_log",
+                "the raw run log was cut at the plan read cap; no plan text arrived within it"
+                    .to_string(),
+            ),
+            Self::Interrupted => (
+                "plan_interrupted",
+                "the server shut down while the plan was running".to_string(),
             ),
             Self::OverBudget { bytes } => (
                 "plan_over_budget",
@@ -521,6 +553,18 @@ impl std::fmt::Display for PlanError {
             Self::EmptyPlan => write!(
                 f,
                 "empty_plan: the advisor produced no readable text, so no plan file was written"
+            ),
+            Self::NoChangeBlocks => write!(
+                f,
+                "plan_format: the advisor's final message carries no change blocks"
+            ),
+            Self::LogTruncated => write!(
+                f,
+                "plan_truncated_log: the raw run log was cut at the plan read cap; no plan text arrived within it"
+            ),
+            Self::Interrupted => write!(
+                f,
+                "plan_interrupted: the server shut down while the plan was running"
             ),
             Self::OverBudget { bytes } => {
                 write!(
@@ -629,25 +673,22 @@ impl crate::cli::AdvisorLaunch for ShutdownAwareAdvisor {
 /// run log, save it to `plans/` (`0600`, `plan-<job_id>.md`), and parse it
 /// with the strict parser. The `runner` seam is where unit tests swap in a
 /// Map a failed advisor run to its plan-error kind, for every caller: the
-/// headless reader's typed run-budget refusal is its own kind (never
-/// mistaken for a deadline), the `HeadlessRun` deadline is recognized
-/// across the whole error chain, and anything else stays a plain run
-/// failure. One choke point, so the message signature and the typed path
-/// never drift apart.
+/// headless failures carry their own types (deadline, shutdown interruption,
+/// run-budget refusal) and the classifier maps types — prose can neither
+/// forge a deadline nor lose one. Anything untyped stays a plain run failure.
 fn classify_run_error(err: anyhow::Error) -> PlanError {
     for cause in err.chain() {
+        if cause.downcast_ref::<headless::RunTimeout>().is_some() {
+            return PlanError::Timeout;
+        }
+        if cause.downcast_ref::<headless::RunInterrupted>().is_some() {
+            return PlanError::Interrupted;
+        }
         if let Some(over) = cause.downcast_ref::<headless::RunOutputOverBudget>() {
             return PlanError::RunOverBudget { bytes: over.bytes };
         }
     }
-    if err
-        .chain()
-        .any(|cause| cause.to_string().contains("timeout"))
-    {
-        PlanError::Timeout
-    } else {
-        PlanError::RunFailed(err.to_string())
-    }
+    PlanError::RunFailed(err.to_string())
 }
 
 /// stub [`AdvisorLaunch`]; production passes `ProcessAdvisor`, whose
@@ -698,7 +739,7 @@ fn run_plan_once(
         let _ = std::fs::remove_file(&log_path);
         return Err(PlanError::AdvisorFailed(status.to_string()));
     }
-    let (log_text, _log_truncated) = read_capped(&log_path, crate::cli::handoff::PLAN_MAX_BYTES)
+    let (log_text, log_truncated) = read_capped(&log_path, crate::cli::handoff::PLAN_MAX_BYTES)
         .map_err(|err| {
             // The log may echo secrets: whatever went wrong reading it, it
             // goes now — a read failure never leaves it in temp.
@@ -718,16 +759,39 @@ fn run_plan_once(
         .collect();
     let plan = crate::adapter::harness::extract_plan_text(&rendered);
     if plan.trim().is_empty() {
-        return Err(PlanError::EmptyPlan);
+        // The cut matters: readable text may live beyond it, so "no readable
+        // text" would be a guess — the failure says the cut instead.
+        return Err(if log_truncated {
+            PlanError::LogTruncated
+        } else {
+            PlanError::EmptyPlan
+        });
     }
     if plan.len() > apply_core::PLAN_PARSE_MAX_BYTES {
         return Err(PlanError::OverBudget { bytes: plan.len() });
     }
-    let parsed =
-        apply_core::parse_plan(&plan).map_err(|_| PlanError::OverBudget { bytes: plan.len() })?;
+    // The variant-driven mapping: a fold would dress every future parse
+    // failure up as a byte count. Exhaustive on purpose — adding a
+    // `PlanParseError` variant breaks here until it maps honestly.
+    let parsed = apply_core::parse_plan(&plan).map_err(|err| match err {
+        apply_core::PlanParseError::OverBudget { bytes } => PlanError::OverBudget { bytes },
+    })?;
     if parsed.applicable.is_empty() && parsed.proposal_only.is_empty() {
-        return Err(PlanError::EmptyPlan);
+        // Readable text, but no block anywhere: a format problem, stated as
+        // one — and the cut still outranks it as the possible cause.
+        return Err(if log_truncated {
+            PlanError::LogTruncated
+        } else {
+            PlanError::NoChangeBlocks
+        });
     }
+    // The CLI twin (`complete_handoff`) marks a log cut the same way: the
+    // saved plan never reads as complete when the raw log was not.
+    let plan = if log_truncated {
+        format!("{plan}{}", crate::cli::handoff::PLAN_TRUNCATION_MARKER)
+    } else {
+        plan
+    };
     crate::cli::deliver::create_private_dir_all(&params.plans_dir)
         .map_err(|err| PlanError::Save(err.to_string()))?;
     let plan_path = params.plans_dir.join(format!("plan-{}.md", params.job_id));
@@ -1583,17 +1647,155 @@ mod tests {
     }
 
     #[test]
-    fn plan_timeout_maps_by_message_signature() {
-        // The HeadlessRun deadline surfaces as an anyhow error mentioning the
-        // timeout; the mapping must turn exactly that into the structured
-        // `plan_timeout` code.
-        let timeout: anyhow::Result<(std::process::ExitStatus, PathBuf)> = Err(anyhow::anyhow!(
-            "the advisor did not finish before the timeout"
-        ));
-        let err = timeout.map_err(classify_run_error);
-        let err = err.unwrap_err();
-        assert!(matches!(err, PlanError::Timeout));
-        assert_eq!(err.sse_parts().0, "plan_timeout");
+    fn a_deadline_is_classified_by_type_not_by_word() {
+        // The headless deadline travels as its own type: the classifier maps
+        // the type, never the prose — and an unrelated error that merely
+        // contains the word "timeout" stays a plain run failure.
+        let err =
+            anyhow::Error::new(headless::RunTimeout).context("raw output: /tmp/synthetic-run.log");
+        let mapped = classify_run_error(err);
+        assert!(matches!(mapped, PlanError::Timeout), "{mapped:?}");
+        assert_eq!(mapped.sse_parts().0, "plan_timeout");
+
+        let worded = anyhow::anyhow!("invalid --timeout 'zz' (e.g. 30s)");
+        let mapped = classify_run_error(worded);
+        assert!(
+            matches!(mapped, PlanError::RunFailed(_)),
+            "a word is not a deadline: {mapped:?}"
+        );
+    }
+
+    #[test]
+    fn a_shutdown_interrupts_the_run_instead_of_timing_out() {
+        // A server shutdown is its own kind: the failure says interrupted,
+        // never timeout — the substring coincidence must not resurrect.
+        let err = anyhow::Error::new(headless::RunInterrupted)
+            .context("raw output: /tmp/synthetic-run.log");
+        let mapped = classify_run_error(err);
+        assert!(matches!(mapped, PlanError::Interrupted), "{mapped:?}");
+        assert_eq!(mapped.sse_parts().0, "plan_interrupted");
+        assert!(!mapped.sse_parts().1.contains("timeout"));
+    }
+
+    #[test]
+    fn readable_text_without_change_blocks_is_a_format_problem() {
+        // Prose-only final text (within every budget) must surface as a
+        // format problem with no byte count in sight — not as an over-budget
+        // fold, and not as "no readable text", which would also be a lie.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "format-only");
+        let db = scratch.join("store.db");
+        seed_store_with_session(&db);
+        let plans = scratch.join("plans");
+        let log = scratch.join("run.log");
+        std::fs::write(
+            &log,
+            format!(
+                "{}\n{}\n",
+                text_event("I looked around and propose cleanup, see the list."),
+                text_event("Second paragraph of the same prose plan.")
+            ),
+        )
+        .unwrap();
+
+        let params = opencode_params(&scratch, &db, &plans);
+        let mut stub = StubAdvisor::succeeding(log);
+        let err = run_plan_once(&mut stub, &params).unwrap_err();
+        assert!(matches!(err, PlanError::NoChangeBlocks), "{err:?}");
+        let (code, message) = err.sse_parts();
+        assert_eq!(code, "plan_format", "{message}");
+        assert!(!message.contains("bytes"), "{message}");
+        assert!(!plans.exists(), "no plan file on a format failure");
+    }
+
+    #[test]
+    fn a_truncated_log_names_the_cut_when_the_plan_text_vanishes() {
+        // The capped read cut the log at the read cap: whatever readable text
+        // the advisor wrote may live beyond the cut, so "no readable text"
+        // would be a guess — the failure must say the log was cut.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "cut-log");
+        let db = scratch.join("store.db");
+        seed_store_with_session(&db);
+        let plans = scratch.join("plans");
+        let log = scratch.join("run.log");
+        let filler = "{\"type\":\"tool_use\",\"part\":{\"type\":\"tool\",\"tool\":\"read\"}}\n";
+        let mut body = String::new();
+        while body.len() <= crate::cli::handoff::PLAN_MAX_BYTES + 1 {
+            body.push_str(filler);
+        }
+        std::fs::write(&log, body).unwrap();
+
+        let params = opencode_params(&scratch, &db, &plans);
+        let mut stub = StubAdvisor::succeeding(log);
+        let err = run_plan_once(&mut stub, &params).unwrap_err();
+        assert!(matches!(err, PlanError::LogTruncated), "{err:?}");
+        let (code, message) = err.sse_parts();
+        assert_eq!(code, "plan_truncated_log", "{message}");
+        assert!(
+            !message.contains('/'),
+            "no temp paths in the page: {message}"
+        );
+        assert!(!plans.exists(), "no plan file when the text never arrived");
+    }
+
+    #[test]
+    fn the_saved_plan_marks_a_truncated_log_like_the_cli_twin() {
+        // A plan that arrived within the read cap while the log itself was
+        // cut keeps the CLI twin's visible marker: the saved plan never reads
+        // as complete when the raw log was not.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "cut-marked");
+        let db = scratch.join("store.db");
+        seed_store_with_session(&db);
+        let plans = scratch.join("plans");
+        let target = scratch.join("opencode.json");
+        std::fs::write(&target, "before\n").unwrap();
+        let block = format!(
+            "### change {}\nsha-before: {}\n--- before\nbefore\n--- after\nafter\n--- end\n",
+            target.display(),
+            sha256_hex(b"before\n")
+        );
+        let filler = "{\"type\":\"tool_use\",\"part\":{\"type\":\"tool\",\"tool\":\"read\"}}\n";
+        let mut log = text_event(&block) + "\n";
+        while log.len() <= crate::cli::handoff::PLAN_MAX_BYTES + 1 {
+            log.push_str(filler);
+        }
+        let log_path = scratch.join("run.log");
+        std::fs::write(&log_path, log).unwrap();
+
+        let params = opencode_params(&scratch, &db, &plans);
+        let mut stub = StubAdvisor::succeeding(log_path);
+        let saved = run_plan_once(&mut stub, &params).expect("the block arrived within the cap");
+        let text = std::fs::read_to_string(&saved).unwrap();
+        assert!(
+            text.ends_with(crate::cli::handoff::PLAN_TRUNCATION_MARKER),
+            "the cut is visible at the plan's end: {text:?}"
+        );
+        let parsed = apply_core::parse_plan(&text).unwrap();
+        assert_eq!(
+            parsed.applicable.len(),
+            1,
+            "the marker never breaks the parse"
+        );
+    }
+
+    #[test]
+    fn the_directive_limit_is_the_core_limit_and_it_binds_the_clean_form() {
+        // The one limit is core's DIRECTIVE_MAX_CHARS, and it binds the
+        // sanitized single-line form: whitespace collapses before the count,
+        // so an input that folds under the limit arrives uncut.
+        use crate::core::optimize::{DIRECTIVE_MAX_CHARS, collapse_directive, sanitize_directive};
+        // 2 400 one-char words: 4 800 raw chars, 4 799 collapsed (single
+        // spaces join, no trailing space).
+        let raw = "a b c d ".repeat(600);
+        let clean = collapse_directive(raw.trim_end()).expect("non-empty note collapses");
+        assert_eq!(clean.chars().count(), 8 * 600 - 1);
+        assert!(
+            sanitize_directive(raw.trim_end())
+                .expect("long note caps, not drops")
+                .chars()
+                .count()
+                <= DIRECTIVE_MAX_CHARS + 1,
+            "the CLI render still caps"
+        );
     }
 
     #[test]

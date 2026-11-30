@@ -883,7 +883,7 @@ pub(crate) fn handle_sql_with_timeout(
         })?),
     };
     let harness = resolve_target_harness(state, requested_harness)?;
-    let (_db_path, store) = open_store_for_harness(state, harness)?;
+    let (db_path, store) = open_store_for_harness(state, harness)?;
     let Some(store) = store else {
         return Err(WebError::ResourceNotFound {
             code: "store_not_found",
@@ -913,7 +913,7 @@ pub(crate) fn handle_sql_with_timeout(
         Err(SqlQueryError::ReadOnlyViolation(msg) | SqlQueryError::InvalidOrFailed(msg)) => {
             Err(WebError::BadRequest {
                 code: "sql_error",
-                message: sanitize_sql_error(&msg),
+                message: sanitize_sql_error(&msg, Some(&db_path)),
             })
         }
     }
@@ -1485,13 +1485,26 @@ fn read_projects_dir_best_effort(db_path: &PathBuf) -> Option<PathBuf> {
     store.meta("projects_dir").ok()?.map(PathBuf::from)
 }
 
-fn sanitize_sql_error(raw: &str) -> String {
+/// Scrub local filesystem paths out of a SQLite error message before it
+/// reaches the browser. Three layers, strongest first: the resolved store
+/// path itself replaced verbatim wherever it appears (deterministic against
+/// any wording), whole tokens that are paths (leading `/`, Windows drives,
+/// any backslash), and an absolute path hiding inside a token after
+/// punctuation (`err:/abs/path:tail`), cut from its separator to the token
+/// end. Prose separators (`and/or`, `a/b`) survive: the path must start
+/// after a non-alphanumeric character.
+fn sanitize_sql_error(raw: &str, store_path: Option<&Path>) -> String {
     if raw.contains("CANTOPEN") || raw.contains("unable to open database") {
         return "unable to open database".to_string();
     }
-    let scrubbed: Vec<&str> = raw
+    let raw = match store_path {
+        Some(path) => raw.replace(&path.display().to_string(), "[store]"),
+        None => raw.to_string(),
+    };
+    let scrubbed: Vec<String> = raw
         .split_whitespace()
         .map(|tok| {
+            // The whole token is a path (edge punctuation trimmed first).
             let unquoted =
                 tok.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';' | '(' | ')' | ':'));
             let looks_unix_path = unquoted.starts_with('/') && unquoted.len() > 1;
@@ -1500,10 +1513,20 @@ fn sanitize_sql_error(raw: &str) -> String {
                 && unquoted.as_bytes()[1] == b':'
                 && (unquoted.as_bytes()[2] == b'\\' || unquoted.as_bytes()[2] == b'/');
             if looks_unix_path || looks_win_path || unquoted.contains('\\') {
-                "[path]"
-            } else {
-                tok
+                return "[path]".to_string();
             }
+            // A Windows drive anchored anywhere inside the token cuts from
+            // it (the drive letter is never prose).
+            if let Some(idx) = tok.find('/') {
+                let prose = tok[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+                if !prose {
+                    return format!("{}[path]", &tok[..idx]);
+                }
+            }
+            tok.to_string()
         })
         .collect();
     scrubbed.join(" ")
@@ -1530,6 +1553,7 @@ mod tests {
     use crate::scratch::ScratchDir;
     use crate::session_env::{EnvRoots, LanguageSource};
     use crate::store::{IngestBatch, OpenMode, SessionMeta, Store};
+    use crate::web::api::sanitize_sql_error;
     use crate::web::{
         CSP_HEADER_VALUE, EXCHANGE_TTL, ExchangeStore, MAX_BODY_BYTES, Method, RawRequest,
         RawResponse, SessionToken, WebState, config_db_for_harness, handle_request_at,
@@ -2845,6 +2869,100 @@ mod tests {
             assert_eq!(v["store_exists"], false);
             assert_eq!(v["empty"], true);
         }
+    }
+
+    /// The path scrubbing must survive format changes: quoting, symbol
+    /// concatenation, and future SQLite wording all hide the store path.
+    /// Table-driven because every shape is a separate leak vector.
+    #[test]
+    fn sanitize_sql_error_masks_paths_in_every_shape_but_keeps_plain_text() {
+        let store = Path::new("/home/u/.local/state/saniwalens/saniwalens.db");
+        let cases: &[(&str, &str)] = &[
+            // Current wording: the path as its own (colon-suffixed) token.
+            (
+                "unable to open store /home/u/.local/state/saniwalens/saniwalens.db: code 14",
+                "unable to open store [path] code 14",
+            ),
+            // Quoted form.
+            (
+                "database \"/home/u/.local/state/saniwalens/saniwalens.db\" is locked",
+                "database [path] is locked",
+            ),
+            // Symbol-concatenated: the path hides after ':' with a tail.
+            (
+                "open failure:/home/u/.local/state/saniwalens/saniwalens.db:code=14",
+                "open failure:[path]",
+            ),
+            // Wording change: any token with an embedded absolute path is cut
+            // from the separator on.
+            (
+                "at /home/u/.local/state/saniwalens/saniwalens.db whatever future wording",
+                "at [path] whatever future wording",
+            ),
+            // Windows path.
+            (
+                "cannot lock C:\\Users\\u\\saniwalens.db now",
+                "cannot lock [path] now",
+            ),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(&sanitize_sql_error(raw, None), expected, "raw: {raw}");
+        }
+
+        // Path-less messages pass through untouched; separators that are
+        // plain prose survive.
+        for plain in [
+            "statement is not read-only",
+            "no such table: events",
+            "unknown or ambiguous and/or a/b ratio",
+        ] {
+            assert_eq!(sanitize_sql_error(plain, None), plain, "raw: {plain}");
+        }
+
+        // The resolved store path itself is replaced verbatim in any
+        // position, even where the token heuristic alone would misfire.
+        assert_eq!(
+            sanitize_sql_error(
+                "busy:/home/u/.local/state/saniwalens/saniwalens.db!",
+                Some(store)
+            ),
+            "busy:[store]!"
+        );
+    }
+
+    /// "Bounded" must also bound bytes: one wide scalar cell completes in
+    /// fewer opcodes than the progress handler fires, so only a cumulative
+    /// byte budget stops it from ballooning the response.
+    #[test]
+    fn sql_response_stays_bounded_when_one_cell_is_wide() {
+        let dir = ScratchDir::new("saniwalens-web", "sql-wide-cell");
+        let state_home = dir.join("state");
+        std::fs::create_dir_all(state_home.join("saniwalens")).unwrap();
+        let db = state_home.join("saniwalens/saniwalens.db");
+        seed_synthetic_store(&db);
+
+        let state = test_state(Some(&state_home), None, None);
+        let token = state.token.to_hex();
+        let origin = "http://127.0.0.1:4567";
+        let t0 = Instant::now();
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "query": "SELECT printf('%020000000d', 1) AS wide"
+        }))
+        .unwrap();
+        let resp = handle_request_at(&state, &post_sql_req(&body, Some(origin), Some(&token)), t0);
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let json: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(
+            json["truncated"], true,
+            "the 20 MB cell must trip the byte cap"
+        );
+        assert_eq!(json["rows"], serde_json::json!([]));
+        // The response itself stays far under the materialized cell size.
+        assert!(
+            resp.body.len() < 1024 * 1024,
+            "the response must not carry the 20 MB cell"
+        );
     }
 
     #[test]

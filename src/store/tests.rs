@@ -323,6 +323,44 @@ fn query_json_readonly_bounded_enforces_single_readonly_statement_and_timeout() 
     assert_eq!(check_rows, vec![vec![serde_json::json!(3)]]);
 }
 
+/// The row limit cannot see a wide cell: one scalar expression materializes
+/// in a single row, in fewer opcodes than the progress handler fires. Only a
+/// cumulative byte budget over the converted cells bounds what one query
+/// turns into a response.
+#[test]
+fn one_wide_cell_or_many_cells_hit_the_cumulative_byte_cap() {
+    let store = Store::in_memory().unwrap();
+    let timeout = std::time::Duration::from_secs(5);
+    // 4 MiB text cells: two of them per row exactly reach the cap.
+    let half_cap = "SELECT printf('%04194304d', 1) AS a, printf('%04194304d', 1) AS b";
+
+    // A single 20 MB cell trips the cap on the first row; the row that
+    // crosses it is dropped like the row-limit sentinel.
+    let (cols, rows, truncated) = store
+        .query_json_readonly_bounded("SELECT printf('%020000000d', 1) AS wide", 10, timeout)
+        .unwrap();
+    assert_eq!(cols, vec!["wide"]);
+    assert!(truncated, "a 20 MB cell must trip the byte cap");
+    assert!(rows.is_empty(), "the crossing row is dropped, not kept");
+
+    // Exactly at the cap is still complete: the boundary row is kept.
+    let (_, rows, truncated) = store
+        .query_json_readonly_bounded(half_cap, 10, timeout)
+        .unwrap();
+    assert!(!truncated, "one row of exactly the cap fits");
+    assert_eq!(rows.len(), 1);
+
+    // Two such rows sum past the cap: the first is kept, the second is cut
+    // and reported through the same truncated flag as the row limit.
+    let doubled =
+        format!("{half_cap} UNION ALL SELECT printf('%04194304d', 1), printf('%04194304d', 1)");
+    let (_, rows, truncated) = store
+        .query_json_readonly_bounded(&doubled, 10, timeout)
+        .unwrap();
+    assert!(truncated, "12 MiB across cells must trip the byte cap");
+    assert_eq!(rows.len(), 1, "only the under-cap rows survive");
+}
+
 #[test]
 fn file_read_targets_saturate_at_the_limit() {
     // The never-fires evidence fetch is bounded like the briefing

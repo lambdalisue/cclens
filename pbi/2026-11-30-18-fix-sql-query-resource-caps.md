@@ -28,11 +28,11 @@ Scenario: エラー文言からストアのパスは漏れない
 ```
 
 ## 受け入れ基準
-- [ ] `collect_json_rows` に累積バイト上限がある(行数上限と併存)。超過で打ち切り、`truncated` の事実を応答に含める
-- [ ] 上限値は定数化され、既存の行数上限と同じ場所で管理される
-- [ ] `sanitize_sql_error` のパス除去が、形式変化(引用符囲み、記号連結、文言変化)でも機能する。少なくとも「既知パターンのみ通す許可リスト」か「パス検出の強化」のどちらかを spec で決めて実装
-- [ ] `sanitize_sql_error` に単体テストが存在する(現在ゼロ)
-- [ ] `docs/specs/storage.md` のクエリガード節にバイト上限を追記
+- [x] `collect_json_rows` に累積バイト上限がある(行数上限と併存)。超過で打ち切り、`truncated` の事実を応答に含める (`JSON_ROW_BYTE_CAP` 8MiB。超過行は行数上限のセンチネルと同様に破棄し既存 `truncated` で報告。単体 `one_wide_cell_or_many_cells_hit_the_cumulative_byte_cap` / web 統合 `sql_response_stays_bounded_when_one_cell_is_wide` 緑)
+- [x] 上限値は定数化され、既存の行数上限と同じ場所で管理される (`store/mod.rs` の `JsonQueryResult` 隣に定数化。行数上限が呼び出し側パラメータであるのに対し、バイト上限は cli/web 双方の JSON 面を守る集約ループ自身の契約として store 層に置いた)
+- [x] `sanitize_sql_error` のパス除去が、形式変化(引用符囲み、記号連結、文言変化)でも機能する。少なくとも「既知パターンのみ通す許可リスト」か「パス検出の強化」のどちらかを spec で決めて実装 (パス検出の強化+ストアパス正確置換の併用を spec に記載。3 層: `[store]` 置換/トークン判定(従来)/句読点後の埋め込みパス遮断)
+- [x] `sanitize_sql_error` に単体テストが存在する(現在ゼロ) (`sanitize_sql_error_masks_paths_in_every_shape_but_keeps_plain_text`、現行文言・文言変化・引用符・連結・Windows・パスなしの表駆動)
+- [x] `docs/specs/storage.md` のクエリガード節にバイト上限を追記 (読み取りサーフェス節に 2 軸の上限と 3 層スクラブを追記)
 
 ## テスト戦略(t_wadaスタイル)
 
@@ -85,8 +85,8 @@ grep -n "sanitize_sql_error" src/web/api.rs | head -5
 - sanitize の強化で**正常なエラー文言まで消えない**こと。許可リスト方式なら、既存のエラー種別マッピングのテストを必ず更新する
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] sanitize の表駆動テストとバイト上限テストが緑
+- [x] 全 BDD シナリオが自動テストとして実装されパスする (巨大セルの打ち切り/打ち切りの可視化/パス非漏えいの 3 シナリオを単体 2 件+web 統合 1 件で固定)
+- [x] sanitize の表駆動テストとバイト上限テストが緑 (旧実装で赤を確認済み: バイト上限は assert 失敗、sanitize は新シグネチャで compile RED → 実装後緑)
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/storage.md` 更新済み
+- [x] リファクタリング完了(グリーン後) (初版の Windows ドライブ走査が `failure:/` を誤マッチしたため撤去し 2 層+置換に簡素化。応答 shape は既存 `truncated` を流用しフロント変更ゼロ)
+- [x] `docs/specs/storage.md` 更新済み (同じコミットで追記)

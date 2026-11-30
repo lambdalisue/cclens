@@ -38,12 +38,12 @@ Scenario: 計画の終端は計画として現れる
 ```
 
 ## 受け入れ基準
-- [ ] ワーカー クロージャが panic しても、in-flight が解放され、error 終端が購読者に届く(catch_unwind か等価機構)
-- [ ] 履歴追放は終端未満のジョブを選ばない(または追放時に購読者へ明示的な終端を流す)
-- [ ] 識別子のフォールバックが乱数失敗・時計異常でも衝突しない(プロセス内カウンタを混ぜる)
-- [ ] SSE 購読の登録は枠の取得より後に行われる
-- [ ] 終端イベントにはジョブ種別が分かる情報があり、計画完了が解析統計として描画されない
-- [ ] `docs/specs/web.md` のジョブ節に、終端保証の不変条件を追記
+- [x] ワーカー クロージャが panic しても、in-flight が解放され、error 終端が購読者に届く(catch_unwind か等価機構) (`run_terminal_guarded` 導入。`worker_panic_becomes_an_error_terminal_and_releases_in_flight` / `integration_analyze_worker_panic_still_delivers_error_terminal` 緑)
+- [x] 履歴追放は終端未満のジョブを選ばない(または追放時に購読者へ明示的な終端を流す) (victim を終端済み最古に限定。`eviction_never_drops_a_running_job`(旧実装で赤を確認) / `integration_running_job_survives_thirty_two_completed_evictions` 緑)
+- [x] 識別子のフォールバックが乱数失敗・時計異常でも衝突しない(プロセス内カウンタを混ぜる) (`degraded_id_bytes` にカウンタ混入。`degraded_fallback_ids_stay_unique_when_the_clock_freezes` 緑)
+- [x] SSE 購読の登録は枠の取得より後に行われる (`JobManager::subscribe_sse` に順序集約。`busy_sse_pool_registers_no_subscriber` / `sse_handoff_*` 緑、server.rs は同メソッド経由)
+- [x] 終端イベントにはジョブ種別が分かる情報があり、計画完了が解析統計として描画されない (`JobKind` を終端イベントに追加。`terminal_events_carry_the_job_kind` / plan SSE の done に `kind:"plan"` を主張する回帰緑。フロント計画消費側は event 名分岐+PBI 19 世代ガードで無変更のまま互換)
+- [x] `docs/specs/web.md` のジョブ節に、終端保証の不変条件を追記 (Job terminal guarantee 節を追記)
 
 ## テスト戦略(t_wadaスタイル)
 
@@ -98,8 +98,8 @@ grep -n "catch_unwind\|try_start\|finish(" src/web/jobs.rs src/web/optimize.rs s
 - 追放を「終端済みのみ」にすると、長時間ジョブの間に 32 件を超える完了が来た場合の追放が止まり得る。履歴は上限を保つ(終端済みの最古を追放)
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] panic 注入・追放・劣化 id のテストが緑
+- [x] 全 BDD シナリオが自動テストとして実装されパスする (panic/追放/劣化 id/満杯購読/計画終端の各シナリオに対応する単体・統合テストが緑)
+- [x] panic 注入・追放・劣化 id のテストが緑 (cargo test 46 スイート全緑)
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/web.md` 更新済み
+- [x] リファクタリング完了(グリーン後) (fmt 適用、panic ガードと購読順序を JobManager の単一メソッドに集約し呼び出し側が順序を壊せない構造に)
+- [x] `docs/specs/web.md` 更新済み (同じコミットで追記)

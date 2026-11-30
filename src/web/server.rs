@@ -522,25 +522,31 @@ fn handle_sse_request(
         respond_raw(req, resp);
         return;
     }
-    let Some((history, rx)) = state.jobs.subscribe(job_id) else {
-        let mut resp = WebError::ResourceNotFound {
-            code: "job_not_found",
-            message: format!("unknown job '{job_id}'"),
+    // The handoff claims the stream slot BEFORE registering the subscription,
+    // so a full pool never leaves a subscriber registered, and an unknown job
+    // never holds a slot (`JobManager::subscribe_sse` owns the order).
+    let (history, rx, permit) = match state.jobs.subscribe_sse(job_id) {
+        Ok(parts) => parts,
+        Err(super::jobs::SseSubscribeError::UnknownJob) => {
+            let mut resp = WebError::ResourceNotFound {
+                code: "job_not_found",
+                message: format!("unknown job '{job_id}'"),
+            }
+            .into_response();
+            apply_security_headers(&mut resp, true);
+            respond_raw(req, resp);
+            return;
         }
-        .into_response();
-        apply_security_headers(&mut resp, true);
-        respond_raw(req, resp);
-        return;
-    };
-    let Some(permit) = state.jobs.try_acquire_sse() else {
-        let mut resp = WebError::TooManyRequests {
-            code: "sse_busy",
-            message: "too many concurrent event streams; retry shortly".to_string(),
+        Err(super::jobs::SseSubscribeError::Busy) => {
+            let mut resp = WebError::TooManyRequests {
+                code: "sse_busy",
+                message: "too many concurrent event streams; retry shortly".to_string(),
+            }
+            .into_response();
+            apply_security_headers(&mut resp, true);
+            respond_raw(req, resp);
+            return;
         }
-        .into_response();
-        apply_security_headers(&mut resp, true);
-        respond_raw(req, resp);
-        return;
     };
 
     let shutdown = Arc::clone(&state.shutdown);

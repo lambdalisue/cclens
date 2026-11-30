@@ -124,6 +124,22 @@ server would serialize concurrent reads and block during `analyze`.
   `Store`: the worker snapshots the store path and `projects_dir` (via a
   short-lived `OpenMode::ReadOnly` open) and runs `Harness::analyze` on its own
   thread.
+- **Job terminal guarantee**: A started job always reaches a true terminal
+  event (`done` or `error`) no matter how it fails, because a stuck spinner
+  forces the user to guess whether the job is alive. The registry, not the
+  worker's discipline, owns the invariant: workers run inside
+  `JobManager::run_terminal_guarded`, whose `catch_unwind` turns a panic into
+  the generic safe `error` terminal (panic details ride stderr only) with the
+  in-flight guard released; history eviction never picks a non-terminal job,
+  so a running record survives until its terminal event (the cap holds by
+  evicting the oldest *terminal* job — per-harness exclusion guarantees one
+  exists once the registry is over cap); and degraded id generation folds a
+  process-local counter into the clock nanos, so even a failed CSPRNG and a
+  frozen clock cannot collide two jobs onto one record. Terminal events carry
+  `kind: "analyze" | "plan"`: a plan `done` is not an analyze result, so its
+  zeroed stats are never rendered as session statistics. SSE stream slots are
+  claimed before the subscription registers (`JobManager::subscribe_sse`), so
+  a full pool answers `429` without registering a subscriber nobody owns.
 
 ### Error Handling & Response Hygiene
 `src/web/http.rs` defines a dedicated `WebError` enum (implementing `Display` +

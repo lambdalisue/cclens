@@ -35,7 +35,7 @@ use crate::store::{OpenMode, SchemaObject, SqlQueryError, Store};
 
 use super::WebState;
 use super::http::{RawRequest, RawResponse, WebError};
-use super::jobs::{JobEvent, new_job_id};
+use super::jobs::{JobEvent, JobKind, new_job_id};
 use super::query::{
     parse_bucket, parse_harness_param, parse_pair_window, parse_query, parse_scope_param,
     parse_session_sort, parse_window_params_at,
@@ -982,22 +982,27 @@ pub(crate) fn handle_analyze(
     if let Err(err) = std::thread::Builder::new()
         .name(format!("saniwalens-web-analyze-{job_id}"))
         .spawn(move || {
-            jobs.push_event(&worker_job_id, JobEvent::started(&worker_job_id, harness));
-            match analyze(&harness, projects, &db_path) {
-                Ok(stats) => jobs.finish(
-                    &worker_job_id,
-                    harness,
-                    JobEvent::done(&worker_job_id, harness, stats),
-                ),
-                Err(err) => {
-                    eprintln!("saniwalens web: analyze job {worker_job_id} failed: {err:#}");
-                    jobs.finish(
+            // The terminal guarantee: even a worker panic ends at the safe
+            // error terminal with the in-flight guard released, so the next
+            // run can start and no subscriber waits forever.
+            jobs.run_terminal_guarded(&worker_job_id, harness, JobKind::Analyze, || {
+                jobs.push_event(&worker_job_id, JobEvent::started(&worker_job_id, harness));
+                match analyze(&harness, projects, &db_path) {
+                    Ok(stats) => jobs.finish(
                         &worker_job_id,
                         harness,
-                        JobEvent::error(&worker_job_id, harness),
-                    );
+                        JobEvent::done(&worker_job_id, harness, stats),
+                    ),
+                    Err(err) => {
+                        eprintln!("saniwalens web: analyze job {worker_job_id} failed: {err:#}");
+                        jobs.finish(
+                            &worker_job_id,
+                            harness,
+                            JobEvent::error(&worker_job_id, harness),
+                        );
+                    }
                 }
-            }
+            });
         })
     {
         state.jobs.cancel(&job_id, harness);

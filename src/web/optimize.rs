@@ -49,7 +49,7 @@ use crate::store::{OpenMode, Store};
 
 use super::WebState;
 use super::http::{Method, RawRequest, RawResponse, WebError};
-use super::jobs::{JobEvent, new_job_id};
+use super::jobs::{JobEvent, JobKind, new_job_id};
 
 /// Test-only advisor override: when `SANIWALENS_WEB_PLAN_STUB` names an
 /// executable, the plan worker runs it through the real `HeadlessRun` guard
@@ -783,63 +783,57 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
     match std::thread::Builder::new()
         .name(format!("saniwalens-web-plan-{job_id}"))
         .spawn(move || {
-            // The raw log must survive a successful run so the plan text can
-            // be extracted from it; set only when absent.
-            if std::env::var_os(KEEP_RUN_LOG_ENV).is_none() {
-                unsafe {
-                    std::env::set_var(KEEP_RUN_LOG_ENV, "1");
+            // The terminal guarantee: even a worker panic ends at the safe
+            // error terminal with the in-flight guard released. The body
+            // below owns the Ok/Err terminals; the guard only covers the
+            // path where the body never reaches one.
+            jobs.run_terminal_guarded(&worker_job_id, params.harness, JobKind::Plan, || {
+                // The raw log must survive a successful run so the plan text can
+                // be extracted from it; set only when absent.
+                if std::env::var_os(KEEP_RUN_LOG_ENV).is_none() {
+                    unsafe {
+                        std::env::set_var(KEEP_RUN_LOG_ENV, "1");
+                    }
                 }
-            }
-            jobs.push_event(
-                &worker_job_id,
-                JobEvent::started(&worker_job_id, params.harness),
-            );
-            // Server-owned run: the same `HeadlessRun` guard as every CLI
-            // launch, but the wait bails on shutdown so the guard drops —
-            // killing and reaping the child — instead of running to timeout.
-            let mut advisor = ShutdownAwareAdvisor {
-                stop: worker_stop,
-                jobs: Arc::clone(&jobs),
-                job_id: worker_job_id.clone(),
-                harness: params.harness,
-            };
-            match run_plan_once(&mut advisor, &params) {
-                Ok(plan_path) => {
-                    eprintln!(
-                        "saniwalens web: plan job {worker_job_id} saved {}",
-                        plan_path.display()
-                    );
-                    jobs.finish(
-                        &worker_job_id,
-                        params.harness,
-                        JobEvent::done(
+                jobs.push_event(
+                    &worker_job_id,
+                    JobEvent::started(&worker_job_id, params.harness),
+                );
+                // Server-owned run: the same `HeadlessRun` guard as every CLI
+                // launch, but the wait bails on shutdown so the guard drops —
+                // killing and reaping the child — instead of running to timeout.
+                let mut advisor = ShutdownAwareAdvisor {
+                    stop: worker_stop,
+                    jobs: Arc::clone(&jobs),
+                    job_id: worker_job_id.clone(),
+                    harness: params.harness,
+                };
+                match run_plan_once(&mut advisor, &params) {
+                    Ok(plan_path) => {
+                        eprintln!(
+                            "saniwalens web: plan job {worker_job_id} saved {}",
+                            plan_path.display()
+                        );
+                        // A plan `done` is not an analyze result: the kind
+                        // marks the zeroed stats as a shape filler, never as
+                        // session statistics to render.
+                        jobs.finish(
                             &worker_job_id,
                             params.harness,
-                            crate::adapter::harness::AnalyzeStats {
-                                sessions: 0,
-                                skipped: 0,
-                                spans_total: 0,
-                                surface_count: 0,
-                                denials: 0,
-                            },
-                        ),
-                    );
+                            JobEvent::plan_done(&worker_job_id, params.harness),
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("saniwalens web: plan job {worker_job_id} failed: {err:#}");
+                        let (code, message) = err.sse_parts();
+                        jobs.finish(
+                            &worker_job_id,
+                            params.harness,
+                            JobEvent::plan_error(&worker_job_id, params.harness, code, message),
+                        );
+                    }
                 }
-                Err(err) => {
-                    eprintln!("saniwalens web: plan job {worker_job_id} failed: {err:#}");
-                    let (code, message) = err.sse_parts();
-                    jobs.finish(
-                        &worker_job_id,
-                        params.harness,
-                        JobEvent::Error {
-                            job_id: worker_job_id.clone(),
-                            harness: params.harness.label().to_string(),
-                            code,
-                            message,
-                        },
-                    );
-                }
-            }
+            });
         }) {
         Ok(handle) => {
             // Tracked like the SSE threads in `server.rs`: shutdown joins

@@ -1892,6 +1892,175 @@ fn integration_analyze_open_sse_exits_cleanly_on_shutdown() {
     );
 }
 
+/// A worker that panics must still ground the job at the safe error terminal
+/// and release the per-harness in-flight guard: the stream ends with `error`
+/// (no internal panic detail) and the next run on the same harness starts.
+#[test]
+fn integration_analyze_worker_panic_still_delivers_error_terminal() {
+    let dir = ScratchDir::new("saniwalens-web-int", "analyze-panic");
+    let db = dir.join("store.db");
+    seed_synthetic_store(&db);
+
+    let hook: AnalyzeHook = Arc::new(|_, _, _| -> Result<AnalyzeStats, anyhow::Error> {
+        panic!("synthetic analyze panic");
+    });
+    let config = synthetic_config_with_analyze(&dir, Some(db), false, hook);
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let first = post_analyze(addr, &token, b"{}");
+    assert_eq!(
+        first.status,
+        202,
+        "{}",
+        String::from_utf8_lossy(&first.body)
+    );
+    let job_id = first.json()["job_id"].as_str().expect("job_id").to_string();
+
+    // Poll for the terminal instead of sleeping: a panicking worker without
+    // the guard would never get there and the deadline fails the test.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if handle.state().jobs.is_done(&job_id) == Some(true) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "panicking worker never reached a terminal event"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The SSE stream ends with the safe error terminal, no panic detail.
+    let mut sse = open_sse(addr, &token, &job_id);
+    let chunks = read_sse_chunks(&mut sse);
+    let last = String::from_utf8_lossy(&chunks[chunks.len() - 1]);
+    assert!(last.contains("event: error"), "{last}");
+    assert!(last.contains("\"status\":\"error\""), "{last}");
+    assert!(
+        !last.contains("synthetic"),
+        "the panic detail must not reach the stream: {last}"
+    );
+
+    // The in-flight guard is released: the next run on the same harness starts.
+    let second = post_analyze(addr, &token, b"{}");
+    assert_eq!(
+        second.status,
+        202,
+        "{}",
+        String::from_utf8_lossy(&second.body)
+    );
+
+    handle.shutdown();
+}
+
+/// While one job runs, 32 other jobs complete and push it past the history
+/// cap. The running job's record must survive the churn and its terminal
+/// event must still reach a subscriber that joined before it.
+#[test]
+fn integration_running_job_survives_thirty_two_completed_evictions() {
+    let dir = ScratchDir::new("saniwalens-web-int", "analyze-evict-running");
+
+    // The claude run blocks until released; every opencode run returns at
+    // once. Startup auto-refresh (not armed) takes the instant path too.
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (blocked_tx, blocked_rx) = mpsc::channel::<()>();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let armed_for_hook = Arc::clone(&armed);
+    let stats = AnalyzeStats {
+        sessions: 1,
+        skipped: 0,
+        spans_total: 0,
+        surface_count: 0,
+        denials: 0,
+    };
+    // `Receiver` is not `Sync`; the per-harness exclusion means only one
+    // claude worker ever locks it, so the mutex never contends.
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let hook: AnalyzeHook = Arc::new(move |harness: &Harness, _: Option<PathBuf>, _: &Path| {
+        if armed_for_hook.load(std::sync::atomic::Ordering::SeqCst)
+            && matches!(harness, Harness::Claude)
+        {
+            let _ = blocked_tx.send(());
+            let _ = go_rx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .recv();
+        }
+        Ok(stats)
+    });
+    let config = synthetic_config_with_analyze(&dir, None, false, hook);
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    // Startup refresh runs the instant path; wait for it to leave claude free.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while handle.state().jobs.is_in_flight(Harness::Claude) {
+        assert!(Instant::now() < deadline, "startup refresh never finished");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // The long-running claude job.
+    let running = post_analyze(addr, &token, b"{}");
+    assert_eq!(
+        running.status,
+        202,
+        "{}",
+        String::from_utf8_lossy(&running.body)
+    );
+    let running_id = running.json()["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+    blocked_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the claude worker entered the blocking hook");
+
+    // Its subscriber joins before the churn.
+    let mut sse = open_sse(addr, &token, &running_id);
+    assert_eq!(sse.status, 200);
+
+    // 32 opencode jobs complete one by one (per-harness exclusion), pushing
+    // the history past the cap while the claude job still runs.
+    for i in 0..32 {
+        let body = serde_json::to_vec(&serde_json::json!({ "harness": "opencode" })).unwrap();
+        let resp = post_analyze(addr, &token, &body);
+        assert_eq!(
+            resp.status,
+            202,
+            "opencode job {i} refused: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let job_id = resp.json()["job_id"].as_str().expect("job_id").to_string();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while handle.state().jobs.is_done(&job_id) != Some(true) {
+            assert!(Instant::now() < deadline, "opencode job {i} never finished");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    // The running job's record survived the eviction churn.
+    assert_eq!(
+        handle.state().jobs.is_done(&running_id),
+        Some(false),
+        "the running job's record was evicted"
+    );
+
+    // Release the running job; its terminal must reach the early subscriber.
+    let _ = go_tx.send(());
+    let chunks = read_sse_chunks(&mut sse);
+    let last = String::from_utf8_lossy(&chunks[chunks.len() - 1]);
+    assert!(last.contains("event: done"), "{last}");
+    assert_eq!(handle.state().jobs.is_done(&running_id), Some(true));
+
+    handle.shutdown();
+}
+
 // ---- Slice 3 Task 2: config.toml GUI editor ----
 
 fn post_config(addr: SocketAddr, token: &str, body: &[u8]) -> HttpResponse {

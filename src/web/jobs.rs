@@ -28,7 +28,21 @@ pub fn default_analyze_hook() -> AnalyzeHook {
     Arc::new(run)
 }
 
-/// Generate a fresh 128-bit hex job id via the OS CSPRNG.
+/// Which pipeline a job runs. Terminal events carry it so a consumer can
+/// never render a plan completion as analyze statistics: a plan `done` is
+/// not an analyze result, its zeroed stats are only a shape compatibility
+/// filler (`docs/specs/web.md`, job terminal guarantee).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    Analyze,
+    Plan,
+}
+
+/// Generate a fresh 128-bit hex job id via the OS CSPRNG. If the CSPRNG
+/// fails, degrade to clock nanos folded with a process-local counter, so two
+/// degraded ids generated in the same nanosecond (or with a broken clock)
+/// still differ and one job's record can never overwrite another's.
 pub fn new_job_id() -> String {
     let mut bytes = [0u8; 16];
     if getrandom::fill(&mut bytes).is_err() {
@@ -37,7 +51,7 @@ pub fn new_job_id() -> String {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        bytes[..16].copy_from_slice(&nanos.to_le_bytes());
+        bytes = degraded_id_bytes(nanos, next_degraded_counter());
     }
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(32);
@@ -46,6 +60,26 @@ pub fn new_job_id() -> String {
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Process-local counter that keeps degraded ids unique even when both the
+/// CSPRNG and the clock are unusable.
+static DEGRADED_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_degraded_counter() -> u64 {
+    use std::sync::atomic::Ordering;
+    DEGRADED_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Pure core of the degraded id path: fold the wall clock and the
+/// process-local counter into the 16 id bytes.
+fn degraded_id_bytes(nanos: u128, counter: u64) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[..16].copy_from_slice(&nanos.to_le_bytes());
+    for (slot, byte) in bytes[8..16].iter_mut().zip(counter.to_le_bytes()) {
+        *slot ^= byte;
+    }
+    bytes
 }
 
 /// Retained completed-job history cap: older jobs are evicted first so a
@@ -73,11 +107,13 @@ pub enum JobEvent {
     Done {
         job_id: String,
         harness: String,
+        kind: JobKind,
         stats: AnalyzeStats,
     },
     Error {
         job_id: String,
         harness: String,
+        kind: JobKind,
         code: &'static str,
         message: String,
     },
@@ -105,7 +141,26 @@ impl JobEvent {
         Self::Done {
             job_id: job_id.to_string(),
             harness: harness.label().to_string(),
+            kind: JobKind::Analyze,
             stats,
+        }
+    }
+
+    /// The plan pipeline's terminal event: a plan `done` is not an analyze
+    /// result, so its stats stay zeroed and [`JobKind::Plan`] tells the
+    /// consumer to never render them as analyze statistics.
+    pub fn plan_done(job_id: &str, harness: Harness) -> Self {
+        Self::Done {
+            job_id: job_id.to_string(),
+            harness: harness.label().to_string(),
+            kind: JobKind::Plan,
+            stats: AnalyzeStats {
+                sessions: 0,
+                skipped: 0,
+                spans_total: 0,
+                surface_count: 0,
+                denials: 0,
+            },
         }
     }
 
@@ -116,8 +171,21 @@ impl JobEvent {
         Self::Error {
             job_id: job_id.to_string(),
             harness: harness.label().to_string(),
+            kind: JobKind::Analyze,
             code: "analyze_failed",
             message: "analyze failed; see the server stderr log for details".to_string(),
+        }
+    }
+
+    /// The plan pipeline failed: same safe-shape rule as [`JobEvent::error`],
+    /// labeled [`JobKind::Plan`].
+    pub fn plan_error(job_id: &str, harness: Harness, code: &'static str, message: String) -> Self {
+        Self::Error {
+            job_id: job_id.to_string(),
+            harness: harness.label().to_string(),
+            kind: JobKind::Plan,
+            code,
+            message,
         }
     }
 
@@ -173,6 +241,16 @@ pub fn job_events_path_suffix(path: &str) -> Option<&str> {
 
 struct JobRecord {
     state: Mutex<JobState>,
+}
+
+impl JobRecord {
+    /// Whether the terminal event was already recorded.
+    fn is_done(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .done
+    }
 }
 
 struct JobState {
@@ -237,9 +315,22 @@ impl JobManager {
             }),
         );
         while guard.order.len() > MAX_RETAINED_JOBS {
-            if let Some(oldest) = guard.order.pop_front() {
-                guard.map.remove(&oldest);
-            }
+            // Only a terminal job may be evicted: a running job's record must
+            // survive until its terminal event, or its subscribers would lose
+            // the ending silently. Per-harness exclusion bounds non-terminal
+            // jobs at one per harness, so an over-cap registry always holds a
+            // terminal job to evict; if it somehow does not, keeping history
+            // temporarily over cap is the safe side of the trade.
+            let Some(victim) = guard
+                .order
+                .iter()
+                .find(|id| guard.map.get(*id).is_some_and(|record| record.is_done()))
+                .cloned()
+            else {
+                break;
+            };
+            guard.order.retain(|id| id != &victim);
+            guard.map.remove(&victim);
         }
         true
     }
@@ -308,6 +399,52 @@ impl JobManager {
         Some(record.state.lock().unwrap_or_else(|p| p.into_inner()).done)
     }
 
+    /// The worker-side terminal guarantee: run `body`, and if it panics,
+    /// deliver the safe error terminal for `kind` and release the in-flight
+    /// guard. The body owns its own Ok/Err terminals; this only covers the
+    /// path where the body never reaches one. The default panic hook still
+    /// prints the panic to stderr (catch_unwind never silences it); the extra
+    /// line adds the job id the hook cannot know. The terminal text stays
+    /// generic so internal panic details never reach the browser.
+    pub fn run_terminal_guarded(
+        &self,
+        job_id: &str,
+        harness: Harness,
+        kind: JobKind,
+        body: impl FnOnce(),
+    ) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_err() {
+            eprintln!(
+                "saniwalens web: job {job_id} worker panicked; delivering the safe error terminal"
+            );
+            let fallback = match kind {
+                JobKind::Analyze => JobEvent::error(job_id, harness),
+                JobKind::Plan => JobEvent::plan_error(
+                    job_id,
+                    harness,
+                    "plan_failed",
+                    "the plan run failed; see the server stderr log for details".to_string(),
+                ),
+            };
+            self.finish(job_id, harness, fallback);
+        }
+    }
+
+    /// How many live subscribers the job currently fans out to (`None`:
+    /// unknown id). Test observability for the subscribe/permit order: a busy
+    /// SSE pool must not register anyone.
+    pub fn subscriber_count(&self, job_id: &str) -> Option<usize> {
+        let record = self.record(job_id)?;
+        Some(
+            record
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .subscribers
+                .len(),
+        )
+    }
+
     /// Number of retained jobs (bounded by [`MAX_RETAINED_JOBS`]).
     pub fn len(&self) -> usize {
         self.lock().map.len()
@@ -316,6 +453,27 @@ impl JobManager {
     /// Whether the registry holds no jobs.
     pub fn is_empty(&self) -> bool {
         self.lock().map.is_empty()
+    }
+
+    /// The SSE handoff, in the only safe order: claim a stream slot first,
+    /// then register the subscription. A full pool therefore never leaves a
+    /// subscriber registered (the old subscribe-then-permit order polluted
+    /// the fan-out list with a receiver nobody owned), and a failed
+    /// subscribe releases the slot.
+    pub fn subscribe_sse(
+        self: &Arc<Self>,
+        job_id: &str,
+    ) -> Result<(Vec<JobEvent>, mpsc::Receiver<JobEvent>, SsePermit), SseSubscribeError> {
+        let Some(permit) = self.try_acquire_sse() else {
+            return Err(SseSubscribeError::Busy);
+        };
+        match self.subscribe(job_id) {
+            Some((history, rx)) => Ok((history, rx, permit)),
+            None => {
+                drop(permit);
+                Err(SseSubscribeError::UnknownJob)
+            }
+        }
     }
 
     /// Subscribe an SSE stream: replays the stored history, then receives
@@ -360,6 +518,15 @@ impl Default for JobManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Why a combined [`JobManager::subscribe_sse`] handoff failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseSubscribeError {
+    /// All [`MAX_SSE_CONNECTIONS`] stream slots are held: answer `429`.
+    Busy,
+    /// The job id is unknown (or evicted): answer `404`.
+    UnknownJob,
 }
 
 /// One held SSE stream slot; dropping it frees capacity for the next stream.
@@ -582,5 +749,192 @@ mod tests {
         assert_eq!(job_events_path_suffix("/api/jobs/a/b/events"), None);
         assert_eq!(job_events_path_suffix("/api/jobs/abc/events?x=1"), None);
         assert_eq!(job_events_path_suffix("/api/meta"), None);
+    }
+
+    fn zero_stats() -> AnalyzeStats {
+        AnalyzeStats {
+            sessions: 0,
+            skipped: 0,
+            spans_total: 0,
+            surface_count: 0,
+            denials: 0,
+        }
+    }
+
+    #[test]
+    fn eviction_never_drops_a_running_job() {
+        let jobs = manager();
+        assert!(jobs.try_start("running", Harness::Claude));
+        for i in 0..MAX_RETAINED_JOBS {
+            let id = format!("done-{i:02}");
+            assert!(jobs.try_start(&id, Harness::Opencode), "start {id}");
+            jobs.finish(
+                &id,
+                Harness::Opencode,
+                JobEvent::done(&id, Harness::Opencode, zero_stats()),
+            );
+        }
+        // The registry keeps its cap: the oldest *terminal* job made room.
+        assert_eq!(jobs.len(), MAX_RETAINED_JOBS);
+        assert!(jobs.subscribe("done-00").is_none(), "oldest done evicted");
+        assert!(
+            jobs.subscribe("running").is_some(),
+            "a running job must survive eviction"
+        );
+        assert_eq!(jobs.is_done("running"), Some(false));
+
+        // Its terminal still reaches a subscriber that joined before the churn.
+        let (_, rx) = jobs.subscribe("running").expect("running job subscribable");
+        jobs.finish(
+            "running",
+            Harness::Claude,
+            JobEvent::done("running", Harness::Claude, zero_stats()),
+        );
+        let live = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert!(matches!(live, JobEvent::Done { .. }));
+    }
+
+    #[test]
+    fn worker_panic_becomes_an_error_terminal_and_releases_in_flight() {
+        let jobs = manager();
+        assert!(jobs.try_start("job-1", Harness::Claude));
+        let jobs_for_body = Arc::clone(&jobs);
+        jobs.run_terminal_guarded("job-1", Harness::Claude, JobKind::Analyze, move || {
+            jobs_for_body.push_event("job-1", JobEvent::started("job-1", Harness::Claude));
+            panic!("synthetic worker panic");
+        });
+        assert!(
+            !jobs.is_in_flight(Harness::Claude),
+            "panic must release the in-flight guard"
+        );
+        assert_eq!(jobs.is_done("job-1"), Some(true));
+        let (history, _) = jobs.subscribe("job-1").expect("record kept");
+        match history.last() {
+            Some(JobEvent::Error { message, .. }) => {
+                assert!(
+                    !message.contains("synthetic"),
+                    "the panic detail must not reach the stream: {message}"
+                );
+            }
+            other => panic!("panic must deliver the safe error terminal: {other:?}"),
+        }
+        // The same harness can start again.
+        assert!(jobs.try_start("job-2", Harness::Claude));
+    }
+
+    #[test]
+    fn worker_panic_guard_keeps_the_plan_kind_on_the_terminal() {
+        let jobs = manager();
+        assert!(jobs.try_start("job-1", Harness::Opencode));
+        jobs.run_terminal_guarded("job-1", Harness::Opencode, JobKind::Plan, || {
+            panic!("synthetic plan worker panic");
+        });
+        let (history, _) = jobs.subscribe("job-1").expect("record kept");
+        match history.last() {
+            Some(JobEvent::Error { kind, .. }) => assert_eq!(*kind, JobKind::Plan),
+            other => panic!("panic must deliver the safe error terminal: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn degraded_fallback_ids_stay_unique_when_the_clock_freezes() {
+        let nanos: u128 = 123_456_789;
+        assert_ne!(
+            degraded_id_bytes(nanos, 0),
+            degraded_id_bytes(nanos, 1),
+            "two ids in the same nanosecond must not collide"
+        );
+        let seen: std::collections::HashSet<[u8; 16]> = (0..1000u64)
+            .map(|counter| degraded_id_bytes(nanos, counter))
+            .collect();
+        assert_eq!(
+            seen.len(),
+            1000,
+            "consecutive degraded counters never collide"
+        );
+    }
+
+    #[test]
+    fn busy_sse_pool_registers_no_subscriber() {
+        let jobs = manager();
+        assert!(jobs.try_start("job-1", Harness::Claude));
+        let mut permits = Vec::new();
+        for _ in 0..MAX_SSE_CONNECTIONS {
+            permits.push(jobs.try_acquire_sse().expect("slot"));
+        }
+        let err = match jobs.subscribe_sse("job-1") {
+            Err(err) => err,
+            Ok(_) => panic!("a full pool must refuse the handoff"),
+        };
+        assert!(matches!(err, SseSubscribeError::Busy));
+        assert_eq!(
+            jobs.subscriber_count("job-1"),
+            Some(0),
+            "a full pool must not register a subscriber"
+        );
+    }
+
+    #[test]
+    fn sse_handoff_releases_the_slot_when_the_job_is_unknown() {
+        let jobs = manager();
+        let err = match jobs.subscribe_sse("no-such-job") {
+            Err(err) => err,
+            Ok(_) => panic!("an unknown job must refuse the handoff"),
+        };
+        assert!(matches!(err, SseSubscribeError::UnknownJob));
+        assert_eq!(
+            jobs.sse_in_use(),
+            0,
+            "a failed subscribe must not leak the slot"
+        );
+    }
+
+    #[test]
+    fn sse_handoff_subscribes_only_after_the_slot_is_held() {
+        let jobs = manager();
+        assert!(jobs.try_start("job-1", Harness::Claude));
+        jobs.push_event("job-1", JobEvent::started("job-1", Harness::Claude));
+        let (history, rx, _permit) = jobs.subscribe_sse("job-1").expect("handoff");
+        assert_eq!(history.len(), 1);
+        assert_eq!(jobs.subscriber_count("job-1"), Some(1));
+        drop(_permit);
+        drop(rx);
+        jobs.push_event(
+            "job-1",
+            JobEvent::progress("job-1", Harness::Claude, "→ tick"),
+        );
+        assert_eq!(
+            jobs.subscriber_count("job-1"),
+            Some(0),
+            "a gone receiver is pruned on the next push"
+        );
+    }
+
+    #[test]
+    fn terminal_events_carry_the_job_kind() {
+        let done = JobEvent::done(
+            "abc",
+            Harness::Claude,
+            AnalyzeStats {
+                sessions: 3,
+                skipped: 0,
+                spans_total: 0,
+                surface_count: 0,
+                denials: 0,
+            },
+        );
+        assert!(done.sse_text().contains("\"kind\":\"analyze\""), "{done:?}");
+        let plan_done = JobEvent::plan_done("abc", Harness::Claude);
+        let text = plan_done.sse_text();
+        assert!(text.contains("\"kind\":\"plan\""), "{text}");
+        assert!(text.contains("\"sessions\":0"), "{text}");
+        let err = JobEvent::error("abc", Harness::Claude);
+        assert!(err.sse_text().contains("\"kind\":\"analyze\""), "{err:?}");
+        let plan_err =
+            JobEvent::plan_error("abc", Harness::Claude, "plan_failed", "boom".to_string());
+        assert!(
+            plan_err.sse_text().contains("\"kind\":\"plan\""),
+            "{plan_err:?}"
+        );
     }
 }

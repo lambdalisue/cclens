@@ -470,25 +470,42 @@ impl JobManager {
         self.lock().map.is_empty()
     }
 
-    /// The SSE handoff, in the only safe order: claim a stream slot first,
-    /// then register the subscription. A full pool therefore never leaves a
-    /// subscriber registered (the old subscribe-then-permit order polluted
-    /// the fan-out list with a receiver nobody owned), and a failed
-    /// subscribe releases the slot.
+    /// The SSE handoff, atomic under one manager-lock hold: the stream slot
+    /// is claimed and the subscription registered in the same critical
+    /// section, so no interleaving is possible. A full pool therefore never
+    /// leaves a subscriber registered (the old subscribe-then-permit order
+    /// polluted the fan-out list with a receiver nobody owned), an unknown or
+    /// evicted job never holds a slot, and a concurrent `try_start`'s
+    /// eviction — which runs under the same lock — can never land between
+    /// the claim and the registration to turn a subscribable terminal job
+    /// into a spurious `404`.
     pub fn subscribe_sse(
         self: &Arc<Self>,
         job_id: &str,
     ) -> Result<(Vec<JobEvent>, mpsc::Receiver<JobEvent>, SsePermit), SseSubscribeError> {
-        let Some(permit) = self.try_acquire_sse() else {
+        let mut guard = self.lock();
+        if guard.sse_used >= MAX_SSE_CONNECTIONS {
             return Err(SseSubscribeError::Busy);
-        };
-        match self.subscribe(job_id) {
-            Some((history, rx)) => Ok((history, rx, permit)),
-            None => {
-                drop(permit);
-                Err(SseSubscribeError::UnknownJob)
-            }
         }
+        // Manager lock → record state lock is the established nesting order
+        // (`try_start`'s eviction does the same), so this cannot deadlock.
+        let Some(record) = guard.map.get(job_id).cloned() else {
+            return Err(SseSubscribeError::UnknownJob);
+        };
+        let (tx, rx) = mpsc::channel();
+        let history = {
+            let mut state = record.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.subscribers.push(tx);
+            state.events.clone()
+        };
+        guard.sse_used += 1;
+        Ok((
+            history,
+            rx,
+            SsePermit {
+                manager: Arc::clone(self),
+            },
+        ))
     }
 
     /// Subscribe an SSE stream: replays the stored history, then receives
@@ -881,6 +898,7 @@ mod tests {
             Err(err) => err,
             Ok(_) => panic!("a full pool must refuse the handoff"),
         };
+
         assert!(matches!(err, SseSubscribeError::Busy));
         assert_eq!(
             jobs.subscriber_count("job-1"),
@@ -923,6 +941,28 @@ mod tests {
             Some(0),
             "a gone receiver is pruned on the next push"
         );
+    }
+
+    #[test]
+    fn sse_handoff_registers_a_finished_job_without_eviction_racing_the_handoff() {
+        // The reconnect path: a client that re-opens a stream for an already
+        // terminal job. The handoff must register it atomically — the slot
+        // claim and the registration sit under one manager-lock hold, so a
+        // concurrent try_start's eviction can never land between them and
+        // turn a subscribable job into a spurious 404.
+        let jobs = manager();
+        assert!(jobs.try_start("done-job", Harness::Claude));
+        jobs.push_event("done-job", JobEvent::started("done-job", Harness::Claude));
+        jobs.finish(
+            "done-job",
+            Harness::Claude,
+            JobEvent::done("done-job", Harness::Claude, zero_stats()),
+        );
+        let (history, _rx, permit) = jobs.subscribe_sse("done-job").expect("handoff");
+        assert!(matches!(history.last(), Some(JobEvent::Done { .. })));
+        assert_eq!(jobs.sse_in_use(), 1, "the stream slot is held");
+        drop(permit);
+        assert_eq!(jobs.sse_in_use(), 0, "the slot frees on drop");
     }
 
     #[test]

@@ -148,8 +148,11 @@ server would serialize concurrent reads and block during `analyze`.
   frozen clock cannot collide two jobs onto one record. Terminal events carry
   `kind: "analyze" | "plan"`: a plan `done` is not an analyze result, so its
   zeroed stats are never rendered as session statistics. SSE stream slots are
-  claimed before the subscription registers (`JobManager::subscribe_sse`), so
-  a full pool answers `429` without registering a subscriber nobody owns.
+  claimed and the subscription registered atomically under one manager-lock
+  hold (`JobManager::subscribe_sse`), so a full pool answers `429` without
+  registering a subscriber nobody owns, and a concurrent job-start's eviction
+  can never land between the claim and the registration to turn a subscribable
+  terminal job into a spurious `404`.
 
 ### Error Handling & Response Hygiene
 `src/web/http.rs` defines a dedicated `WebError` enum (implementing `Display` +

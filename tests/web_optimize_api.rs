@@ -907,6 +907,13 @@ fn plan_streams_progress_lines_before_done() {
     let frames = read_sse_all(addr, &token, &job_id);
     assert_eq!(frames[0].0, "started");
     assert_eq!(frames.last().expect("frames").0, "done");
+    // The plan terminal names its kind: a plan `done` is not an analyze
+    // result, so no consumer may render its zeroed stats as "N sessions
+    // analyzed".
+    let (terminal_event, terminal_data) = frames.last().expect("frames");
+    let terminal: serde_json::Value = serde_json::from_str(terminal_data).unwrap();
+    assert_eq!(terminal_event, "done");
+    assert_eq!(terminal["kind"], "plan");
     let progress: Vec<&(String, String)> = frames
         .iter()
         .filter(|(event, _)| event == "progress")

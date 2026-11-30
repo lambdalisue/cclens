@@ -334,6 +334,14 @@ pub struct SchemaObject {
 /// Typed result tuple for bounded JSON SQL queries: `(columns, rows, truncated)`.
 pub type JsonQueryResult = (Vec<String>, Vec<Vec<serde_json::Value>>, bool);
 
+/// Cumulative post-conversion byte cap over one JSON query's cells, on top of
+/// the row limit. A single wide scalar expression (e.g.
+/// `printf('%0100000000d',1)`) completes in fewer opcodes than the progress
+/// handler fires, so only a byte budget bounds what one query turns into a
+/// response. JSON escaping can roughly double the wire size; the cap absorbs
+/// that known factor.
+pub(crate) const JSON_ROW_BYTE_CAP: usize = 8 * 1024 * 1024;
+
 /// Typed failure returned by [`Store::query_json_readonly_bounded`] so Web/CLI
 /// callers can distinguish read-only violations and syntax failures (`400`)
 /// from query timeouts (`408`) without string-matching `anyhow::Error`.
@@ -1822,6 +1830,20 @@ fn value_to_json(v: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
     }
 }
 
+/// Post-conversion size of one JSON cell, the unit [`JSON_ROW_BYTE_CAP`]
+/// accumulates in. Only `String` cells (tool excerpts, paths, prompt text)
+/// can grow large; the other SQL scalars serialize to a handful of bytes,
+/// estimated with fixed constants to keep the accounting cheap.
+fn json_cell_size(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::String(s) => s.len(),
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(_) => 5,
+        serde_json::Value::Number(_) => 8,
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => 0,
+    }
+}
+
 fn collect_json_rows(
     mut stmt: rusqlite::Statement<'_>,
     limit: Option<usize>,
@@ -1830,19 +1852,33 @@ fn collect_json_rows(
     let ncol = columns.len();
     let take = limit.map_or(usize::MAX, |n| n.saturating_add(1));
     let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut cumulative_bytes = 0usize;
+    let mut byte_capped = false;
     let mut mapped = stmt.query_map([], |row| {
         (0..ncol)
             .map(|i| Ok(value_to_json(row.get_ref(i)?)))
             .collect::<rusqlite::Result<Vec<_>>>()
     })?;
-    for row in mapped.by_ref().take(take) {
-        rows.push(row?);
+    for row in mapped.by_ref() {
+        let row = row?;
+        let row_bytes: usize = row.iter().map(json_cell_size).sum();
+        if cumulative_bytes.saturating_add(row_bytes) > JSON_ROW_BYTE_CAP {
+            // The crossing row is dropped like the row-limit sentinel: what
+            // was collected stays under the cap, and `truncated` says why.
+            byte_capped = true;
+            break;
+        }
+        cumulative_bytes += row_bytes;
+        rows.push(row);
+        if rows.len() >= take {
+            break;
+        }
     }
     let truncated = limit.is_some_and(|n| rows.len() > n);
     if truncated {
         rows.pop();
     }
-    Ok((columns, rows, truncated))
+    Ok((columns, rows, truncated || byte_capped))
 }
 
 struct ReadonlyHookGuard<'a> {

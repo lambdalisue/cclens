@@ -28,10 +28,10 @@ Scenario: 計画生成も同じ境界に従う
 ```
 
 ## 受け入れ基準
-- [ ] analyze と plan のストア解決が、既存の `open_store_for_harness` / `open_readonly_store` と同じゲート(harness が既定と一致するときだけ config_db)を通る
-- [ ] config.toml に `db` がある状態で、非既定ハーネスの操作が config の db パスを一度も開かないことをテストで固定
-- [ ] 既定ハーネスの挙動は変わらない(回帰)
-- [ ] `docs/specs/web.md` のストア解決節に、`config_db` の適用条件が追記されている
+- [x] analyze と plan のストア解決が、既存の `open_store_for_harness` / `open_readonly_store` と同じゲート(harness が既定と一致するときだけ config_db)を通る (ゲートを `web::config_db_for_harness` に集約し 4 経路すべてから呼ぶように変更。`config_db_applies_only_to_the_default_harness` 緑)
+- [x] config.toml に `db` がある状態で、非既定ハーネスの操作が config の db パスを一度も開かないことをテストで固定 (`integration_config_db_never_leaks_into_a_switched_harness_analyze` / `..._plan` 緑。旧実装では双方 202+ジョブ起動で赤を確認。analyze は自身のストア不在時に `404 store_not_found` で止め ReadWrite 具現化を遮断)
+- [x] 既定ハーネスの挙動は変わらない(回帰) (web_dashboard 23 / web_optimize_api 16 / 全 46 スイート緑。既定ハーネスの config db ブートストラップと explicit_db 優先順位は変更なし)
+- [x] `docs/specs/web.md` のストア解決節に、`config_db` の適用条件が追記されている (Configured `db` gates to the default harness 節)
 
 ## テスト戦略(t_wadaスタイル)
 
@@ -79,8 +79,8 @@ grep -n "config_db" src/web/api.rs src/web/optimize.rs
 - ゲートを「既定と一致」と「config_db が None」の合成で書くと、explicit_db との優先順位を壊しやすい。既存テストの期待値を先に読むこと
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが自動テストとして実装されパスする
-- [ ] 統合テストが追加され緑
+- [x] 全 BDD シナリオが自動テストとして実装されパスする (切替先ストアへ向かう/不在を明示返答/計画も同一規約の 3 シナリオを 2 統合テスト+1 単体テストで固定)
+- [x] 統合テストが追加され緑 (web_dashboard に 2 件追加、旧実装で赤→修正後緑を確認)
 - [ ] コードレビュー完了(GitHub PR approve)
-- [ ] リファクタリング完了(グリーン後)
-- [ ] `docs/specs/web.md` 更新済み
+- [x] リファクタリング完了(グリーン後) (ゲート判定を 1 関数に集約し、呼び出し側は純粋引数のみを受ける形に。explicit_db の優先順位はゲート外に保持)
+- [x] `docs/specs/web.md` 更新済み (同じコミットで追記)

@@ -110,6 +110,16 @@ server would serialize concurrent reads and block during `analyze`.
   secondary harness's SQLite file does not yet exist on disk, API handlers
   return `200 OK` with `store_exists: false, empty: true` instead of failing or
   creating an empty database.
+- **Configured `db` gates to the default harness**: A `db` written in
+  `config.toml` (`WebState::config_db`) names ONE harness's store file, so every
+  store-resolving route (read opens, `POST /api/analyze`,
+  `POST /api/optimize/plan`) applies it only when the target harness equals the
+  default (`web::config_db_for_harness`); a switched harness resolves to its own
+  per-harness file. With a configured `db`, a switched harness without its own
+  store is answered `404 store_not_found` — analyze and plan never open (and
+  analyze's `ReadWrite` never materializes) the configured path for another
+  harness. The default harness's behavior, including bootstrapping its
+  configured store, is unchanged.
 - **Explicit `--db` lock**: When `--db <path>` is passed explicitly, the server
   binds to that single store and disables harness switching
   (`harness_switchable: false` in `GET /api/meta`; requests naming another
@@ -124,6 +134,22 @@ server would serialize concurrent reads and block during `analyze`.
   `Store`: the worker snapshots the store path and `projects_dir` (via a
   short-lived `OpenMode::ReadOnly` open) and runs `Harness::analyze` on its own
   thread.
+- **Job terminal guarantee**: A started job always reaches a true terminal
+  event (`done` or `error`) no matter how it fails, because a stuck spinner
+  forces the user to guess whether the job is alive. The registry, not the
+  worker's discipline, owns the invariant: workers run inside
+  `JobManager::run_terminal_guarded`, whose `catch_unwind` turns a panic into
+  the generic safe `error` terminal (panic details ride stderr only) with the
+  in-flight guard released; history eviction never picks a non-terminal job,
+  so a running record survives until its terminal event (the cap holds by
+  evicting the oldest *terminal* job — per-harness exclusion guarantees one
+  exists once the registry is over cap); and degraded id generation folds a
+  process-local counter into the clock nanos, so even a failed CSPRNG and a
+  frozen clock cannot collide two jobs onto one record. Terminal events carry
+  `kind: "analyze" | "plan"`: a plan `done` is not an analyze result, so its
+  zeroed stats are never rendered as session statistics. SSE stream slots are
+  claimed before the subscription registers (`JobManager::subscribe_sse`), so
+  a full pool answers `429` without registering a subscriber nobody owns.
 
 ### Error Handling & Response Hygiene
 `src/web/http.rs` defines a dedicated `WebError` enum (implementing `Display` +

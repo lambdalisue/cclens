@@ -185,6 +185,31 @@ mod tests {
         }
     }
 
+    /// Every route the ASSETS table serves. The invariant tests below
+    /// derive their scan lists from this (PBI 2026-11-30-23), so a new
+    /// asset is covered by every check without anyone remembering to
+    /// extend hand-copied lists.
+    fn all_asset_routes() -> Vec<&'static str> {
+        ASSETS.iter().map(|asset| asset.url_path).collect()
+    }
+
+    fn js_asset_paths() -> Vec<&'static str> {
+        ASSETS
+            .iter()
+            .filter(|asset| asset.file_name.ends_with(".js"))
+            .map(|asset| asset.url_path)
+            .collect()
+    }
+
+    /// The content type the ASSETS table declares for one route.
+    fn asset_content_type(url_path: &str) -> &'static str {
+        ASSETS
+            .iter()
+            .find(|asset| asset.url_path == url_path)
+            .map(|asset| asset.content_type)
+            .unwrap_or_else(|| panic!("unknown asset route {url_path}"))
+    }
+
     #[test]
     fn sanitize_static_path_blocks_traversal_even_when_targeting_valid_asset_names() {
         assert_eq!(sanitize_static_path("/").unwrap(), "/");
@@ -210,39 +235,27 @@ mod tests {
     #[test]
     fn embedded_assets_serve_all_routes_with_accurate_mime_types() {
         let state = state_with_dev_dir(None);
-        let expected = [
-            ("/", "text/html; charset=utf-8"),
-            ("/index.html", "text/html; charset=utf-8"),
-            ("/assets/boot.js", "application/javascript; charset=utf-8"),
-            ("/assets/styles.css", "text/css; charset=utf-8"),
-            ("/assets/app.js", "application/javascript; charset=utf-8"),
-            ("/assets/api.js", "application/javascript; charset=utf-8"),
-            ("/assets/i18n.js", "application/javascript; charset=utf-8"),
-            ("/assets/charts.js", "application/javascript; charset=utf-8"),
-            ("/assets/views.js", "application/javascript; charset=utf-8"),
-            (
-                "/assets/views_extra.js",
-                "application/javascript; charset=utf-8",
-            ),
-            (
-                "/assets/charts_extra.js",
-                "application/javascript; charset=utf-8",
-            ),
-            ("/assets/export.js", "application/javascript; charset=utf-8"),
-        ];
-        for (path, mime) in expected {
+        // Every route in the ASSETS table serves with the table's own MIME
+        // type and a non-empty body; the derivation keeps new assets covered
+        // without extending a hand list (PBI 2026-11-30-23).
+        for path in all_asset_routes() {
+            let mime = asset_content_type(path);
             let resp = serve_static(&state, path).unwrap_or_else(|e| panic!("failed {path}: {e}"));
             assert_eq!(resp.status, 200, "path={path}");
             assert_eq!(resp.content_type, mime, "path={path}");
             assert!(!resp.body.is_empty(), "empty body for {path}");
         }
-        // Slice 4 Task 4: the optimize workflow module is a first-class asset.
-        let optimize = serve_static(&state, "/assets/optimize.js").unwrap();
+        // Spot-check the table itself: a copy-pasted content_type on one
+        // entry would pass the derived comparison above.
+        assert_eq!(asset_content_type("/"), "text/html; charset=utf-8");
         assert_eq!(
-            optimize.content_type,
+            asset_content_type("/assets/styles.css"),
+            "text/css; charset=utf-8"
+        );
+        assert_eq!(
+            asset_content_type("/assets/app.js"),
             "application/javascript; charset=utf-8"
         );
-        assert!(!optimize.body.is_empty());
 
         let index = String::from_utf8(serve_static(&state, "/").unwrap().body).unwrap();
         assert!(index.contains("/assets/styles.css"), "missing CSS link");
@@ -362,21 +375,7 @@ mod tests {
     #[test]
     fn embedded_assets_contain_zero_external_urls() {
         let state = state_with_dev_dir(None);
-        for path in [
-            "/",
-            "/assets/boot.js",
-            "/assets/styles.css",
-            "/assets/app.js",
-            "/assets/api.js",
-            "/assets/i18n.js",
-            "/assets/charts.js",
-            "/assets/views.js",
-            "/assets/views_extra.js",
-            "/assets/charts_extra.js",
-            "/assets/export.js",
-            "/assets/optimize.js",
-            "/assets/workflow.js",
-        ] {
+        for path in all_asset_routes() {
             let body = String::from_utf8(serve_static(&state, path).unwrap().body).unwrap();
             let cleaned = body.replace("http://www.w3.org/2000/svg", "");
             let lower = cleaned.to_ascii_lowercase();
@@ -400,19 +399,7 @@ mod tests {
     #[test]
     fn embedded_js_assets_forbid_unsafe_dom_injection() {
         let state = state_with_dev_dir(None);
-        for path in [
-            "/assets/boot.js",
-            "/assets/app.js",
-            "/assets/api.js",
-            "/assets/i18n.js",
-            "/assets/charts.js",
-            "/assets/views.js",
-            "/assets/views_extra.js",
-            "/assets/charts_extra.js",
-            "/assets/export.js",
-            "/assets/optimize.js",
-            "/assets/workflow.js",
-        ] {
+        for path in js_asset_paths() {
             let body = String::from_utf8(serve_static(&state, path).unwrap().body).unwrap();
             let lower = body.to_ascii_lowercase();
             for forbidden in [
@@ -512,18 +499,10 @@ mod tests {
             );
         }
 
-        // Verify every literal `t(lang, "...")` reference across JS modules resolves.
-        for js_path in [
-            "/assets/boot.js",
-            "/assets/app.js",
-            "/assets/charts.js",
-            "/assets/views.js",
-            "/assets/views_extra.js",
-            "/assets/charts_extra.js",
-            "/assets/export.js",
-            "/assets/optimize.js",
-            "/assets/workflow.js",
-        ] {
+        // Verify every literal `t(lang, "...")` reference across all JS
+        // modules resolves; the list derives from ASSETS so a new JS asset
+        // is scanned automatically (PBI 2026-11-30-23).
+        for js_path in js_asset_paths() {
             let js_src = String::from_utf8(serve_static(&state, js_path).unwrap().body).unwrap();
             for used_key in extract_literal_t_keys(&js_src) {
                 assert!(
@@ -726,14 +705,6 @@ mod tests {
             dead.is_empty(),
             "dead i18n keys (defined, referenced nowhere): {dead:?}"
         );
-    }
-
-    fn js_asset_paths() -> Vec<&'static str> {
-        ASSETS
-            .iter()
-            .filter(|asset| asset.file_name.ends_with(".js"))
-            .map(|asset| asset.url_path)
-            .collect()
     }
 
     /// The Direction wire values ride `serde(rename_all = "snake_case")`, so

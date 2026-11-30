@@ -395,3 +395,47 @@ fn the_progress_log_compresses_runs_and_the_failure_carries_stats() {
         "the stats line must use the dictionary key in both languages"
     );
 }
+
+// ---- the directive editor must survive its own keystrokes ----
+
+/// Typing an order into the directives editor used to repaint the whole
+/// dashboard on every keystroke: the field was destroyed under the user's
+/// cursor, focus fell out of the editor, and only the first character ever
+/// landed. Typing must stay in state alone; only a changed optimize target
+/// repaints.
+#[test]
+fn directive_typing_does_not_rebuild_the_dashboard() {
+    let app = asset("/assets/app.js");
+    let draft = between(
+        app.as_str(),
+        "onOptimizeDraftChange(field, value)",
+        "onOptimizeAddDirective()",
+    );
+    let repaint = draft
+        .find("rerender()")
+        .expect("a changed optimize target must repaint");
+    assert!(
+        draft[..repaint].contains("field === \"directiveInput\""),
+        "typing an order must be excluded from the repaint path (the field would be destroyed mid-keystroke)"
+    );
+
+    // The add button's enabled state follows the typed text without a
+    // repaint, in the editor itself.
+    let opt = asset("/assets/optimize.js");
+    let editor = between(
+        opt.as_str(),
+        "function renderDirectivesEditor",
+        "function renderBriefingCard",
+    );
+    assert!(
+        editor.contains("syncAddEnabled"),
+        "the add button must follow the field in place, without a repaint"
+    );
+
+    // The briefing settle that an add queues must not strand the user
+    // without the editor.
+    assert!(
+        app.contains("directiveEditorRefocus"),
+        "the briefing settle after an add must return focus to the directive editor"
+    );
+}

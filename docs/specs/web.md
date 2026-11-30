@@ -371,7 +371,14 @@ DNS rebinding) and local argv snooping:
   queues the re-request and supersedes the in-flight response instead of
   discarding it, and changing the optimize target (harness, scope, language,
   directives) invalidates the previous plan's result/selection/preview so old
-  diffs can never be applied against new conditions. Pinned by
+  diffs can never be applied against new conditions. Within that discipline,
+  typing an order into the directives editor is the one draft change that
+  never repaints: the field must survive its own keystrokes (a repaint would
+  destroy it mid-keystroke, drop focus out of the editor, and leave every
+  character after the first nowhere to land), so the typed text rides in
+  state alone while the add button follows the field in place, and the
+  briefing settle that an add queued hands focus back to the emptied editor
+  for the next order. Pinned by
   `tests/web_asset_contracts.rs`.
 - **Workflow band & in-page analyze (`src/web/assets/workflow.js`)**: The
   Overview opens with a four-step band (prepare → read → dig → optimize) that

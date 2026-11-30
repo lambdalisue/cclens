@@ -134,6 +134,10 @@ let activeController = null;
 let requestSeq = 0;
 let briefingSeq = 0;
 let planStreamController = null;
+// Set by onOptimizeAddDirective, consumed by the briefing settle repaint:
+// adding an order leaves the user mid-flow, so the settle must hand focus
+// back to the directive editor instead of stranding it on <body>.
+let directiveEditorRefocus = false;
 
 /**
  * Pure async-generation guard — the one convention every response path
@@ -269,6 +273,10 @@ async function runOptimizeBriefing() {
     opt.briefingPending = false;
     opt.briefingLoading = false;
     rerender();
+    if (directiveEditorRefocus) {
+      directiveEditorRefocus = false;
+      document.querySelector(".directive-input")?.focus();
+    }
   }
 }
 
@@ -1074,6 +1082,14 @@ const actions = {
     }
     state.optimize.draft[field] = value;
     state.optimize.briefingError = null;
+    if (field === "directiveInput") {
+      // Typing an order stays in state alone: a repaint here destroys the
+      // field mid-keystroke, focus falls out of the editor, and every
+      // character after the first lands nowhere. The order joins the
+      // optimize target only when it is added (onOptimizeAddDirective),
+      // which repaints and re-briefs on its own.
+      return;
+    }
     if (field === "harness" || field === "scope" || field === "language") {
       // The target changed: the old plan's diffs must not be applicable to it.
       invalidatePlanOutcome();
@@ -1089,6 +1105,7 @@ const actions = {
     state.optimize.draft = { ...draft, directives: [...list, text], directiveInput: "" };
     state.optimize.briefingError = null;
     invalidatePlanOutcome();
+    directiveEditorRefocus = true;
     rerender();
     runOptimizeBriefing();
   },

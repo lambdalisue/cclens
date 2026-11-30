@@ -131,3 +131,22 @@ test("directive edges: empty ignored, long passes through, twenty is the ceiling
   const last = briefingRequests[briefingRequests.length - 1];
   expect(Array.isArray(last.directives) && (last.directives as string[]).length).toBe(20);
 });
+
+test("typing an order keeps focus and every character lands", async ({ page }) => {
+  const briefingRequests: { directives?: unknown }[] = [];
+  await stubBriefing(page, briefingRequests);
+  await openOptimize(page);
+  const input = page.locator(".directive-input");
+  const add = page.getByRole("button", { name: "Add and rebuild" });
+  await input.click();
+  await input.pressSequentially("keep skills on");
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("keep skills on");
+  await expect(add).toBeEnabled();
+  await add.click();
+  await expect(page.locator(".directives-list .directive-text")).toHaveText("keep skills on");
+  // The settle of the briefing the add queued must not strand typing:
+  // focus is back in the emptied field, ready for the next order.
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("");
+});

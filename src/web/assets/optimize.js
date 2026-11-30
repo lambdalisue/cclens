@@ -344,16 +344,26 @@ function renderDirectivesEditor(state, actions) {
   input.setAttribute("placeholder", t(lang, "optimize.directives_placeholder"));
   input.setAttribute("aria-label", t(lang, "optimize.directives_title"));
   input.setAttribute("maxlength", "2000");
-  input.addEventListener("input", () => actions.onOptimizeDraftChange("directiveInput", input.value));
+  const add = el("button", "btn-secondary", t(lang, "optimize.directives_add"));
+  add.type = "button";
+  // The typed text lives in the field until it is added, so the button's
+  // enabled state must follow the field in place: repainting on every
+  // keystroke would destroy the field under the user's cursor and drop
+  // their focus (the input event handler below keeps state in sync).
+  const syncAddEnabled = () => {
+    add.disabled = !input.value.trim() || list.length >= 20;
+  };
+  syncAddEnabled();
+  input.addEventListener("input", () => {
+    actions.onOptimizeDraftChange("directiveInput", input.value);
+    syncAddEnabled();
+  });
   input.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
       ev.preventDefault();
       actions.onOptimizeAddDirective();
     }
   });
-  const add = el("button", "btn-secondary", t(lang, "optimize.directives_add"));
-  add.type = "button";
-  add.disabled = !(draft.directiveInput || "").trim() || list.length >= 20;
   add.addEventListener("click", () => actions.onOptimizeAddDirective());
   row.append(input, add);
   box.append(row);

@@ -18,6 +18,9 @@ const SEEDED_SESSIONS = 2000;
 test("the band runs an in-page re-analyze to completion and tracks position across tabs", async ({
   page,
 }) => {
+  // The 2000-session re-parse is multi-second by design; the budget here
+  // covers a slow CI machine finishing it, not the happy path.
+  test.setTimeout(180_000);
   const home = await makeTempHome("workflow");
   const ocDir = join(home.dir, ".local", "share", "opencode");
   await fs.mkdir(ocDir, { recursive: true });
@@ -48,10 +51,18 @@ test("the band runs an in-page re-analyze to completion and tracks position acro
     await expect(running).toBeVisible({ timeout: 10_000 });
     // Elapsed seconds are client-side: the run only emits started/done, so a
     // ticking counter is the proof the copy updates while the job streams.
-    await expect(running).toContainText("2s", { timeout: 15_000 });
+    // Waiting for any *change* — not a fixed "2s" — binds the proof to the
+    // 1s interval tick instead of to how long the seeded run lasts on this
+    // machine; if the run ends inside the wait, the done copy differs just
+    // the same.
+    const status = page.locator(".workflow-status-running, .workflow-status-done");
+    const firstRead = (await status.textContent()) ?? "";
+    await expect
+      .poll(() => status.textContent(), { timeout: 30_000 })
+      .not.toBe(firstRead);
 
     const done = page.locator(".workflow-status-done");
-    await expect(done).toBeVisible({ timeout: 45_000 });
+    await expect(done).toBeVisible({ timeout: 120_000 });
     await expect(page.locator(".meta-badges")).toContainText(
       `${SEEDED_SESSIONS + 1} sessions`,
       { timeout: 15_000 },

@@ -191,8 +191,6 @@ export const DICTIONARIES = {
     "boot.exchanging": "Exchanging launch code...",
     "boot.views": "Loading views...",
     "boot.finishing": "Finishing up...",
-    "boot.slow_hint": "Still loading after a while?",
-    "boot.reload": "Reload this tab",
     "boot.log_label": "Startup progress",
     "boot.log_exchange": "Exchanging launch code...",
     "boot.log_exchanged": "Launch code accepted",
@@ -280,7 +278,6 @@ export const DICTIONARIES = {
     "overhead.clamped_note": "Readable config estimate ({config}) >= observed floor ({floor}); residual clamped to 0.",
     "overhead.per_project_title": "Per-project leanest startup floor",
     "overhead.project_sessions": "{sessions} sess",
-    "overhead.no_projects": "No per-project session starts observed in this window.",
     "map.title": "3. Config x Usage Map & Explorer",
     "map.subtitle": "Every installed surface plotted by invocation count (X) vs token weight (Y). Click any point or row for its explanation.",
     "map.zone_prune": "Prune / Trim Zone",
@@ -301,7 +298,6 @@ export const DICTIONARIES = {
     "explain.static": "Full / body size",
     "explain.uses": "Uses",
     "explain.load_mode": "Load mode",
-    "explain.scope": "Scope",
     "explain.verdict_healthy": "Healthy active surface",
     "explain.verdict_catalog": "Catalog-only surface",
     "explain.verdict_orphaned": "Orphaned historical usage",
@@ -342,7 +338,6 @@ export const DICTIONARIES = {
     "nav.prompts": "Prompts",
     "nav.sql": "SQL Explorer",
     "nav.optimize": "Optimize",
-    "tab.loading": "Loading view data...",
     "tab.window_note": "Window: {since} to {until}",
     "tab.window_all": "Window: all time",
     "tab.empty": "No data for the current filters. Run analyze or widen the window.",
@@ -360,7 +355,6 @@ export const DICTIONARIES = {
     "trend.prev": "Previous",
     "trend.curr": "Current",
     "trend.sec_totals": "Totals",
-    "trend.sec_kinds": "By event kind",
     "trend.sec_skills": "Skills",
     "trend.sec_surfaces": "Config surfaces",
     "trend.metric_sessions": "Sessions",
@@ -368,7 +362,6 @@ export const DICTIONARIES = {
     "trend.metric_sub_tokens": "Subagent tokens",
     "trend.metric_events": "Events",
     "trend.metric_out_tokens": "Output tokens",
-    "trend.metric_duration": "Duration (s)",
     "trend.col_name": "Name",
     "trend.col_prev": "Previous",
     "trend.col_curr": "Current",
@@ -420,8 +413,6 @@ export const DICTIONARIES = {
     "models.sub": "Subagents",
     "models.unknown": "unknown (no model recorded)",
     "models.col_model": "Model",
-    "models.col_events": "Events",
-    "models.col_runs": "Runs",
     "models.empty": "No model data in this window.",
     "sessions.title": "Sessions",
     "sessions.sort_label": "Sort by",
@@ -514,7 +505,6 @@ export const DICTIONARIES = {
     "optimize.fence_note": "Plan blocks end at the first --- end line: if a file's own content contains that literal line, the block is cut there. Re-check truncated-looking diffs in the terminal.",
     "optimize.apply": "Apply selected ({count})",
     "optimize.apply_none": "Select at least one item to apply.",
-    "optimize.apply_preview": "Preview apply",
     "optimize.apply_running": "Applying...",
     "optimize.confirm_title": "Confirm apply",
     "optimize.confirm_body": "{count} file(s) will be updated. A private backup generation is created first under the backups area, so one click restores everything.",
@@ -647,8 +637,6 @@ export const DICTIONARIES = {
     "boot.exchanging": "起動符号を交換中...",
     "boot.views": "画面を読込中...",
     "boot.finishing": "仕上げ中...",
-    "boot.slow_hint": "長く止まっていますか?",
-    "boot.reload": "この表題を再読込",
     "boot.log_label": "起動の進み具合",
     "boot.log_exchange": "起動符号を交換中...",
     "boot.log_exchanged": "起動符号を受け付けた",
@@ -736,7 +724,6 @@ export const DICTIONARIES = {
     "overhead.clamped_note": "設定推定 ({config}) が観測最小値 ({floor}) 以上のため、残余を 0 に丸めています。",
     "overhead.per_project_title": "プロジェクト別の最小開始コンテキスト",
     "overhead.project_sessions": "{sessions} 回",
-    "overhead.no_projects": "この期間にプロジェクト別の開始コンテキスト記録がありません。",
     "map.title": "3. 設定 × 利用実績マップ & エクスプローラー",
     "map.subtitle": "横軸＝利用回数、縦軸＝トークン重み。点や行をクリックすると、なぜコストがかかるかと次の対策を右側に表示します。",
     "map.zone_prune": "削減・見直しゾーン",
@@ -757,7 +744,6 @@ export const DICTIONARIES = {
     "explain.static": "本体/全体サイズ",
     "explain.uses": "利用回数",
     "explain.load_mode": "ロード方式",
-    "explain.scope": "スコープ",
     "explain.verdict_healthy": "健全に活用中",
     "explain.verdict_catalog": "カタログ専用（非イベント種別）",
     "explain.verdict_orphaned": "過去の利用のみ（孤立）",
@@ -798,7 +784,6 @@ export const DICTIONARIES = {
     "nav.prompts": "プロンプト",
     "nav.sql": "SQL エクスプローラ",
     "nav.optimize": "最適化",
-    "tab.loading": "表示データを取得中...",
     "tab.window_note": "対象期間: {since} から {until}",
     "tab.window_all": "対象期間: 全期間",
     "tab.empty": "現在の条件に一致するデータがありません。analyze を実行するか期間を広げてください。",
@@ -816,7 +801,6 @@ export const DICTIONARIES = {
     "trend.prev": "前",
     "trend.curr": "今",
     "trend.sec_totals": "合計",
-    "trend.sec_kinds": "イベント種別ごと",
     "trend.sec_skills": "スキル",
     "trend.sec_surfaces": "設定項目",
     "trend.metric_sessions": "セッション数",
@@ -824,7 +808,6 @@ export const DICTIONARIES = {
     "trend.metric_sub_tokens": "サブエージェントのトークン",
     "trend.metric_events": "イベント数",
     "trend.metric_out_tokens": "出力トークン",
-    "trend.metric_duration": "所要時間 (秒)",
     "trend.col_name": "名前",
     "trend.col_prev": "前",
     "trend.col_curr": "今",
@@ -876,8 +859,6 @@ export const DICTIONARIES = {
     "models.sub": "サブエージェント",
     "models.unknown": "unknown (モデル記録なし)",
     "models.col_model": "モデル",
-    "models.col_events": "イベント",
-    "models.col_runs": "実行数",
     "models.empty": "この期間のモデル情報はありません。",
     "sessions.title": "セッション",
     "sessions.sort_label": "並び順",
@@ -970,7 +951,6 @@ export const DICTIONARIES = {
     "optimize.fence_note": "プランのブロックは最初の --- end 行で区切られます。ファイル本文自体にその字面が含まれると途中で切断されます。切詰めに見える Diff はターミナル側で再確認してください。",
     "optimize.apply": "選択項目を適用（{count} 件）",
     "optimize.apply_none": "適用する項目を 1 件以上選択してください。",
-    "optimize.apply_preview": "適用をプレビュー",
     "optimize.apply_running": "適用中...",
     "optimize.confirm_title": "適用の確認",
     "optimize.confirm_body": "{count} 件のファイルを更新します。先に backups 配下へプライベートなバックアップ世代を作成するので、ワンクリックで全復元できます。",
@@ -1073,8 +1053,14 @@ export const DICTIONARIES = {
 
 export function t(lang, key, params = {}) {
   const dict = DICTIONARIES[lang] || DICTIONARIES.en;
-  const fallback = DICTIONARIES.en;
-  const template = dict[key] !== undefined ? dict[key] : (fallback[key] !== undefined ? fallback[key] : key);
+  const template = dict[key] !== undefined ? dict[key] : DICTIONARIES.en[key];
+  if (template === undefined) {
+    // A server value without a copy (or a typo'd key) must never paint the
+    // raw key string into the page: warn loudly for development and render
+    // a defined placeholder instead.
+    console.warn(`saniwalens i18n: missing copy for key "${key}"`);
+    return lang === "ja" ? "(表示ラベル未定義)" : "(missing label)";
+  }
   return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (_, name) => {
     const val = params[name];
     return val === undefined || val === null ? "" : String(val);

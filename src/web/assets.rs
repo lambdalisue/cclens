@@ -591,29 +591,49 @@ mod tests {
             // views.js NAV_TABS, workflow.js DEEP_DIVE_TABS + locator
             (
                 "nav.",
-                ["overview", "trend", "friction", "usage", "prompts", "sql", "optimize"]
+                [
+                    "overview", "trend", "friction", "usage", "prompts", "sql", "optimize",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            ),
+            // views.js story-card severities
+            (
+                "health.sev_",
+                ["high", "med", "info"]
                     .iter()
                     .map(|s| s.to_string())
                     .collect(),
             ),
-            // views.js story-card severities
-            ("health.sev_", ["high", "med", "info"].iter().map(|s| s.to_string()).collect()),
             // views_extra.js usage bucket buttons
             (
                 "usage.by_",
-                ["year", "month", "week", "day", "hour"].iter().map(|s| s.to_string()).collect(),
+                ["year", "month", "week", "day", "hour"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
             ),
             // views_extra.js sessions sort buttons
             (
                 "sessions.sort_",
-                ["tokens", "duration", "friction"].iter().map(|s| s.to_string()).collect(),
+                ["tokens", "duration", "friction"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
             ),
             // views_extra.js SQL download buttons
-            ("sql.", ["csv", "json"].iter().map(|s| s.to_string()).collect()),
+            (
+                "sql.",
+                ["csv", "json"].iter().map(|s| s.to_string()).collect(),
+            ),
             // workflow.js deriveWorkflowSteps step ids
             (
                 "workflow.step_",
-                ["prepare", "read", "dig", "optimize"].iter().map(|s| s.to_string()).collect(),
+                ["prepare", "read", "dig", "optimize"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
             ),
         ];
         // prompts.behavior_: every class the server's PromptBehavior can label.
@@ -759,12 +779,8 @@ mod tests {
     fn is_key_prefix(prefix: &str) -> bool {
         let bytes = prefix.as_bytes();
         !prefix.is_empty()
-            && bytes
-                .first()
-                .is_some_and(|b| b.is_ascii_lowercase())
-            && bytes
-                .last()
-                .is_some_and(|b| *b == b'.' || *b == b'_')
+            && bytes.first().is_some_and(|b| b.is_ascii_lowercase())
+            && bytes.last().is_some_and(|b| *b == b'.' || *b == b'_')
             && bytes
                 .iter()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'.' || *b == b'_')
@@ -810,9 +826,9 @@ mod tests {
         segments.len() >= 2
             && segments.iter().all(|segment| {
                 !segment.is_empty()
-                    && segment.bytes().all(|b| {
-                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
-                    })
+                    && segment
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             })
             && literal
                 .bytes()

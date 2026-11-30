@@ -755,7 +755,9 @@ fn wire_header(name: &str, value: &str) -> Option<tiny_http::Header> {
 /// The stderr record for a header that failed [`wire_header`]. A silently
 /// missing security header is invisible from outside, so the drop is named.
 fn dropped_header_message(name: &str) -> String {
-    format!("saniwalens web: dropped invalid response header {name:?} (malformed name or value bytes)")
+    format!(
+        "saniwalens web: dropped invalid response header {name:?} (malformed name or value bytes)"
+    )
 }
 
 fn respond_raw(req: tiny_http::Request, raw: RawResponse) {
@@ -934,10 +936,7 @@ mod tests {
         );
         assert!(head.ends_with("\r\n\r\n"), "head must end cleanly: {head}");
         // Proxies must not buffer the stream away.
-        assert!(
-            head.contains("X-Accel-Buffering: no\r\n"),
-            "head: {head}"
-        );
+        assert!(head.contains("X-Accel-Buffering: no\r\n"), "head: {head}");
 
         let head_10 = sse_head(false);
         assert!(

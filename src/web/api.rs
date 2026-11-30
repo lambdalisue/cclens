@@ -1966,7 +1966,10 @@ mod tests {
         let meta = handle_request_at(&state, &get_req("/api/meta", "", Some(&token)), t0);
         assert_eq!(meta.status, 200);
         let meta_json: serde_json::Value = serde_json::from_slice(&meta.body).unwrap();
-        assert_eq!(meta_json["profiles"], serde_json::json!(["personal", "work"]));
+        assert_eq!(
+            meta_json["profiles"],
+            serde_json::json!(["personal", "work"])
+        );
         // The startup vote stays in meta...
         assert_eq!(meta_json["language"], "ja");
         assert_eq!(meta_json["language_source"], "flag");
@@ -1991,11 +1994,9 @@ mod tests {
 
         // -- Broken file: meta degrades (with a record); config is strict. --
         std::fs::write(&config_path, "not [ valid toml").unwrap();
-        let meta_broken =
-            handle_request_at(&state, &get_req("/api/meta", "", Some(&token)), t0);
+        let meta_broken = handle_request_at(&state, &get_req("/api/meta", "", Some(&token)), t0);
         assert_eq!(
-            meta_broken.status,
-            200,
+            meta_broken.status, 200,
             "the dashboard page must load even with a broken config.toml"
         );
         let meta_broken_json: serde_json::Value =
@@ -2005,8 +2006,7 @@ mod tests {
         let config_broken =
             handle_request_at(&state, &get_req("/api/config", "", Some(&token)), t0);
         assert_eq!(
-            config_broken.status,
-            500,
+            config_broken.status, 500,
             "the editing surface must not pretend a broken file exists"
         );
         let err_json: serde_json::Value = serde_json::from_slice(&config_broken.body).unwrap();

@@ -733,7 +733,13 @@ fn hand_off(tx: &mpsc::SyncSender<Vec<u8>>, unit: Vec<u8>, budget: Duration) -> 
 fn sse_head(chunked: bool) -> String {
     let mut resp = RawResponse::new(200, "text/event-stream", Vec::new());
     apply_security_headers(&mut resp, true);
-    let mut head = format!("HTTP/1.1 200 OK\r\nContent-Type: {}\r\n", resp.content_type);
+    // The status line names the version the client spoke: HTTP/1.1 streams
+    // frame by chunked encoding, HTTP/1.0 streams by connection close.
+    let version = if chunked { "HTTP/1.1" } else { "HTTP/1.0" };
+    let mut head = format!(
+        "{version} 200 OK\r\nContent-Type: {}\r\n",
+        resp.content_type
+    );
     for (name, value) in resp.extra_headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -942,6 +948,12 @@ mod tests {
         assert!(
             !head_10.contains("Transfer-Encoding"),
             "HTTP/1.0 streams close instead of chunking: {head_10}"
+        );
+        // The status line names the version the client spoke: an HTTP/1.0
+        // stream must not answer with an HTTP/1.1 status line.
+        assert!(
+            head_10.starts_with("HTTP/1.0 200 OK\r\n"),
+            "head: {head_10}"
         );
     }
 

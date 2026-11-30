@@ -187,6 +187,38 @@ server would serialize concurrent reads and block during `analyze`.
   registering a subscriber nobody owns, and a concurrent job-start's eviction
   can never land between the claim and the registration to turn a subscribable
   terminal job into a spurious `404`.
+- **Structured failure report (no trip to the terminal)**: A failure the
+  browser only learns as "failed" sends the user to the server's stderr to
+  find out why, so every failure that reaches stderr also reaches the page as
+  a `failure` object — `category` (what went wrong), `action` (what to do
+  next), `retryable`, and a redacted one-line `cause`
+  (`src/web/failure.rs`). Classification is typed, never prose: the error
+  chain's `rusqlite` codes (`DatabaseBusy` / `DatabaseLocked` → `store_busy`,
+  `CannotOpen` → `store_unavailable`, `ReadOnly` / `PermissionDenied` →
+  `permission_denied`), `std::io::ErrorKind` (`PermissionDenied`,
+  `NotFound` → `input_unreadable`), and the plan's structured error codes
+  (`plan_timeout` → `timeout`, `plan_interrupted` → `interrupted`,
+  `plan_over_budget` → `over_budget`, `plan_format` / `plan_truncated_log` /
+  `empty_plan` → `plan_unusable`, `advisor_failed` → `advisor_failed`);
+  anything else is `internal`. One pure table (`recommended_action`) maps a
+  category to its action and retryability, and the browser renders both in
+  the active language. The `error` terminal carries `failure` for analyze
+  and plan jobs alike; the cause is redacted **before** the event enters the
+  registry, because the replay history would otherwise hold the raw text for
+  every late subscriber: the store path and home directory are replaced
+  verbatim (`[store]`, `[home]`) and remaining path shapes masked (`[path]`)
+  by `redact_paths` — the same rule the SQL error scrub uses — then the
+  cause is capped at 300 characters. An analyze cause is the redacted error
+  chain (I/O and SQLite errors carry paths at most); a plan cause is the
+  typed safe message only, because advisor output can carry prompt bodies
+  that no path rule recognizes. Failures outside a job reach the page too:
+  `GET /api/meta` carries `config_error` when `config.toml` could not be
+  read (the best-effort degrade above), and `health` — the most recent
+  server-internal faults (accept errors and listener rebuilds, thread spawn
+  failures, apply temp-file cleanup failures; bounded to 8, redacted on
+  record) — so a degraded server shows a banner rather than only a stderr
+  line. An `Internal` HTTP error keeps its generic message and adds a
+  `failure` with the typed category only (Error Handling below).
 
 ### Error Handling & Response Hygiene
 `src/web/http.rs` defines a dedicated `WebError` enum (implementing `Display` +
@@ -199,7 +231,11 @@ server would serialize concurrent reads and block during `analyze`.
   (`500`).
 - `Internal` logs details to stderr (`saniwalens web: internal error: ...`) and
   returns a generic safe message (`"internal server error"`) to the client so
-  internal OS paths or SQLite diagnostics never leak into HTTP responses.
+  internal OS paths or SQLite diagnostics never leak into HTTP responses. The
+  envelope adds `failure` (structured failure report above) whose category is
+  classified from the typed chain and whose cause stays the generic message:
+  the page learns what kind of failure it was and what to do, never the
+  internals.
 
 ## Command Contract
 
@@ -314,10 +350,43 @@ DNS rebinding) and local argv snooping:
      fragment (`http://127.0.0.1:<port>/#exchange=<hex>`).
    - On page load, the frontend immediately clears `location.hash` via
      `history.replaceState`, calls `POST /api/auth/exchange` once to trade the
-     code for the real session token, and keeps the session token only in JS
-     memory (`X-Saniwalens-Token: <hex>` on every `/api/*` request).
+     code for the real session token, and keeps the session token in JS
+     memory plus that tab's `sessionStorage` (key `saniwalens:session`), sent
+     as `X-Saniwalens-Token: <hex>` on every `/api/*` request — never as a
+     cookie, never in a URL.
    - `--no-open` prints a single-use exchange URL on stderr; tests and manual
      re-opens can also request/pass the token via the same exchange contract.
+   - **Reconnect without the terminal.** A reload drops JS memory, and the
+     launch code expires after 30 s and is single-use, so a memory-only token
+     sent every reloading user back to the terminal for a new URL. Two
+     designs were weighed. A server-side re-issue endpoint would have to hand
+     a fresh credential to a caller that presents none; `Host` / `Origin`
+     checks stop pages of other origins (CSRF, DNS rebinding) but not another
+     local process or user, which forges both headers freely — so any
+     credential-free re-issue collapses the token into "whoever can reach
+     loopback", the very argv-snooping threat the exchange code exists to
+     block. Re-issue is therefore not offered. Tab-scoped `sessionStorage`
+     keeps every boundary: only scripts of the exact origin
+     `http://127.0.0.1:<port>` can read it (a rebinding page runs under the
+     attacker's hostname origin and is still refused by the `Host` check);
+     it is never attached to a request automatically, so the header-token
+     CSRF defense is unchanged; it lives only as long as the tab; and the
+     token dies with the server process, so a stored token is worthless to
+     a restarted server or any later listener on the same port. The residual
+     risk is script running on the dashboard origin, which could read JS
+     memory just the same and which the strict CSP and DOM-text-only
+     rendering (items 6 and 7) close.
+   - **Boot order** (`boot` in `src/web/assets/app.js`): a launch code is
+     exchanged first; when it is rejected (expired or spent) and the tab
+     holds a stored token, the tab resumes with that token. Without a code,
+     a stored token resumes the session through a visible `reconnect` boot
+     phase. Only when the stored token itself is refused (`401`: the server
+     restarted and minted a new token) or the server cannot be reached does
+     the page show the **reconnect screen**, which says which of the two
+     happened, drops the dead token, offers a retry, and keeps the
+     launch-URL paste field — a restarted server holds a secret the browser
+     has never seen, so its new launch URL is the one unavoidable trip to the
+     terminal.
    - Token verification compares fixed-length decoded bytes in **constant time**
      (non-short-circuiting XOR accumulation with `std::hint::black_box`, or
      `subtle`). Missing or invalid tokens return `401 Unauthorized`.
@@ -442,7 +511,13 @@ DNS rebinding) and local argv snooping:
   sessions / events / surfaces summary (`workflow.summary`) until the next
   run starts. The 409 answers (`already_running`, `frozen_mode`,
   `harness_locked`) render as guidance — they name a state, not a failure —
-  404 as a lost-job alert, and completion reloads through the existing
+  404 as a lost-job alert, and an `error` terminal as a `.workflow-failure`
+  block: the category's cause, the recommended action, the redacted detail
+  (`failureCopy` in `src/web/assets/i18n.js`), and a retry — the page
+  explains the failure instead of sending the user to stderr. The terminal
+  route (`workflow.cli_alt`) is a side note, never the main path: a
+  collapsed `<details>` under the empty state, opened only when the in-page
+  analyze is unavailable (`--frozen`). Completion reloads through the existing
   `onReload` route so the screen keeps one data path under the
   async-generation discipline above. The job registry is memory-only on the
   server: a page reload intentionally drops the job, and step 1 falls back to
@@ -450,7 +525,10 @@ DNS rebinding) and local argv snooping:
   nodes in place, so the global render loop stays decoupled from the job.
   Dictionary coverage (`workflow.*` in en/ja) and the module's DOM-security
   invariants are pinned in `src/web/assets.rs`; the live run, frozen guard,
-  and cross-tab locator by `e2e/tests/08-workflow-guide.spec.ts`.
+  and cross-tab locator by `e2e/tests/08-workflow-guide.spec.ts`; the
+  locked-store failure and retry, the reload after the launch code expired,
+  the reconnect screen, and the collapsed terminal note by
+  `e2e/tests/12-terminal-free.spec.ts`.
 - **CLI command quoting (`src/web/assets/views.js`, `src/web/optimize.rs`)**:
   The clipboard is the one route a rendered command takes into the user's
   shell, so every value interpolated into a copyable command must survive a
@@ -526,8 +604,10 @@ body).
   and `projects`. `profiles` and the startup-resolved language are read
   best-effort from the live `config.toml`: a missing file is the normal empty
   case, and a file that cannot be read or parsed degrades to empty profiles
-  after being recorded on stderr — the dashboard page must load without a
-  config file, but never silently.
+  after being recorded on stderr and in `config_error` (a `failure`, omitted
+  when the file is fine) — the dashboard page must load without a config
+  file, but never silently. `health` lists recent server-internal faults
+  (omitted when there are none); the dashboard shows both as banners.
 
 ### Read Endpoints (Slices 1-2 ― Landed)
 - `GET /api/views/doctor?harness=&scope=&last=&since=&until=` (Slice 1):

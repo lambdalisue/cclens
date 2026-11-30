@@ -508,3 +508,74 @@ fn the_progress_digest_renders_through_one_formatter_and_skips_heartbeats_in_the
         "only a non-heartbeat frame's batched tool markers may extend the live tail"
     );
 }
+
+// ---- PBI 2026-12-01-02: terminal-free recovery keeps the auth boundary ----
+
+/// The session token may persist only in the tab's sessionStorage — never
+/// in localStorage (shared across tabs, outlives the tab) or a cookie
+/// (sent automatically, which would reopen CSRF) — and only api.js touches
+/// it.
+#[test]
+fn the_session_token_persists_in_session_storage_only() {
+    for path in [
+        "/assets/api.js",
+        "/assets/app.js",
+        "/assets/views.js",
+        "/assets/views_extra.js",
+        "/assets/workflow.js",
+        "/assets/optimize.js",
+        "/assets/export.js",
+        "/assets/boot.js",
+    ] {
+        let src = asset(path);
+        assert!(
+            !src.contains("localStorage."),
+            "{path} must not use localStorage"
+        );
+        assert!(
+            !src.contains("document.cookie"),
+            "{path} must not use cookies"
+        );
+        if path != "/assets/api.js" {
+            assert!(
+                !src.contains("sessionStorage."),
+                "{path}: only api.js may hold the session token"
+            );
+        }
+    }
+    let api = asset("/assets/api.js");
+    assert_eq!(
+        api.matches("sessionStorage.setItem(").count(),
+        1,
+        "exactly one write path stores the token"
+    );
+    let set = between(&api, "function setSessionToken(token) {", "\n}");
+    assert!(
+        set.contains("sessionStorage.setItem(SESSION_KEY, token)"),
+        "{set}"
+    );
+    // A 401 drops the stored token too, so a dead token is never replayed.
+    let clear = between(&api, "export function clearSessionToken() {", "\n}");
+    assert!(
+        clear.contains("sessionStorage.removeItem(SESSION_KEY)"),
+        "{clear}"
+    );
+}
+
+/// A refused launch code falls back to the tab's stored session before the
+/// auth gate, and a refused stored session lands on the reconnect screen.
+#[test]
+fn boot_resumes_the_stored_session_and_401_opens_the_reconnect_screen() {
+    let app = asset("/assets/app.js");
+    let boot = between(&app, "async function boot() {", "\nboot();");
+    assert!(boot.contains("refused && restoreStoredSession()"), "{boot}");
+    assert!(
+        boot.contains("} else if (restoreStoredSession()) {"),
+        "{boot}"
+    );
+    let handle = between(&app, "function handleError(err) {", "\n}");
+    assert!(
+        handle.contains("state.reconnect = { reason: \"refused\" }"),
+        "{handle}"
+    );
+}

@@ -33,6 +33,7 @@ use crate::core::scope::ScopeFilter;
 use crate::core::subagent::SplitCoverage;
 use crate::session_env::home_dir;
 use crate::store::{OpenMode, SchemaObject, SqlQueryError, Store};
+use crate::web::failure::{Failure, FailureCategory};
 
 use super::WebState;
 use super::http::{RawRequest, RawResponse, WebError};
@@ -70,6 +71,13 @@ pub struct MetaResponse {
     pub session_count: i64,
     pub project_count: i64,
     pub projects: Vec<String>,
+    /// Why `config.toml` could not be read, when the best-effort read
+    /// degraded to empty profiles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<Failure>,
+    /// Recent server-internal faults that belong to no job.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub health: Vec<Failure>,
 }
 
 /// Typed response returned by `GET /api/views/doctor`.
@@ -280,20 +288,26 @@ fn open_store_for_harness(
 /// counterpart is `read_config_response`, which surfaces the same failures
 /// as a 500 because the editing surface must not pretend a broken file
 /// exists.
-fn read_profiles_best_effort(state: &WebState) -> Vec<String> {
+fn read_profiles_best_effort(state: &WebState) -> (Vec<String>, Option<Failure>) {
     let Some(path) = config_path_for(state) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     match crate::adapter::config_file::load(&path) {
         Ok(Some(file)) => {
             let mut names: Vec<String> = file.profiles.into_keys().collect();
             names.sort();
-            names
+            (names, None)
         }
-        Ok(None) => Vec::new(),
+        Ok(None) => (Vec::new(), None),
         Err(err) => {
             eprintln!("{}", broken_config_record(&path, &err));
-            Vec::new()
+            let failure = Failure::new(
+                FailureCategory::ConfigInvalid,
+                &format!("{err:#}"),
+                None,
+                state.home.as_deref().or(home_dir()),
+            );
+            (Vec::new(), Some(failure))
         }
     }
 }
@@ -397,12 +411,13 @@ pub(crate) fn handle_meta(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
         })
         .collect();
 
+    let (profiles, config_error) = read_profiles_best_effort(state);
     RawResponse::json(&MetaResponse {
         harness: harness.label(),
         available_harnesses,
         harness_switchable: state.explicit_db.is_none(),
         capabilities: harness.capabilities(),
-        profiles: read_profiles_best_effort(state),
+        profiles,
         language: state.initial_language.label(),
         language_source: state.language_source.label(),
         frozen: state.frozen,
@@ -412,6 +427,8 @@ pub(crate) fn handle_meta(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
         session_count,
         project_count,
         projects,
+        config_error,
+        health: crate::web::failure::server_faults(),
     })
 }
 
@@ -1019,6 +1036,10 @@ pub(crate) fn handle_analyze(
 
     let jobs = Arc::clone(&state.jobs);
     let analyze = Arc::clone(&state.analyze);
+    let home = state
+        .home
+        .clone()
+        .or_else(|| home_dir().map(str::to_string));
     let worker_job_id = job_id.clone();
     if let Err(err) = std::thread::Builder::new()
         .name(format!("saniwalens-web-analyze-{job_id}"))
@@ -1045,10 +1066,15 @@ pub(crate) fn handle_analyze(
                     ),
                     Err(err) => {
                         eprintln!("saniwalens web: analyze job {worker_job_id} failed: {err:#}");
+                        let failure = crate::web::failure::Failure::from_error(
+                            &err,
+                            Some(&db_path),
+                            home.as_deref(),
+                        );
                         jobs.finish(
                             &worker_job_id,
                             harness,
-                            JobEvent::error(&worker_job_id, harness),
+                            JobEvent::error(&worker_job_id, harness, failure),
                         );
                     }
                 }
@@ -1512,73 +1538,14 @@ fn sanitize_sql_error(raw: &str, store_path: Option<&Path>) -> String {
 
 /// The pure core of [`sanitize_sql_error`] with the home directory injected,
 /// so tests pin the home layer without depending on the process environment.
+/// The rule itself is shared with every failure report the page receives
+/// (`crate::web::failure::redact_paths`).
 fn sanitize_sql_error_with_home(
     raw: &str,
     store_path: Option<&Path>,
     home: Option<&str>,
 ) -> String {
-    if raw.contains("CANTOPEN") || raw.contains("unable to open database") {
-        return "unable to open database".to_string();
-    }
-    // Verbatim layers first, most specific first: the resolved store path,
-    // then the home directory. A verbatim replace survives whitespace inside
-    // the path, which the token heuristic below cannot.
-    let raw = match store_path {
-        Some(path) => raw.replace(&path.display().to_string(), "[store]"),
-        None => raw.to_string(),
-    };
-    let raw = match home {
-        Some(home) if !home.is_empty() => raw.replace(home, "[home]"),
-        _ => raw,
-    };
-    let mut scrubbed: Vec<String> = Vec::new();
-    // Whether the previous token was masked as (part of) a path. A path that
-    // holds whitespace splits into several tokens, and the later ones still
-    // carry a '/' ("Projects/app.db"): masked too. Prose with a slash right
-    // after a path ("read/write") is therefore over-masked — the safe side
-    // of the ambiguity.
-    let mut after_path = false;
-    for tok in raw.split_whitespace() {
-        // The whole token is a path (edge punctuation trimmed first).
-        let unquoted = tok.trim_matches(|c| matches!(c, '\'' | '"' | ',' | ';' | '(' | ')' | ':'));
-        let looks_unix_path = unquoted.starts_with('/') && unquoted.len() > 1;
-        let looks_win_path = unquoted.len() >= 3
-            && unquoted.as_bytes()[0].is_ascii_alphabetic()
-            && unquoted.as_bytes()[1] == b':'
-            && (unquoted.as_bytes()[2] == b'\\' || unquoted.as_bytes()[2] == b'/');
-        if looks_unix_path || looks_win_path || unquoted.contains('\\') {
-            scrubbed.push("[path]".to_string());
-            after_path = true;
-            continue;
-        }
-        // The verbatim home layer fired inside this token; whatever follows
-        // it is a fragment under the home directory, so nothing survives.
-        if tok.starts_with("[home]") {
-            scrubbed.push("[home]".to_string());
-            after_path = true;
-            continue;
-        }
-        // A Windows drive anchored anywhere inside the token cuts from
-        // it (the drive letter is never prose).
-        if let Some(idx) = tok.find('/') {
-            let prose = tok[..idx]
-                .chars()
-                .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
-            if !prose {
-                scrubbed.push(format!("{}[path]", &tok[..idx]));
-                after_path = true;
-                continue;
-            }
-        }
-        if after_path && tok.contains('/') {
-            scrubbed.push("[path]".to_string());
-            continue;
-        }
-        after_path = false;
-        scrubbed.push(tok.to_string());
-    }
-    scrubbed.join(" ")
+    crate::web::failure::redact_paths(raw, store_path, home)
 }
 
 #[cfg(test)]
@@ -2048,6 +2015,18 @@ mod tests {
         let meta_broken_json: serde_json::Value =
             serde_json::from_slice(&meta_broken.body).unwrap();
         assert_eq!(meta_broken_json["profiles"], serde_json::json!([]));
+        // The degrade reaches the page too, not only the server's stderr.
+        assert_eq!(
+            meta_broken_json["config_error"]["category"],
+            "config_invalid"
+        );
+        assert_eq!(meta_broken_json["config_error"]["action"], "fix_config");
+        let cause = meta_broken_json["config_error"]["cause"].as_str().unwrap();
+        assert!(
+            !cause.contains(&dir.display().to_string()),
+            "the config path is redacted: {cause}"
+        );
+        assert!(meta_json.get("config_error").is_none());
 
         let config_broken =
             handle_request_at(&state, &get_req("/api/config", "", Some(&token)), t0);
@@ -2057,6 +2036,12 @@ mod tests {
         );
         let err_json: serde_json::Value = serde_json::from_slice(&config_broken.body).unwrap();
         assert_eq!(err_json["error"]["code"], "internal_error");
+        assert_eq!(err_json["error"]["failure"]["category"], "internal");
+        assert_eq!(err_json["error"]["failure"]["action"], "retry");
+        assert_eq!(
+            err_json["error"]["failure"]["cause"],
+            "internal server error"
+        );
 
         let record = broken_config_record(&config_path, &anyhow::anyhow!("parse failed"));
         assert!(

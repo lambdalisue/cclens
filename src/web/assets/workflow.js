@@ -21,7 +21,7 @@
  */
 
 import { ApiError, postAnalyze } from "/assets/api.js";
-import { formatAnalyzedTime, t } from "/assets/i18n.js";
+import { failureCopy, formatAnalyzedTime, t } from "/assets/i18n.js";
 import { formatProgressDigest, subscribePlanEvents } from "/assets/optimize.js";
 
 const STEP_NUMERALS = ["①", "②", "③", "④"];
@@ -88,7 +88,7 @@ export function deriveWorkflowSteps({ meta, tab, analyzeJob }) {
 
 /* ---- Analyze job slot (one per page) + repaint ---- */
 
-let analyzeJob = null; // { jobId, phase: "running" | "failed", startedAt, digest }
+let analyzeJob = null; // { jobId, phase: "running" | "failed", startedAt, digest, failure }
 let bandNotice = null; // { key, danger } one-line guidance inside step 1
 let lastSummary = null; // the finished run's stats, shown under "Analyzed"
 let elapsedTimer = null;
@@ -231,6 +231,7 @@ async function runAnalyze(state, actions) {
       jobId,
       phase: "failed",
       startedAt: (analyzeJob && analyzeJob.startedAt) || Date.now(),
+      failure: (err instanceof ApiError && err.failure) || null,
     };
     repaint();
   }
@@ -245,14 +246,41 @@ function cliAnalyzeCommand(state) {
     : "saniwalens analyze";
 }
 
-function appendCliAlternative(body, state) {
-  body.append(
-    el(
-      "p",
-      "workflow-cli-alt mono",
-      `${t(state.lang, "workflow.cli_alt")} ${cliAnalyzeCommand(state)}`,
-    ),
+/**
+ * The terminal route as a side note: the page itself carries the whole
+ * workflow, so the command sits collapsed unless the in-page analyze is
+ * unavailable (`open`).
+ */
+function appendCliAlternative(body, state, { open = false } = {}) {
+  const aside = el("details", "workflow-cli-alt");
+  aside.open = open;
+  aside.append(
+    el("summary", "", t(state.lang, "workflow.cli_alt_summary")),
+    el("p", "mono", `${t(state.lang, "workflow.cli_alt")} ${cliAnalyzeCommand(state)}`),
   );
+  body.append(aside);
+}
+
+/** Cause, next step, and redacted detail of a failed run, then the retry. */
+function buildFailure(lang, failure, onRetry) {
+  const box = el("div", "workflow-failure");
+  box.setAttribute("role", "alert");
+  box.append(el("p", "workflow-status workflow-status-failed", t(lang, "workflow.status_failed")));
+  const copy = failureCopy(lang, failure);
+  if (copy) {
+    box.append(el("p", "workflow-failure-cause", copy.cause));
+    box.append(el("p", "workflow-failure-action", copy.action));
+    if (copy.detail) {
+      box.append(
+        el("p", "workflow-failure-detail mono", t(lang, "failure.detail", { cause: copy.detail })),
+      );
+    }
+  }
+  const retry = el("button", "btn-secondary workflow-retry", t(lang, "workflow.retry"));
+  retry.type = "button";
+  retry.addEventListener("click", onRetry);
+  box.append(retry);
+  return box;
 }
 
 function buildPrepareBody(body, step, state, actions) {
@@ -280,13 +308,9 @@ function buildPrepareBody(body, step, state, actions) {
     return;
   }
   if (step.status === "failed") {
-    const line = el("p", "workflow-status workflow-status-failed", t(lang, "workflow.status_failed"));
-    line.setAttribute("role", "alert");
-    body.append(line);
-    const retry = el("button", "btn-secondary workflow-retry", t(lang, "workflow.retry"));
-    retry.type = "button";
-    retry.addEventListener("click", () => runAnalyze(state, actions));
-    body.append(retry);
+    body.append(
+      buildFailure(lang, analyzeJob && analyzeJob.failure, () => runAnalyze(state, actions)),
+    );
     return;
   }
   if (step.status === "empty") {
@@ -325,7 +349,7 @@ function buildPrepareBody(body, step, state, actions) {
     body.append(again);
     if (frozen) {
       body.append(el("p", "workflow-frozen-note", t(lang, "workflow.frozen_reason")));
-      appendCliAlternative(body, state);
+      appendCliAlternative(body, state, { open: true });
     }
     return;
   }
@@ -337,7 +361,7 @@ function buildPrepareBody(body, step, state, actions) {
   body.append(run);
   if (frozen) {
     body.append(el("p", "workflow-frozen-note", t(lang, "workflow.frozen_reason")));
-    appendCliAlternative(body, state);
+    appendCliAlternative(body, state, { open: true });
   }
 }
 

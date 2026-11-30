@@ -2089,6 +2089,104 @@ fn integration_analyze_worker_panic_still_delivers_error_terminal() {
     handle.shutdown();
 }
 
+/// A failed analyze reaches the page as a classified failure with the next
+/// step, and the home directory in the raw error never rides the wire.
+#[test]
+fn integration_analyze_failure_frame_carries_a_redacted_classified_failure() {
+    let dir = ScratchDir::new("saniwalens-web-int", "analyze-failure-frame");
+    let db = dir.join("store.db");
+    seed_synthetic_store(&db);
+    let home = dir.display().to_string();
+    let raw_home = home.clone();
+    let hook: AnalyzeHook = Arc::new(move |_, _, _, _| -> Result<AnalyzeStats, anyhow::Error> {
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "synthetic missing");
+        Err(anyhow::Error::new(missing).context(format!(
+            "read transcripts under {raw_home}/projects/synth-alpha"
+        )))
+    });
+    let config = synthetic_config_with_analyze(&dir, Some(db), false, hook);
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let accepted = post_analyze(addr, &token, b"{}");
+    assert_eq!(accepted.status, 202);
+    let job_id = accepted.json()["job_id"].as_str().unwrap().to_string();
+
+    let mut sse = open_sse(addr, &token, &job_id);
+    let chunks = read_sse_chunks(&mut sse);
+    let last = String::from_utf8_lossy(&chunks[chunks.len() - 1]).to_string();
+    assert!(last.contains("event: error"), "{last}");
+    let data_line = last
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .expect("data line");
+    let data: serde_json::Value = serde_json::from_str(data_line).unwrap();
+    assert_eq!(data["failure"]["category"], "input_unreadable", "{data}");
+    assert_eq!(data["failure"]["action"], "check_inputs", "{data}");
+    assert_eq!(data["failure"]["retryable"], true, "{data}");
+    let cause = data["failure"]["cause"].as_str().unwrap();
+    assert!(cause.contains("[home]"), "{cause}");
+    assert!(cause.contains("synthetic missing"), "{cause}");
+    assert!(
+        !last.contains(&home),
+        "the home path must not ride the wire: {last}"
+    );
+
+    handle.shutdown();
+}
+
+/// A store another process holds a write lock on classifies as `store_busy`
+/// from the real SQLite error the store open returns, not from its wording.
+#[test]
+fn integration_a_locked_store_fails_analyze_as_store_busy() {
+    let dir = ScratchDir::new("saniwalens-web-int", "analyze-store-busy");
+    let db = dir.join("store.db");
+    seed_synthetic_store(&db);
+    // The run opens the store only once the lock is held: the accept path
+    // reads the store too, and must not be the one that waits out the lock.
+    let (locked_tx, locked_rx) = mpsc::channel::<()>();
+    let locked_rx = std::sync::Mutex::new(locked_rx);
+    let hook: AnalyzeHook = Arc::new(move |_, _, db: &Path, _| {
+        let _ = locked_rx
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10));
+        Store::open(db, OpenMode::ReadWrite)?;
+        Ok(AnalyzeStats {
+            sessions: 0,
+            skipped: 0,
+            spans_total: 0,
+            surface_count: 0,
+            denials: 0,
+        })
+    });
+    let config = synthetic_config_with_analyze(&dir, Some(db.clone()), false, hook);
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let accepted = post_analyze(addr, &token, b"{}");
+    assert_eq!(accepted.status, 202);
+    let job_id = accepted.json()["job_id"].as_str().unwrap().to_string();
+    let holder = rusqlite::Connection::open(&db).unwrap();
+    holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    locked_tx.send(()).unwrap();
+    let mut sse = open_sse(addr, &token, &job_id);
+    let chunks = read_sse_chunks(&mut sse);
+    let last = String::from_utf8_lossy(&chunks[chunks.len() - 1]).to_string();
+    holder.execute_batch("COMMIT;").unwrap();
+
+    assert!(last.contains("event: error"), "{last}");
+    assert!(last.contains("\"category\":\"store_busy\""), "{last}");
+    assert!(last.contains("\"action\":\"wait_and_retry\""), "{last}");
+    assert!(!last.contains(&db.display().to_string()), "{last}");
+
+    handle.shutdown();
+}
+
 /// While one job runs, 32 other jobs complete and push it past the history
 /// cap. The running job's record must survive the churn and its terminal
 /// event must still reach a subscriber that joined before it.

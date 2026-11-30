@@ -14,6 +14,7 @@ use anyhow::Result;
 
 use crate::adapter::harness::{AnalyzeStats, Harness};
 use crate::core::progress::{DigestFrame, ProgressSink, Stage};
+use crate::web::failure::{Failure, FailureCategory};
 
 /// How a background `analyze` run is executed: the harness, the optional
 /// projects/input dir snapshot, the store path, and the sink the run reports
@@ -128,6 +129,9 @@ pub enum JobEvent {
         /// omitted from the frame, keeping the analyze error shape unchanged.
         #[serde(skip_serializing_if = "Option::is_none")]
         stats: Option<crate::web::optimize::PlanRunStats>,
+        /// Category, next step, and the cause, redacted before the event is
+        /// recorded (`crate::web::failure`).
+        failure: Failure,
     },
     /// One digest frame of a running job (`core::progress::Digest`): the
     /// stage, its counts, the time spent in it, and whether the frame is a
@@ -189,17 +193,17 @@ impl JobEvent {
         }
     }
 
-    /// The worker failed: details go to server stderr, the stream carries a
-    /// safe code only (store paths and SQLite diagnostics never reach the
-    /// browser).
-    pub fn error(job_id: &str, harness: Harness) -> Self {
+    /// The worker failed: the full chain goes to server stderr, the stream
+    /// carries the classified, already-redacted `failure`.
+    pub fn error(job_id: &str, harness: Harness, failure: Failure) -> Self {
         Self::Error {
             job_id: job_id.to_string(),
             harness: harness.label().to_string(),
             kind: JobKind::Analyze,
             code: "analyze_failed",
-            message: "analyze failed; see the server stderr log for details".to_string(),
+            message: "analyze failed".to_string(),
             stats: None,
+            failure,
         }
     }
 
@@ -213,6 +217,14 @@ impl JobEvent {
         message: String,
         stats: Option<crate::web::optimize::PlanRunStats>,
     ) -> Self {
+        // The cause is the typed safe message, never the raw error: advisor
+        // output can carry prompt bodies that no path rule recognizes.
+        let failure = Failure::new(
+            crate::web::failure::classify_plan_code(code),
+            &message,
+            None,
+            crate::session_env::home_dir(),
+        );
         Self::Error {
             job_id: job_id.to_string(),
             harness: harness.label().to_string(),
@@ -220,6 +232,7 @@ impl JobEvent {
             code,
             message,
             stats,
+            failure,
         }
     }
 
@@ -515,7 +528,16 @@ impl JobManager {
                 "saniwalens web: job {job_id} worker panicked; delivering the safe error terminal"
             );
             let fallback = match kind {
-                JobKind::Analyze => JobEvent::error(job_id, harness),
+                JobKind::Analyze => JobEvent::error(
+                    job_id,
+                    harness,
+                    Failure::new(
+                        FailureCategory::Internal,
+                        "the analyze worker stopped unexpectedly",
+                        None,
+                        None,
+                    ),
+                ),
                 JobKind::Plan => JobEvent::plan_error(
                     job_id,
                     harness,
@@ -658,6 +680,10 @@ impl Drop for SsePermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn internal_failure() -> Failure {
+        Failure::new(FailureCategory::Internal, "synthetic", None, None)
+    }
     use crate::core::progress::ProgressUpdate;
 
     fn manager() -> Arc<JobManager> {
@@ -945,7 +971,7 @@ mod tests {
         jobs.finish(
             "job-1",
             Harness::Opencode,
-            JobEvent::error("job-1", Harness::Opencode),
+            JobEvent::error("job-1", Harness::Opencode, internal_failure()),
         );
         jobs.push_event(
             "job-1",
@@ -969,7 +995,7 @@ mod tests {
         jobs.finish(
             "no-such-job",
             Harness::Claude,
-            JobEvent::error("no-such-job", Harness::Claude),
+            JobEvent::error("no-such-job", Harness::Claude, internal_failure()),
         );
     }
 
@@ -1229,7 +1255,7 @@ mod tests {
         let text = plan_done.sse_text();
         assert!(text.contains("\"kind\":\"plan\""), "{text}");
         assert!(text.contains("\"sessions\":0"), "{text}");
-        let err = JobEvent::error("abc", Harness::Claude);
+        let err = JobEvent::error("abc", Harness::Claude, internal_failure());
         assert!(err.sse_text().contains("\"kind\":\"analyze\""), "{err:?}");
         let plan_err = JobEvent::plan_error(
             "abc",
@@ -1242,5 +1268,67 @@ mod tests {
             plan_err.sse_text().contains("\"kind\":\"plan\""),
             "{plan_err:?}"
         );
+    }
+
+    #[test]
+    fn an_analyze_error_terminal_carries_the_classified_failure() {
+        let failure = crate::web::failure::Failure::new(
+            crate::web::failure::FailureCategory::StoreBusy,
+            "open store: database is locked",
+            None,
+            None,
+        );
+        let event = JobEvent::error("abc", Harness::Claude, failure);
+        let data: serde_json::Value = serde_json::to_value(&event).unwrap();
+        assert_eq!(data["status"], "error");
+        assert_eq!(data["code"], "analyze_failed");
+        assert_eq!(data["failure"]["category"], "store_busy");
+        assert_eq!(data["failure"]["action"], "wait_and_retry");
+        assert_eq!(data["failure"]["retryable"], true);
+        assert_eq!(data["failure"]["cause"], "open store: database is locked");
+    }
+
+    #[test]
+    fn a_plan_error_terminal_derives_its_failure_from_the_code() {
+        let event = JobEvent::plan_error(
+            "abc",
+            Harness::Claude,
+            "plan_timeout",
+            "the advisor did not finish before the timeout".to_string(),
+            None,
+        );
+        let data: serde_json::Value = serde_json::to_value(&event).unwrap();
+        assert_eq!(data["failure"]["category"], "timeout");
+        assert_eq!(data["failure"]["action"], "retry");
+        assert_eq!(
+            data["failure"]["cause"],
+            "the advisor did not finish before the timeout"
+        );
+    }
+
+    #[test]
+    fn the_replay_history_holds_the_redacted_cause_only() {
+        // Redaction happens before the event is recorded: a late subscriber
+        // replays history, so a display-side scrub would come too late.
+        let manager = Arc::new(JobManager::new());
+        assert!(manager.try_start("job-r", Harness::Claude));
+        let failure = crate::web::failure::Failure::new(
+            crate::web::failure::FailureCategory::InputUnreadable,
+            "read /home/synth-user/projects/a.jsonl: not found",
+            None,
+            Some("/home/synth-user"),
+        );
+        manager.finish(
+            "job-r",
+            Harness::Claude,
+            JobEvent::error("job-r", Harness::Claude, failure),
+        );
+        let Ok((history, _rx, _permit)) = manager.subscribe_sse("job-r") else {
+            panic!("subscribe failed");
+        };
+        let replayed: Vec<String> = history.iter().map(JobEvent::sse_text).collect();
+        let joined = replayed.join("");
+        assert!(joined.contains("[home]"), "{joined}");
+        assert!(!joined.contains("synth-user"), "{joined}");
     }
 }

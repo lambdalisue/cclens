@@ -19,6 +19,7 @@ use crate::session_env::{EnvRoots, LanguageSource, SessionEnv};
 pub mod api;
 pub mod assets;
 pub mod auth;
+pub mod failure;
 pub mod http;
 pub mod jobs;
 pub mod optimize;

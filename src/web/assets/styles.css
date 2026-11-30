@@ -1393,6 +1393,28 @@ body {
   word-break: break-all;
 }
 
+.workflow-cli-alt summary {
+  cursor: pointer;
+}
+
+.workflow-cli-alt p {
+  margin: 0.2rem 0 0;
+}
+
+.workflow-failure p {
+  margin: 0 0 0.3rem;
+}
+
+.workflow-failure-action {
+  font-size: 0.85rem;
+}
+
+.workflow-failure-detail {
+  font-size: 0.76rem;
+  color: var(--ink-subtle);
+  word-break: break-all;
+}
+
 .workflow-notice {
   font-size: 0.78rem;
   border-radius: var(--radius-sm);

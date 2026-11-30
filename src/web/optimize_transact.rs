@@ -316,13 +316,12 @@ impl Drop for TempFile {
             && let Err(err) = fs::remove_file(&path)
             && err.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!(
-                "{}",
-                Style::stderr().warn(&format!(
-                    "warning: could not remove apply temp file {} ({err})",
-                    path.display()
-                ))
+            let message = format!(
+                "warning: could not remove apply temp file {} ({err})",
+                path.display()
             );
+            eprintln!("{}", Style::stderr().warn(&message));
+            crate::web::failure::record_server_fault(&message);
         }
     }
 }

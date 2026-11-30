@@ -32,7 +32,7 @@ async function parseJsonSafe(res) {
 
 function throwApiError(res, payload) {
   const errObj = payload && payload.error ? payload.error : {};
-  throw new ApiError(res.status, errObj.code, errObj.message);
+  throw new ApiError(res.status, errObj.code, errObj.message, null, errObj.failure);
 }
 
 /* ---- API client (token header only, never the query string) ---- */
@@ -211,6 +211,7 @@ export async function subscribePlanEvents(jobId, { signal, onEvent }) {
           frame.data && frame.data.code,
           detail,
           frame.data && frame.data.stats,
+          frame.data && frame.data.failure,
         );
       }
     }

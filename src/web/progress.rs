@@ -106,7 +106,9 @@ impl ProgressPump {
             Err(err) => {
                 // Updates still flow without the ticker; only the heartbeat
                 // and the flush of a folded tail are lost.
-                eprintln!("saniwalens web: progress heartbeat thread failed to start: {err}");
+                crate::web::failure::report_server_fault(&format!(
+                    "saniwalens web: progress heartbeat thread failed to start: {err}"
+                ));
                 None
             }
         };

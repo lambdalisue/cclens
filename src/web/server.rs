@@ -19,6 +19,7 @@ use crate::adapter::harness::{AnalyzeStats, Harness};
 use crate::core::optimize::AdvisorLanguage;
 use crate::session::Session;
 use crate::session_env::{EnvRoots, LanguageSource, SessionEnv, home_dir};
+use crate::web::failure::report_server_fault;
 
 use super::http::{
     MAX_BODY_BYTES, Method, RawRequest, RawResponse, WebError, apply_security_headers,
@@ -267,13 +268,17 @@ fn accept_loop(
                 // Record the error content and rebuild on the same loopback
                 // address: temporary failures (ECONNABORTED, EMFILE) then
                 // delay acceptance instead of silently ending it.
-                eprintln!("saniwalens web: accept error: {err}; rebuilding listener");
+                report_server_fault(&format!(
+                    "saniwalens web: accept error: {err}; rebuilding listener"
+                ));
                 drop(server);
                 thread::sleep(ACCEPT_POLL_INTERVAL);
                 match bind_server(SocketAddrV4::new(Ipv4Addr::LOCALHOST, addr.port())) {
                     Ok((rebuilt, _)) => server = rebuilt,
                     Err(rebuild) => {
-                        eprintln!("saniwalens web: listener rebuild failed: {rebuild:#}; stopping");
+                        report_server_fault(&format!(
+                            "saniwalens web: listener rebuild failed: {rebuild:#}; stopping"
+                        ));
                         shutdown.store(true, Ordering::Release);
                         break;
                     }
@@ -412,7 +417,9 @@ fn read_body_with_deadline(req: tiny_http::Request, deadline: Duration) -> BodyO
             // failed closure is dropped with the request inside, tiny_http
             // answers it with its built-in 500, and the worker is freed
             // exactly like a deadline hit.
-            eprintln!("saniwalens web: failed to spawn body reader thread: {err}");
+            report_server_fault(&format!(
+                "saniwalens web: failed to spawn body reader thread: {err}"
+            ));
             BodyOutcome::TimedOut
         }
     }
@@ -567,7 +574,9 @@ fn handle_sse_request(
             // The request moved into the failed spawn; nothing left to answer
             // with. Thread spawn failure means the process is out of resources,
             // so logging is the honest remainder.
-            eprintln!("saniwalens web: failed to spawn SSE stream thread: {err}");
+            report_server_fault(&format!(
+                "saniwalens web: failed to spawn SSE stream thread: {err}"
+            ));
         }
     }
 }
@@ -674,7 +683,7 @@ fn stream_sse(
     if spawned_writer.is_err() {
         // Thread spawn failure means the process is out of resources; there
         // is no usable writer to answer with.
-        eprintln!("saniwalens web: failed to spawn SSE writer thread");
+        report_server_fault("saniwalens web: failed to spawn SSE writer thread");
         return;
     }
     if !hand_off(&unit_tx, head.into_bytes(), write_budget) {
@@ -771,12 +780,12 @@ fn respond_raw(req: tiny_http::Request, raw: RawResponse) {
         .with_status_code(tiny_http::StatusCode(raw.status));
     match wire_header("Content-Type", raw.content_type) {
         Some(hdr) => response.add_header(hdr),
-        None => eprintln!("{}", dropped_header_message("Content-Type")),
+        None => report_server_fault(&dropped_header_message("Content-Type")),
     }
     for (name, value) in raw.extra_headers {
         match wire_header(name, value.as_str()) {
             Some(hdr) => response.add_header(hdr),
-            None => eprintln!("{}", dropped_header_message(name)),
+            None => report_server_fault(&dropped_header_message(name)),
         }
     }
     let _ = req.respond(response);

@@ -24,11 +24,12 @@ import {
   hasSessionToken,
   parseExchangeInput,
   postCleanup,
+  restoreStoredSession,
   runSqlQuery,
   saveConfig,
 } from "/assets/api.js";
 import { buildCsv, buildHtmlSnapshot, buildJson, downloadText, snapshotFileName } from "/assets/export.js";
-import { t } from "/assets/i18n.js";
+import { failureCopy, t } from "/assets/i18n.js";
 import {
   fetchPlanResult,
   postApply,
@@ -79,6 +80,8 @@ const state = {
   bootFailed: false,
   errorMsg: null,
   authError: null,
+  // `{ reason: "refused" | "unreachable" }` while the reconnect screen shows.
+  reconnect: null,
   selectedKey: null,
   explorerTab: "waste",
   filter: {
@@ -157,8 +160,14 @@ export function isCurrentPlanJob(plan, jobId) {
 }
 
 function apiDetail(err) {
-  if (err && err.message) return err.message;
-  return String(err);
+  const base = err && err.message ? err.message : String(err);
+  const copy = err instanceof ApiError ? failureCopy(state.lang, err.failure) : null;
+  return copy ? `${base} — ${copy.action}` : base;
+}
+
+/** A `fetch` that never reached the server (stopped, restarted, offline). */
+function isUnreachable(err) {
+  return err instanceof TypeError && /fetch|network|load failed/i.test(err.message || "");
 }
 
 /// One tail line for the boot banner: what just happened and how long since
@@ -323,11 +332,13 @@ function inferBrowserLanguage() {
 
 function rerender() {
   document.documentElement.lang = state.lang;
-  if (!hasSessionToken()) {
+  if (state.reconnect || !hasSessionToken()) {
     renderAuthGate(root, {
       lang: state.lang,
       errorMsg: state.authError,
       onSubmitCode: handleManualAuth,
+      reconnect: state.reconnect,
+      onRetryConnection: () => window.location.reload(),
     });
     return;
   }
@@ -344,6 +355,7 @@ async function handleManualAuth(rawInput) {
   try {
     await exchangeCode(code);
     state.authError = null;
+    state.reconnect = null;
     await initializeSession();
   } catch (err) {
     state.authError =
@@ -600,7 +612,14 @@ async function runSql(text) {
 function handleError(err) {
   state.loading = false;
   if (err instanceof ApiError && err.status === 401) {
-    state.authError = t(state.lang, "auth.rejected");
+    // The token was dropped with the 401: a server that refuses a token it
+    // once issued has restarted, which the reconnect screen explains.
+    state.reconnect = { reason: "refused" };
+    rerender();
+    return;
+  }
+  if (isUnreachable(err)) {
+    state.reconnect = { reason: "unreachable" };
     rerender();
     return;
   }
@@ -1365,6 +1384,12 @@ document.addEventListener("keydown", (ev) => {
   }
 });
 
+/**
+ * A launch code first; a code the server refuses (expired after 30 s, or
+ * already spent) falls back to this tab's stored session, and so does a load
+ * with no code at all. Only a refused or unreachable stored session ends on
+ * the reconnect screen (docs/specs/web.md, boot order).
+ */
 async function boot() {
   state.bootStart = performance.now();
   const code = extractAndScrubExchangeCode();
@@ -1376,22 +1401,32 @@ async function boot() {
       await exchangeCode(code);
       bootLog("boot.log_exchanged");
       state.bootPhase = "views";
-      rerender();
-      await initializeSession();
-      bootLog("boot.log_done", {
-        seconds: ((performance.now() - state.bootStart) / 1000).toFixed(1),
-      });
-      state.bootPhase = null;
-      rerender();
-      return;
     } catch (err) {
-      state.bootPhase = null;
-      state.authError =
-        err instanceof ApiError && err.status === 401
-          ? t(state.lang, "auth.rejected")
-          : err.message;
+      const refused = err instanceof ApiError && err.status === 401;
+      if (!(refused && restoreStoredSession())) {
+        state.bootPhase = null;
+        state.authError = refused ? t(state.lang, "auth.rejected") : err.message;
+        rerender();
+        return;
+      }
+      bootLog("boot.log_code_spent");
+      state.bootPhase = "reconnect";
     }
+  } else if (restoreStoredSession()) {
+    bootLog("boot.log_resume");
+    state.bootPhase = "reconnect";
+  } else {
+    rerender();
+    return;
   }
+  rerender();
+  await initializeSession();
+  if (!state.reconnect && !state.errorMsg) {
+    bootLog("boot.log_done", {
+      seconds: ((performance.now() - state.bootStart) / 1000).toFixed(1),
+    });
+  }
+  state.bootPhase = null;
   rerender();
 }
 

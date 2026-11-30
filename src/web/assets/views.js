@@ -9,6 +9,7 @@ import { renderConfigUsageMap, renderOverheadChart } from "/assets/charts.js";
 import { renderExtraTab } from "/assets/views_extra.js";
 import { renderWorkflowBand, renderWorkflowLocator } from "/assets/workflow.js";
 import {
+  failureCopy,
   formatAnalyzedTime,
   formatTokens,
   glossaryEntry,
@@ -187,14 +188,33 @@ function makeCliBox(cmd, lang) {
 
 /* ---- Auth Gate View ---- */
 
-export function renderAuthGate(root, { lang, errorMsg, onSubmitCode }) {
+export function renderAuthGate(root, { lang, errorMsg, onSubmitCode, reconnect, onRetryConnection }) {
   closeGlossaryPopover();
   root.replaceChildren();
 
-  const card = el("div", "auth-card");
-  const title = el("h1", "section-title", t(lang, "auth.title"));
-  const body = el("p", "section-desc", t(lang, "auth.body"));
-  const hint = el("p", "section-desc", t(lang, "auth.hint"));
+  // The reconnect screen is the auth gate plus the reason the session was
+  // lost: a restarted server (refused token) or a stopped one (unreachable).
+  const unreachable = Boolean(reconnect) && reconnect.reason === "unreachable";
+  const card = el("div", reconnect ? "auth-card reconnect-card" : "auth-card");
+  const title = el(
+    "h1",
+    "section-title",
+    t(lang, reconnect ? "reconnect.title" : "auth.title"),
+  );
+  const body = el(
+    "p",
+    "section-desc",
+    reconnect
+      ? t(lang, unreachable ? "reconnect.unreachable" : "reconnect.refused")
+      : t(lang, "auth.body"),
+  );
+  const hint = el(
+    "p",
+    "section-desc",
+    reconnect
+      ? t(lang, unreachable ? "reconnect.unreachable_next" : "reconnect.refused_next")
+      : t(lang, "auth.hint"),
+  );
   hint.style.marginTop = "0.6rem";
 
   const form = el("form", "auth-form");
@@ -213,6 +233,13 @@ export function renderAuthGate(root, { lang, errorMsg, onSubmitCode }) {
   });
 
   card.append(title, body, hint);
+  if (unreachable && onRetryConnection) {
+    const retry = el("button", "btn-secondary reconnect-retry", t(lang, "reconnect.retry"));
+    retry.type = "button";
+    retry.style.marginTop = "0.6rem";
+    retry.addEventListener("click", () => onRetryConnection());
+    card.append(retry);
+  }
   if (errorMsg) {
     const err = el("div", "banner banner-danger");
     err.style.marginTop = "0.75rem";
@@ -845,6 +872,8 @@ export function renderDashboard(root, state, actions) {
     bar.setAttribute("role", "status");
     if (state.bootPhase === "exchange") {
       bar.append(el("div", "boot-phase", t(lang, "boot.exchanging")));
+    } else if (state.bootPhase === "reconnect") {
+      bar.append(el("div", "boot-phase", t(lang, "boot.reconnecting")));
     } else if (state.bootPhase === "views") {
       bar.append(el("div", "boot-phase", t(lang, "boot.views")));
     } else if (state.bootPhase === "finishing") {
@@ -876,6 +905,34 @@ export function renderDashboard(root, state, actions) {
       err.append(retry);
     }
     main.append(err);
+  }
+
+  // Failures outside any job: a config.toml the server could not read, and
+  // server-internal faults that would otherwise sit on stderr only.
+  if (meta && meta.config_error) {
+    const copy = failureCopy(lang, meta.config_error);
+    const b = el("div", "banner banner-warn config-error-banner");
+    b.setAttribute("role", "status");
+    b.append(
+      el("span", "", t(lang, "failure.config_banner", { cause: meta.config_error.cause || "" })),
+      el("span", "", ` ${copy ? copy.action : ""}`),
+    );
+    main.append(b);
+  }
+  if (meta && Array.isArray(meta.health) && meta.health.length > 0) {
+    const latest = meta.health[meta.health.length - 1];
+    const copy = failureCopy(lang, latest);
+    const b = el("div", "banner banner-warn server-health-banner");
+    b.setAttribute("role", "status");
+    b.append(
+      el(
+        "span",
+        "",
+        t(lang, "failure.health_banner", { count: meta.health.length, cause: latest.cause || "" }),
+      ),
+      el("span", "", ` ${copy ? copy.action : ""}`),
+    );
+    main.append(b);
   }
 
   // Degraded evidence banners from /api/views/waste

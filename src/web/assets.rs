@@ -667,6 +667,34 @@ mod tests {
                 .map(|harness| harness.label().to_string())
                 .collect(),
         ));
+        // failure.category_ / failure.action_: every value a failure object
+        // can carry (i18n.js failureCopy), from the serialized enums.
+        families.push((
+            "failure.category_",
+            crate::web::failure::FailureCategory::ALL
+                .iter()
+                .map(|v| {
+                    serde_json::to_value(v)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect(),
+        ));
+        families.push((
+            "failure.action_",
+            crate::web::failure::FailureAction::ALL
+                .iter()
+                .map(|v| {
+                    serde_json::to_value(v)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect(),
+        ));
         // trend.dir_: the Direction wire values the template interpolates.
         // `unavailable` never reaches the template — export.js special-cases
         // it to the literal `trend.dir_na`, which the literal scan covers.

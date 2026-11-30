@@ -127,8 +127,9 @@ impl WebError {
         }
     }
 
-    /// Render the error into a safe JSON response, logging `Internal` details
-    /// to stderr only so internal paths and SQLite errors never leak over HTTP.
+    /// Render the error into a safe JSON response. `Internal` logs the full
+    /// chain to stderr and gives the page only a generic message plus the
+    /// classified failure, so internal paths and SQLite errors never leak.
     pub fn into_response(self) -> RawResponse {
         #[derive(serde::Serialize)]
         struct ErrorEnvelope<'a> {
@@ -138,10 +139,23 @@ impl WebError {
         struct ErrorBody<'a> {
             code: &'a str,
             message: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            failure: Option<crate::web::failure::Failure>,
         }
 
         let status = self.status_code();
         let code = self.error_code();
+        let failure = match &self {
+            // Only the typed category crosses: a request handler's chain can
+            // carry SQLite internals the response contract keeps off the wire.
+            Self::Internal(err) => Some(crate::web::failure::Failure::new(
+                crate::web::failure::classify_error(err),
+                "internal server error",
+                None,
+                None,
+            )),
+            _ => None,
+        };
         let message: String = match &self {
             Self::BadRequest { message, .. }
             | Self::ResourceNotFound { message, .. }
@@ -163,6 +177,7 @@ impl WebError {
             error: ErrorBody {
                 code,
                 message: &message,
+                failure,
             },
         })
         .unwrap_or_else(|_| {

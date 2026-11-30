@@ -244,11 +244,17 @@ function cliBox(cmd, lang) {
   btn.addEventListener("click", async (ev) => {
     ev.stopPropagation();
     const ok = await copyText(cmd);
-    btn.textContent = ok ? t(lang, "health.copied") : cmd;
-    showToast(t(lang, "health.copy_toast"));
-    setTimeout(() => {
-      btn.textContent = copyLabel;
-    }, 1500);
+    if (ok) {
+      btn.textContent = t(lang, "health.copied");
+      showToast(t(lang, "health.copy_toast"));
+      setTimeout(() => {
+        btn.textContent = copyLabel;
+      }, 1500);
+    } else {
+      // Same failure guidance as views.js copyCommand: show the command
+      // itself so it can be copied by hand; never a success toast.
+      showToast(cmd);
+    }
   });
   box.append(code, btn);
   return box;

@@ -24,8 +24,12 @@ impl SessionToken {
         Ok(Self(bytes))
     }
 
-    /// Construct a token from raw 32 bytes (used by tests and internal helpers).
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+    /// Construct a token from raw 32 bytes, for tests only: the public
+    /// construction path is [`SessionToken::generate`], so nothing outside
+    /// the test builds — and nothing outside the crate at all — can mint a
+    /// token from chosen bytes.
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 

@@ -31,7 +31,7 @@ Scenario: 画面上の表示は変わらない
 - [x] エクスポート経路の project 文字列が、パス/ユーザ名を含まない形に整えられる(マスクまたはスラッグ化)(純粋関数 `shareableProjectName` を export.js に 1 箇所定義し、4 つの emit 箇所(waste/failures/episodes/sessions)に適用。契約テスト+node 挙動検証で固定)
 - [x] `REDACTIONS` にパス系の規則が加わる、または project 専用の整え関数が `redact` と同じ呼び出し点で走る(project 専用整え関数を採用。esc パイプライン(redact → esc)の直前の値段に適用されるため、redact と同じ呼び出し点で走る)
 - [x] `redact` の `secrets` 引数を唯一の呼び出しが渡す、または引数が削除される(死んだ設計の解消)(引数を削除。buildHtmlSnapshot の `secrets` オプションも削除し、契約テストで export.js から `secrets` が消えたことを固定)
-- [ ] 上記を e2e で固定(エクスポート→HTML 解析→ホームパス不在)(本変更は e2e(Playwright) の担当範囲外のため未追加。UI ロジックは tests/web_asset_contracts.rs の契約テストと node による挙動検証で固定済み。e2e は後続で追加すること)
+- [x] 上記を e2e で固定(エクスポート→HTML 解析→ホームパス不在)(e2e/tests/10-export-redaction.spec.ts「exported snapshot carries no home hierarchy, folded slug, or credentials」が緑。隔離 HOME のパス文字列と合成ホームスラッグ(-Users-shared-…)がエクスポート HTML に現れず、最終セグメント(synth-*)は残ることを確認)
 - [x] `docs/specs/web.md` の export 節に、共有形の規約を追記(Shareable project names 節を追加)
 
 ## テスト戦略(t_wadaスタイル)
@@ -84,7 +84,7 @@ grep -n "project:" src/web/assets/export.js | head
 
 ## Definition of Done
 - [x] 全 BDD シナリオが自動テストとして実装されパスする(パスの最終セグメント化/ホームスラッグの接頭辞除去/既に共有形の値の素通し/死んだ secrets 引数の削除を、tests/web_asset_contracts.rs と node 挙動検証で固定)
-- [ ] エクスポートの e2e が緑(パス不在の検証を含む)(本変更は e2e(Playwright) の担当範囲外のため未追加・未実行。契約テスト+node 検証が緑、cargo test 全体も緑)
+- [x] エクスポートの e2e が緑(パス不在の検証を含む)(e2e/tests/10-export-redaction.spec.ts が緑。sessions/failures 由来の project 行で emit 箇所を通し、ホームパス不在に加えて既存の秘匿(exchange コード不在)も確認)
 - [ ] コードレビュー完了(GitHub PR approve)
 - [x] リファクタリング完了(グリーン後)(整え規約を 3 つの定数正規表現に列挙し、emit 箇所は 1 行の関数呼び出しに集約)
 - [x] `docs/specs/web.md` 更新済み

@@ -528,8 +528,9 @@ enum PlanError {
     /// The advisor's final message carried readable text but no change
     /// block — a format problem, stated as one, never as a byte count.
     NoChangeBlocks,
-    /// The raw run log was cut at the plan read cap before the plan text
-    /// arrived: the failure says the cut instead of guessing "no text".
+    /// The raw run log exceeded the plan read cap and no plan text arrived
+    /// within the kept tail: the failure says the cut instead of guessing
+    /// "no text".
     LogTruncated,
     /// The server shut the plan run down: an interruption, never a deadline.
     Interrupted,
@@ -660,22 +661,37 @@ impl std::fmt::Display for PlanError {
 
 impl std::error::Error for PlanError {}
 
-/// Read at most `cap` bytes of `path`, cut at a character boundary. A twin of
-/// `cli::handoff::read_capped` (private there): whole-file reads would load
-/// an unbounded advisor stream before the plan cap could act.
+/// Read at most `cap` bytes of `path` from its END, aligned to a whole line.
+/// A twin of `cli::handoff::read_capped` (private there): whole-file reads
+/// would load an unbounded advisor stream before the plan cap could act, and
+/// the tail is the plan material — the advisor's final message, the stream's
+/// end. A head-kept read failed a real 197 s session whose plan had fully
+/// emitted, because the log's head was tool-event lines (observed
+/// 2026-12-01); the dropped head is never decoded.
 fn read_capped(path: &Path, cap: usize) -> std::io::Result<(String, bool)> {
-    use std::io::Read as _;
+    use std::io::{Read as _, Seek, SeekFrom};
 
-    let file = std::fs::File::open(path)?;
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let truncated = len > cap as u64;
     let mut bytes = Vec::new();
-    file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
-    let truncated = bytes.len() > cap;
     if truncated {
-        let mut end = cap;
-        while end > 0 && (bytes[end] & 0xC0) == 0x80 {
-            end -= 1;
-        }
-        bytes.truncate(end);
+        // One context byte before the window tells a line boundary from a
+        // split line; the window ends at EOF, so its tail needs no cut.
+        let start = len - cap as u64;
+        file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+        file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
+        let keep_from = if bytes.first() == Some(&b'\n') {
+            1
+        } else {
+            bytes
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(bytes.len(), |nl| nl + 1)
+        };
+        bytes.drain(..keep_from);
+    } else {
+        file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
     }
     String::from_utf8(bytes)
         .map(|text| (text, truncated))
@@ -1889,9 +1905,10 @@ mod tests {
 
     #[test]
     fn the_saved_plan_marks_a_truncated_log_like_the_cli_twin() {
-        // A plan that arrived within the read cap while the log itself was
-        // cut keeps the CLI twin's visible marker: the saved plan never reads
-        // as complete when the raw log was not.
+        // A plan that arrived within the tail read while the log itself was
+        // cut keeps the CLI twin's visible marker: the read dropped the log's
+        // head, so the plan material is not proven complete and the saved
+        // plan never reads as such.
         let scratch = ScratchDir::new("saniwalens-web-opt-unit", "cut-marked");
         let db = scratch.join("store.db");
         seed_store_with_session(&db);
@@ -1904,16 +1921,19 @@ mod tests {
             sha256_hex(b"before\n")
         );
         let filler = "{\"type\":\"tool_use\",\"part\":{\"type\":\"tool\",\"tool\":\"read\"}}\n";
-        let mut log = text_event(&block) + "\n";
+        let mut log = String::new();
         while log.len() <= crate::cli::handoff::PLAN_MAX_BYTES + 1 {
             log.push_str(filler);
         }
+        // The plan text is the advisor's final message — the stream's end.
+        log.push_str(&text_event(&block));
+        log.push('\n');
         let log_path = scratch.join("run.log");
         std::fs::write(&log_path, log).unwrap();
 
         let params = opencode_params(&scratch, &db, &plans);
         let mut stub = StubAdvisor::succeeding(log_path);
-        let saved = run_plan_once(&mut stub, &params).expect("the block arrived within the cap");
+        let saved = run_plan_once(&mut stub, &params).expect("the block is the stream's end");
         let text = std::fs::read_to_string(&saved).unwrap();
         assert!(
             text.ends_with(crate::cli::handoff::PLAN_TRUNCATION_MARKER),
@@ -1925,6 +1945,64 @@ mod tests {
             1,
             "the marker never breaks the parse"
         );
+    }
+
+    #[test]
+    fn the_plans_stream_end_survives_a_tool_noise_log_over_the_cap() {
+        // Observed 2026-12-01: a 197 s session emitted its full plan as the
+        // final message, but the raw log's head — hundreds of kilobytes of
+        // tool-event JSONL — pushed that message past the read cap, and the
+        // head-kept read failed the run as `plan_truncated_log`. The read
+        // keeps the stream's tail, so a plan at its end arrives and parses:
+        // the multi-line final message over a log of tool noise, the real
+        // run's shape.
+        let scratch = ScratchDir::new("saniwalens-web-opt-unit", "noise-then-plan");
+        let db = scratch.join("store.db");
+        seed_store_with_session(&db);
+        let plans = scratch.join("plans");
+        let target = scratch.join("opencode.json");
+        std::fs::write(&target, "before\n").unwrap();
+        let block = format!(
+            "### change {}\nsha-before: {}\n--- before\nbefore\n--- after\nafter\n--- end\n",
+            target.display(),
+            sha256_hex(b"before\n")
+        );
+
+        // A tool-event line with a wide payload — the noise a real session
+        // streams by the hundreds of kilobytes.
+        let payload = "e".repeat(2000);
+        let tool_line = format!(
+            "{{\"type\":\"tool_use\",\"part\":{{\"type\":\"tool\",\"tool\":\"read\",\"payload\":\"{payload}\"}}}}\n"
+        );
+        let mut log = String::new();
+        while log.len() <= 2 * crate::cli::handoff::PLAN_MAX_BYTES {
+            log.push_str(&tool_line);
+        }
+        // The final message streams as several Text lines — the plan prose
+        // and its change block, the stream's end.
+        for line in format!("## Plan\n\n1. Edit the config.\n\n{block}").lines() {
+            log.push_str(&text_event(line));
+            log.push('\n');
+        }
+        let log_path = scratch.join("run.log");
+        std::fs::write(&log_path, log).unwrap();
+
+        let params = opencode_params(&scratch, &db, &plans);
+        let mut stub = StubAdvisor::succeeding(log_path);
+        let saved = run_plan_once(&mut stub, &params)
+            .expect("the plan at the stream's end must survive the over-cap log");
+        let text = std::fs::read_to_string(&saved).unwrap();
+        assert!(text.contains("## Plan"), "the plan prose arrived: {text:?}");
+        assert!(
+            text.contains("--- end\n"),
+            "the change block arrived complete"
+        );
+        assert!(
+            text.ends_with(crate::cli::handoff::PLAN_TRUNCATION_MARKER),
+            "the dropped head is still visible at the plan's end"
+        );
+        let parsed = apply_core::parse_plan(&text).unwrap();
+        assert_eq!(parsed.applicable.len(), 1, "the plan parses and applies");
     }
 
     #[test]

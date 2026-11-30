@@ -11,7 +11,7 @@
 //! headless spawn and the file writes are I/O.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -168,9 +168,10 @@ pub const PLAN_MAX_BYTES: usize = 64 * 1024;
 /// truncated to fit the budget with this as its last line, so a cut is always
 /// visible and never mistaken for the advisor's complete plan. The same
 /// marker closes the other cut side: a plan extracted from a raw log read
-/// only up to [`PLAN_MAX_BYTES`] also gets it appended, because it may be
-/// missing its tail even though it fits the cap. Both cuts firing at once
-/// must not stack it twice.
+/// only up to [`PLAN_MAX_BYTES`] also gets it appended, because the read
+/// keeps the log's tail and text lines ahead of it are gone — the plan may
+/// be missing its beginning even though it fits the cap. Both cuts firing at
+/// once must not stack it twice.
 pub const PLAN_TRUNCATION_MARKER: &str = "\n\n[plan truncated at PLAN_MAX_BYTES]\n";
 
 /// Enforce [`PLAN_MAX_BYTES`] on an extracted plan: text within the cap is
@@ -203,38 +204,60 @@ pub fn plan_truncated_note() -> String {
 }
 
 /// The stderr line telling the user the raw run-log read hit the cap: the
-/// plan is extracted from the kept head only, so it may be missing its tail.
+/// plan is extracted from the kept tail only, so it may be missing text
+/// lines ahead of it.
 pub fn log_truncated_note() -> String {
     format!(
-        "the raw run log exceeded PLAN_MAX_BYTES ({} bytes): read truncated \
-         there, so the plan extracted from it may be missing its tail",
+        "the raw run log exceeded PLAN_MAX_BYTES ({} bytes): truncated to \
+         the tail up to the cap, so the plan extracted from it may be \
+         missing its beginning",
         PLAN_MAX_BYTES
     )
 }
 
-/// Read at most `cap` bytes of `path`, cut at a character boundary, and
-/// report whether the cut happened. A whole-file `read_to_string` would load
-/// an arbitrarily verbose advisor's stream into memory before the plan cap
-/// could act, so the read stops at the cap first: within the cap the text is
-/// byte-identical to a full read, and invalid UTF-8 fails exactly like
-/// `read_to_string` did.
+/// Read at most `cap` bytes of `path` from its END, aligned to a whole line,
+/// and report whether the cut happened. The plan material is the advisor's
+/// final message — the stream's end — while a real session's head is
+/// hundreds of kilobytes of tool-event lines, so a head-kept read held
+/// exactly the bytes the plan never lives in (observed 2026-12-01: a 197 s
+/// session failed as `plan_truncated_log` with its plan fully emitted). A
+/// whole-file `read_to_string` would load an arbitrarily verbose advisor's
+/// stream into memory before the plan cap could act, so the read stops at
+/// the cap first: within the cap the text is byte-identical to a full read.
+/// The dropped head is never decoded; invalid UTF-8 in the kept text fails
+/// exactly like `read_to_string` did.
 fn read_capped(path: &Path, cap: usize) -> Result<(String, bool)> {
-    let file = fs::File::open(path)
+    let mut file = fs::File::open(path)
         .with_context(|| format!("read the headless run log {}", path.display()))?;
-    // One byte past the cap separates "exactly the cap" (the whole file, not
-    // cut) from "over the cap" (cut); `take` bounds the buffering either way.
+    let len = file.metadata()?.len();
+    let truncated = len > cap as u64;
     let mut bytes = Vec::new();
-    file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
-    let truncated = bytes.len() > cap;
     if truncated {
-        // Cut on the raw bytes, back to a lead byte (a UTF-8 continuation
-        // byte is 0b10xxxxxx), so the cap never splits a multi-byte
-        // character; the kept prefix is validated afterwards.
-        let mut end = cap;
-        while end > 0 && (bytes[end] & 0xC0) == 0x80 {
-            end -= 1;
-        }
-        bytes.truncate(end);
+        // One context byte before the window tells a line boundary from a
+        // split line: a '\n' there means the window's first byte already
+        // starts a line. The window ends at EOF either way, so its tail
+        // needs no cut.
+        let start = len - cap as u64;
+        file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+        file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
+        let keep_from = if bytes.first() == Some(&b'\n') {
+            1
+        } else {
+            // The window's lead is the tail of a split line: drop it whole,
+            // separator included, so the kept text starts at a line start —
+            // which is also a character boundary. No '\n' at all means the
+            // whole window is one split line: nothing whole arrives.
+            bytes
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(bytes.len(), |nl| nl + 1)
+        };
+        bytes.drain(..keep_from);
+    } else {
+        // One byte past the cap separates "exactly the cap" (the whole
+        // file, not cut) from "over the cap" (cut); `take` bounds the
+        // buffering either way.
+        file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
     }
     // Validate only what is kept: invalid UTF-8 fails exactly like the
     // previous whole-file `read_to_string` did.
@@ -1064,33 +1087,74 @@ mod tests {
     }
 
     #[test]
-    fn read_capped_cuts_an_over_cap_file_at_a_character_boundary() {
-        // 1 バイト超過 + UTF-8 境界またぎ: 65536 % 3 == 1, so the raw cap
-        // lands inside an `あ` and the cut must fall back to a whole
-        // character; the tail beyond the cap never reaches the text.
+    fn read_capped_keeps_the_tail_of_an_over_cap_file() {
+        // The plan material is the advisor's final message — the stream's
+        // end — so the capped read keeps the log's TAIL: over the cap, the
+        // head is what never arrives.
         let dir = ScratchDir::new("saniwalens-handoff", "read-cap-over");
         let path = dir.join("run.log");
-        fs::write(&path, "あ".repeat(PLAN_MAX_BYTES / 3 + 2)).unwrap();
+        fs::write(&path, format!("HEADMARKER\n{}", "x".repeat(PLAN_MAX_BYTES))).unwrap();
         let (text, truncated) = read_capped(&path, PLAN_MAX_BYTES).unwrap();
         assert!(truncated);
         assert!(text.len() <= PLAN_MAX_BYTES, "{} bytes", text.len());
-        assert_eq!(text.len() % 3, 0, "the cut kept whole characters");
-        assert!(text.chars().all(|c| c == 'あ'));
+        assert!(
+            !text.contains("HEADMARKER"),
+            "the head beyond the cap never arrived"
+        );
 
-        fs::write(&path, format!("{}TAIL", "x".repeat(PLAN_MAX_BYTES + 5))).unwrap();
+        fs::write(
+            &path,
+            format!("{}\nTAILMARKER\n", "x".repeat(PLAN_MAX_BYTES)),
+        )
+        .unwrap();
         let (text, truncated) = read_capped(&path, PLAN_MAX_BYTES).unwrap();
         assert!(truncated);
-        assert_eq!(text.len(), PLAN_MAX_BYTES);
         assert!(
-            !text.contains("TAIL"),
-            "the tail beyond the cap never arrived"
+            text.ends_with("TAILMARKER\n"),
+            "the stream's end is what arrives: {text:?}"
         );
     }
 
     #[test]
+    fn read_capped_aligns_the_tail_to_a_whole_line() {
+        // The window's first byte may split a line (and a multi-byte
+        // character): the partial lead line is dropped whole, so the kept
+        // text always starts at a line start with whole characters.
+        let dir = ScratchDir::new("saniwalens-handoff", "read-cap-align");
+        let path = dir.join("run.log");
+        // `あ` is 3 bytes; the cap lands inside one of the lead line's
+        // characters (65536 % 3 == 1), and mid-line at that.
+        let line = "あ".repeat(100) + "\n";
+        let body = line.repeat(PLAN_MAX_BYTES / line.len() + 2);
+        fs::write(&path, &body).unwrap();
+        let (text, truncated) = read_capped(&path, PLAN_MAX_BYTES).unwrap();
+        assert!(truncated);
+        assert!(text.len() <= PLAN_MAX_BYTES, "{} bytes", text.len());
+        assert!(
+            text.starts_with("あ"),
+            "the kept text starts at a whole character: {text:?}"
+        );
+        assert!(text.ends_with('\n'), "whole lines only: {text:?}");
+        assert_eq!(text.len() % line.len(), 0, "only whole lines arrive");
+    }
+
+    #[test]
+    fn read_capped_arrives_empty_when_one_line_holds_the_whole_cap() {
+        // One line longer than the cap: its head is beyond the window, so no
+        // whole line arrives — the honest empty tail that the extraction
+        // reports as a cut with nothing in it.
+        let dir = ScratchDir::new("saniwalens-handoff", "read-cap-giant");
+        let path = dir.join("run.log");
+        fs::write(&path, format!("{}\n", "x".repeat(PLAN_MAX_BYTES + 10))).unwrap();
+        let (text, truncated) = read_capped(&path, PLAN_MAX_BYTES).unwrap();
+        assert!(truncated);
+        assert_eq!(text, "");
+    }
+
+    #[test]
     fn read_capped_fails_on_invalid_utf8_like_read_to_string() {
-        // Preserved failure mode: junk bytes fail the read exactly as the
-        // previous whole-file `read_to_string` did.
+        // Preserved failure mode: junk bytes within the cap fail the read
+        // exactly as the previous whole-file `read_to_string` did.
         let dir = ScratchDir::new("saniwalens-handoff", "read-cap-junk");
         let path = dir.join("run.log");
         fs::write(&path, [0xFFu8, 0xFE]).unwrap();
@@ -1098,14 +1162,32 @@ mod tests {
         assert!(format!("{err:#}").contains("valid UTF-8"), "{err:#}");
     }
 
+    #[test]
+    fn read_capped_validates_only_the_kept_tail() {
+        // The dropped head is never decoded: junk bytes there cannot fail a
+        // read whose text is the tail. (Within the cap the junk IS the kept
+        // text, and fails — pinned by the test above.)
+        let dir = ScratchDir::new("saniwalens-handoff", "read-cap-junk-tail");
+        let path = dir.join("run.log");
+        let mut over = vec![0xFFu8, 0xFE];
+        over.extend(std::iter::repeat_n(b'x', PLAN_MAX_BYTES));
+        over.extend_from_slice(b"\nplan text\n");
+        fs::write(&path, &over).unwrap();
+        let (text, truncated) = read_capped(&path, PLAN_MAX_BYTES).unwrap();
+        assert!(truncated);
+        assert!(text.ends_with("plan text\n"), "{text:?}");
+    }
+
     #[cfg(unix)]
     #[test]
-    fn capture_headless_log_reads_the_run_log_only_up_to_the_cap() {
+    fn capture_headless_log_keeps_the_run_logs_tail_up_to_the_cap() {
         // E2E: a real spawn with a synthetic advisor whose raw log exceeds
-        // PLAN_MAX_BYTES — the read stops at the cap, so the log's tail never
-        // reaches the handoff's plan material, and the capture completes.
+        // PLAN_MAX_BYTES — the read keeps the log's tail, because the plan
+        // material is the advisor's final message, the stream's end. The
+        // head is what never reaches the handoff's plan material, and the
+        // capture completes.
         let line = "a".repeat(300);
-        let script = format!("yes '{line}' | head -n 600; echo TAILMARKER");
+        let script = format!("echo HEADMARKER; yes '{line}' | head -n 600; echo TAILMARKER");
         let (status, log_path, text, log_truncated) =
             capture_headless_log("/bin/sh", &["-c", &script], "ignored", None, None)
                 .expect("the synthetic advisor streams");
@@ -1113,8 +1195,13 @@ mod tests {
         assert!(log_truncated, "the over-cap log must report its cut");
         assert!(text.len() <= PLAN_MAX_BYTES, "{} bytes", text.len());
         assert!(
-            !text.contains("TAILMARKER"),
-            "the tail beyond the cap never arrived"
+            text.contains("TAILMARKER"),
+            "the stream's end is the plan material: {} bytes",
+            text.len()
+        );
+        assert!(
+            !text.contains("HEADMARKER"),
+            "the head beyond the cap never arrived"
         );
         assert!(!log_path.exists(), "the raw log survived its run");
     }
@@ -1125,6 +1212,11 @@ mod tests {
     // both fixtures (cap mid-Text-line / cap between Text lines) — the
     // finding held. The flag now travels to the plan assembly, so these tests
     // pin the visible cut instead.
+    // 反転 (2026-12-01, real session): a 197 s run failed as
+    // `plan_truncated_log` with its plan fully emitted — the head-kept read
+    // held exactly the bytes the plan never lives in. The read keeps the
+    // log's tail now (the plan material is the stream's end); the fixtures
+    // below place the plan text accordingly and still pin the visible cut.
 
     /// A synthetic text-event line carrying `text` as its plan prose — the
     /// real envelope shape, never a harvested line.
@@ -1168,13 +1260,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn log_cut_mid_text_line_marks_the_saved_plan() {
+    fn log_cut_drops_the_head_text_and_marks_the_saved_plan() {
         // BDD: 生ログの打ち切りが plan ファイルに視認可能に引き継がれる —
-        // the cap lands mid-JSON-line (that line renders Silent, so its whole
-        // text vanishes) and a distinctive tail Text line beyond the cap
-        // never arrives; the saved plan must say so instead of reading as
-        // complete. The stderr side is the capture-time note, pinned by
-        // `the_log_truncation_note_*`.
+        // the cap keeps the log's tail, so the Text line in the log's head
+        // is dropped whole (a line straddling the window start never
+        // arrives half-kept) and the tail Text line arrives. The saved plan
+        // must carry the arrived text and still say the log was cut, never
+        // read as complete. The stderr side is the capture-time note,
+        // pinned by `the_log_truncation_note_*`.
         let filler = big_text_line(&"x".repeat(400));
         let tail = big_text_line("9. The tail line that must not be lost");
         let script = format!(
@@ -1188,8 +1281,12 @@ mod tests {
         assert!(status.success(), "the synthetic exit status: {status}");
         assert!(log_truncated, "the fixture's log is over the cap");
         assert!(
-            !text.contains("The tail line that must not be lost"),
-            "the tail beyond the cap never arrived"
+            text.contains("The tail line that must not be lost"),
+            "the stream's tail arrives"
+        );
+        assert!(
+            !text.contains("1. Add a file map to AGENTS.md"),
+            "the head text beyond the cap never arrived"
         );
 
         let dir = ScratchDir::new("saniwalens-handoff", "log-cut-mid-line");
@@ -1205,12 +1302,12 @@ mod tests {
 
         let saved = fs::read_to_string(&plan_path).unwrap();
         assert!(
-            !saved.contains("The tail line that must not be lost"),
-            "the tail must not reach the plan"
+            !saved.contains("1. Add a file map to AGENTS.md"),
+            "the dropped head text must not reach the plan"
         );
         assert!(
-            saved.contains("1. Add a file map to AGENTS.md"),
-            "the head text is kept"
+            saved.contains("The tail line that must not be lost"),
+            "the arrived tail text is kept"
         );
         assert!(
             saved.ends_with(PLAN_TRUNCATION_MARKER),
@@ -1226,11 +1323,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn log_cut_between_text_lines_marks_the_saved_plan() {
-        // The second fixture: the cap lands in the tool-noise region, so no
-        // Text line is itself cut; whole Text lines beyond the cap are
-        // silently absent and the plan reads as complete — the quiet case the
-        // marker must expose.
+    fn log_cut_between_lines_keeps_the_final_text_and_marks_the_plan() {
+        // The window start lands between event lines, so no line is split:
+        // the final Text line — the stream's end, where the plan lives —
+        // arrives whole, and the dropped head still marks the saved plan.
         let filler = big_text_line(&"x".repeat(400));
         let script = format!(
             "printf '%s\\n' '{TOOL_LINE}'; \
@@ -1244,8 +1340,8 @@ mod tests {
         assert!(status.success(), "the synthetic exit status: {status}");
         assert!(log_truncated, "the fixture's log is over the cap");
         assert!(
-            !text.contains("1. Add a file map to AGENTS.md"),
-            "the final Text line beyond the cap never arrived"
+            text.contains("1. Add a file map to AGENTS.md"),
+            "the final Text line is the stream's end and arrives"
         );
 
         let dir = ScratchDir::new("saniwalens-handoff", "log-cut-between");
@@ -1261,12 +1357,12 @@ mod tests {
 
         let saved = fs::read_to_string(&plan_path).unwrap();
         assert!(
-            saved.ends_with(PLAN_TRUNCATION_MARKER),
-            "the quiet missing tail is visible at the plan's end"
+            saved.contains("1. Add a file map to AGENTS.md"),
+            "the arrived final text is kept"
         );
         assert!(
-            !saved.contains("1. Add a file map to AGENTS.md"),
-            "the tail is gone but now marked"
+            saved.ends_with(PLAN_TRUNCATION_MARKER),
+            "the dropped head is visible at the plan's end"
         );
         assert_eq!(advisor.launches.len(), 1, "the dialog still opens");
     }

@@ -679,9 +679,10 @@ body).
   bounded reader, or the plan text over the parse budget via the exhaustive
   `PlanParseError` mapping — a fold would dress a future parse failure up
   as a byte count), `plan_format` (readable final text but no change
-  block), `plan_truncated_log` (the raw log was cut at the read cap before
-  plan text arrived; on success the saved plan instead carries the same
-  truncation marker the CLI handoff appends), `empty_plan` (no readable
+  block), `plan_truncated_log` (no plan text arrived within the read cap —
+  the read keeps the raw log's tail, the stream's end where the advisor's
+  final message lives, and drops the head; on success the saved plan instead
+  carries the same truncation marker the CLI handoff appends), `empty_plan` (no readable
   text at all — the only error kind that also carries the run's per-kind
   event statistics, `stats: {events, by_kind, text_events}`, aggregated by
   a pure function over the classified line stream in `src/web/optimize.rs`,

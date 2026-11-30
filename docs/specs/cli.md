@@ -676,7 +676,12 @@ harness's own interactive session in one command. The advisor runs headless as
 usual, but its raw log is kept and the agent-text lines (`Text` only, never the
 JSON event lines) are extracted into the plan, saved as
 `$XDG_STATE_HOME/saniwalens/plans/plan-<time>-<pid>-<seq>.md` with private
-permissions (`0600`, exclusive creation, like the briefing temp files). A cut
+permissions (`0600`, exclusive creation, like the briefing temp files). The
+plan material read from the raw log is the log's tail: the advisor's final
+message is the stream's end, so the capped read keeps the log's last
+`PLAN_MAX_BYTES` bytes aligned to whole lines and drops the head (the
+tool-event lines a real session streams by the hundreds of kilobytes) — a
+session whose tool noise exceeds the cap still yields its plan. A cut
 is always visible in the saved file itself: if the raw log hit the read cap or
 the plan hit the plan-size cap, the truncation marker is appended to the saved
 plan, never only reported on stderr. The

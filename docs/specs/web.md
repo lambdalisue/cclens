@@ -378,7 +378,12 @@ DNS rebinding) and local argv snooping:
   character after the first nowhere to land), so the typed text rides in
   state alone while the add button follows the field in place, and the
   briefing settle that an add queued hands focus back to the emptied editor
-  for the next order. Pinned by
+  for the next order. Enter on the editor belongs to the composition first:
+  an IME confirm Enter — keyed while the event still reports the
+  composition (`isComposing`), carrying the `229` processing code, or
+  landing after the browser already reported the composition ended (the
+  tracked flag clears one frame late to cover that order) — adds nothing,
+  and only a composition-free Enter adds the order. Pinned by
   `tests/web_asset_contracts.rs`.
 - **Workflow band & in-page analyze (`src/web/assets/workflow.js`)**: The
   Overview opens with a four-step band (prepare → read → dig → optimize) that

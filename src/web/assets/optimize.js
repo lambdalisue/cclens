@@ -344,6 +344,18 @@ function renderDirectivesEditor(state, actions) {
   input.setAttribute("placeholder", t(lang, "optimize.directives_placeholder"));
   input.setAttribute("aria-label", t(lang, "optimize.directives_title"));
   input.setAttribute("maxlength", "2000");
+  // The composition session the Enter guard below reads: set when the IME
+  // opens, cleared one frame after it closes (the commit keydown can land
+  // after compositionend in some browsers).
+  let composing = false;
+  input.addEventListener("compositionstart", () => {
+    composing = true;
+  });
+  input.addEventListener("compositionend", () => {
+    requestAnimationFrame(() => {
+      composing = false;
+    });
+  });
   const add = el("button", "btn-secondary", t(lang, "optimize.directives_add"));
   add.type = "button";
   // The typed text lives in the field until it is added, so the button's
@@ -360,6 +372,14 @@ function renderDirectivesEditor(state, actions) {
   });
   input.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
+      // A Japanese IME spends Enter to confirm the kana-to-kanji
+      // conversion; that Enter belongs to the composition and must add
+      // nothing. Browsers mark the commit keydown inconsistently: Chrome
+      // and Firefox still flag the event (isComposing / keyCode 229),
+      // some browsers report the composition as already ended, so the
+      // tracked flag clears one frame late and covers whatever order the
+      // browser picked.
+      if (ev.isComposing || ev.keyCode === 229 || composing) return;
       ev.preventDefault();
       actions.onOptimizeAddDirective();
     }

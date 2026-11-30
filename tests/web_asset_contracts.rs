@@ -439,3 +439,32 @@ fn directive_typing_does_not_rebuild_the_dashboard() {
         "the briefing settle after an add must return focus to the directive editor"
     );
 }
+
+// ---- the directive editor must not swallow IME confirm Enter ----
+
+/// A Japanese IME spends Enter to confirm the kana-to-kanji conversion.
+/// That Enter belongs to the composition and must add nothing: browsers
+/// mark the commit keydown inconsistently (isComposing / keyCode 229, or
+/// the composition already reported as ended), so the guard must stack all
+/// three and clear the tracked flag one frame late.
+#[test]
+fn the_directive_editor_ignores_the_ime_confirm_enter() {
+    let opt = asset("/assets/optimize.js");
+    let editor = between(
+        opt.as_str(),
+        "function renderDirectivesEditor",
+        "function renderBriefingCard",
+    );
+    assert!(
+        editor.contains("compositionstart") && editor.contains("compositionend"),
+        "the editor must track the composition session"
+    );
+    assert!(
+        editor.contains("ev.isComposing || ev.keyCode === 229 || composing"),
+        "the commit Enter must be excluded by every marker browsers use (isComposing, 229, tracked flag)"
+    );
+    assert!(
+        editor.contains("requestAnimationFrame"),
+        "the tracked flag must clear one frame late (the commit keydown can land after compositionend)"
+    );
+}

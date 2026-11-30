@@ -158,7 +158,8 @@ server would serialize concurrent reads and block during `analyze`.
 - `BadRequest` (`400`), `Unauthorized` (`401`), `Forbidden` (`403`),
   `NotFound` / `ResourceNotFound` (`404`), `MethodNotAllowed` (`405`),
   `RequestTimeout` (`408`), `Conflict` (`409`), `PayloadTooLarge` (`413`),
-  `Internal(anyhow::Error)` (`500`).
+  `TooManyRequests` (`429`, SSE subscriber pool full), `Internal(anyhow::Error)`
+  (`500`).
 - `Internal` logs details to stderr (`saniwalens web: internal error: ...`) and
   returns a generic safe message (`"internal server error"`) to the client so
   internal OS paths or SQLite diagnostics never leak into HTTP responses.
@@ -516,7 +517,13 @@ body).
   SQLite `progress_handler` returning `408 Request Timeout`) against
   `OpenMode::ReadOnly` + `PRAGMA query_only = ON` + read-only SQLite
   `authorizer`; requires `Origin` and `X-Saniwalens-Token`, and remains enabled
-  under `--frozen`.
+  under `--frozen`. Failures are classified through the typed
+  `SqlQueryError` (`src/store/mod.rs`), not string matching: a timeout is
+  `408 Request Timeout` (`query_timeout`), while a read-only violation and an
+  invalid or failed query are deliberately one class — `400 BadRequest` with
+  `code: sql_error` and a message scrubbed of store paths
+  (`sanitize_sql_error`, `src/web/api.rs`) — so the wire cannot reveal which
+  SQLite internals rejected the statement.
 
 ### Action Endpoints (Slice 3 ― Landed)
 - `POST /api/analyze` + `GET /api/jobs/:id/events` (Slice 3 Task 1 ― Landed):

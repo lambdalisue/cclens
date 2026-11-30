@@ -11,9 +11,11 @@ export interface WebServer {
 
 const LAUNCH_RE = /http:\/\/127\.0\.0\.1:(\d+)\/#exchange=([0-9a-fA-F]+)/;
 
+/** The repo's debug binary: the web helper launches it, tests may pre-step it. */
+export const repoBinary = `${new URL("../../", import.meta.url).pathname}target/debug/saniwalens`;
+
 export async function startWeb(home: TempHome, extraArgs: string[] = []): Promise<WebServer> {
-  const repoRoot = new URL("../../", import.meta.url).pathname;
-  const bin = `${repoRoot}target/debug/saniwalens`;
+  const bin = repoBinary;
   const proc = spawn(bin, ["web", "--no-open", "--port", "0", ...extraArgs], {
     env: { ...process.env, ...home.env },
     stdio: ["ignore", "pipe", "pipe"],

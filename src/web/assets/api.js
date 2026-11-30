@@ -329,6 +329,16 @@ export function fetchCleanup(signal) {
   return apiGet("/api/cleanup", {}, signal);
 }
 
+/**
+ * POST /api/analyze: trigger a background analyze for the harness and
+ * resolve with `202 { job_id }`. Completion streams on the shared job SSE
+ * route (`subscribePlanEvents`); `409` carries `already_running`,
+ * `frozen_mode`, or `harness_locked` and never a job id.
+ */
+export function postAnalyze(harness, signal) {
+  return apiPostJson("/api/analyze", harness ? { harness } : {}, signal);
+}
+
 /** POST /api/cleanup: keep-N sweep; `dryRun` previews without deleting. */
 export async function postCleanup(keep, dryRun, signal) {
   if (!hasSessionToken()) {

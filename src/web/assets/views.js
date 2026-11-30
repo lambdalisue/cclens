@@ -7,7 +7,9 @@
 
 import { renderConfigUsageMap, renderOverheadChart } from "/assets/charts.js";
 import { renderExtraTab } from "/assets/views_extra.js";
+import { renderWorkflowBand, renderWorkflowLocator } from "/assets/workflow.js";
 import {
+  formatAnalyzedTime,
   formatTokens,
   glossaryEntry,
   harnessCopyMeta,
@@ -782,16 +784,6 @@ function renderCleanupPanel(state, actions) {
   return section;
 }
 
-function formatAnalyzedTime(iso) {
-  if (!iso) return "";
-  const trimmed = String(iso).trim();
-  const utc = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|\+00:00)?$/i.exec(trimmed);
-  if (utc) {
-    return `${utc[1]} ${utc[2]} UTC`;
-  }
-  return trimmed.replace("T", " ");
-}
-
 /* ---- Primary navigation (ARIA tablist) ---- */
 
 export const NAV_TABS = ["overview", "trend", "friction", "usage", "prompts", "sql", "optimize"];
@@ -839,6 +831,11 @@ export function renderDashboard(root, state, actions) {
 
   root.append(renderTopBar(state, actions));
   root.append(renderNav(state, actions));
+  // The one-line workflow position sits directly under the nav on every tab
+  // but Overview, where the full band takes over; the two never coexist.
+  if (state.meta && state.tab && state.tab !== "overview") {
+    root.append(renderWorkflowLocator(state, actions));
+  }
 
   const main = el("main", "dashboard-main");
   const { meta, doctor, overhead, waste, inventory, lang, loading, errorMsg } = state;
@@ -908,6 +905,11 @@ export function renderDashboard(root, state, actions) {
   }
 
   if (meta && !meta.store_exists) {
+    // The band stays first even without a store: step 1 is the way out of
+    // this screen, and its analyze run replaces the terminal round-trip.
+    if (state.tab === "overview" || !state.tab) {
+      main.append(renderWorkflowBand(state, actions));
+    }
     const sec = el("section", "panel-section");
     const box = el("div", "empty-state");
     const reloadRow = el("div", "empty-state-actions");
@@ -931,6 +933,7 @@ export function renderDashboard(root, state, actions) {
   } else {
     if (!state.tab || state.tab === "overview") {
       main.append(
+        renderWorkflowBand(state, actions),
         renderHealthSection({ meta, doctor, overhead, waste, state, actions }),
         renderOverheadSection({ overhead, state }),
         renderConfigUsageSection({ waste, inventory, state, actions }),
@@ -956,6 +959,8 @@ function renderHealthSection({ doctor, overhead, waste, state, actions }) {
   const { lang, filter, loading } = state;
   const hCopy = harnessCopyMeta(filter.harness);
   const sec = el("section", "panel-section");
+  // Anchor target for the workflow band's step 2 ("read the health check").
+  sec.id = "health-section";
 
   const header = el("div", "section-header");
   const titleWrap = el("div");

@@ -92,6 +92,12 @@ const ASSETS: &[EmbeddedAsset] = &[
         content_type: "application/javascript; charset=utf-8",
         body: include_str!("assets/optimize.js"),
     },
+    EmbeddedAsset {
+        url_path: "/assets/workflow.js",
+        file_name: "workflow.js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_str!("assets/workflow.js"),
+    },
 ];
 
 /// Decode and validate a static URL path, rejecting path traversal (`..`, `.`),
@@ -367,6 +373,7 @@ mod tests {
             "/assets/charts_extra.js",
             "/assets/export.js",
             "/assets/optimize.js",
+            "/assets/workflow.js",
         ] {
             let body = String::from_utf8(serve_static(&state, path).unwrap().body).unwrap();
             let cleaned = body.replace("http://www.w3.org/2000/svg", "");
@@ -402,6 +409,7 @@ mod tests {
             "/assets/charts_extra.js",
             "/assets/export.js",
             "/assets/optimize.js",
+            "/assets/workflow.js",
         ] {
             let body = String::from_utf8(serve_static(&state, path).unwrap().body).unwrap();
             let lower = body.to_ascii_lowercase();
@@ -512,6 +520,7 @@ mod tests {
             "/assets/charts_extra.js",
             "/assets/export.js",
             "/assets/optimize.js",
+            "/assets/workflow.js",
         ] {
             let js_src = String::from_utf8(serve_static(&state, js_path).unwrap().body).unwrap();
             for used_key in extract_literal_t_keys(&js_src) {
@@ -769,6 +778,141 @@ mod tests {
         assert!(
             src.contains("proposal-only"),
             "must visually quarantine proposal-only items"
+        );
+    }
+
+    /// PBI 2026-11-30-01: the workflow band's copy lives in the i18n catalog,
+    /// so the four step-1 states (never analyzed / empty analysis / running /
+    /// failed) plus completion, the step labels, and the cross-tab locator
+    /// must exist in BOTH dictionaries. Placeholder parity for `{time}` /
+    /// `{seconds}` is asserted per key; a missing key here means the band
+    /// silently renders its key name in one language.
+    #[test]
+    fn workflow_i18n_covers_steps_states_and_locator_in_both_languages() {
+        let state = state_with_dev_dir(None);
+        let src = String::from_utf8(serve_static(&state, "/assets/i18n.js").unwrap().body).unwrap();
+        let en_map = extract_string_entries_in_block(&src, "en: {");
+        let ja_map = extract_string_entries_in_block(&src, "ja: {");
+
+        let required: &[&str] = &[
+            "workflow.band_label",
+            "workflow.step_prepare",
+            "workflow.step_read",
+            "workflow.step_dig",
+            "workflow.step_optimize",
+            "workflow.step_optimize_note",
+            "workflow.status_idle",
+            "workflow.status_empty",
+            "workflow.status_running",
+            "workflow.status_failed",
+            "workflow.status_done",
+            "workflow.run_analyze",
+            "workflow.reanalyze",
+            "workflow.frozen_reason",
+            "workflow.cli_alt",
+            "workflow.already_running",
+            "workflow.job_lost",
+            "workflow.harness_locked",
+            "workflow.open_health",
+            "workflow.retry",
+            "workflow.locator_label",
+            "workflow.locator_here",
+            "workflow.locator_back",
+        ];
+        for key in required {
+            assert!(
+                en_map.contains_key(*key),
+                "en dictionary is missing workflow key {key}"
+            );
+            assert!(
+                ja_map.contains_key(*key),
+                "ja dictionary is missing workflow key {key}"
+            );
+            assert!(
+                !en_map[*key].is_empty() && !ja_map[*key].is_empty(),
+                "empty workflow string for {key}"
+            );
+            assert_eq!(
+                extract_placeholders(&en_map[*key]),
+                extract_placeholders(&ja_map[*key]),
+                "workflow placeholder mismatch for {key}"
+            );
+        }
+
+        // The four step-1 states must be *distinguishable* copy, not one
+        // string: idle (never analyzed), empty (analyzed but 0 sessions),
+        // running (elapsed seconds), failed, and done (last analyzed time).
+        let mut distinct = std::collections::BTreeSet::new();
+        for key in [
+            "workflow.status_idle",
+            "workflow.status_empty",
+            "workflow.status_running",
+            "workflow.status_failed",
+            "workflow.status_done",
+        ] {
+            distinct.insert(en_map[key].clone());
+        }
+        assert_eq!(
+            distinct.len(),
+            5,
+            "the five step-1 states must carry five distinct copies, got {distinct:?}"
+        );
+        assert!(
+            extract_placeholders(&en_map["workflow.status_running"]).contains("seconds"),
+            "the running copy must show elapsed seconds"
+        );
+        assert!(
+            extract_placeholders(&en_map["workflow.status_done"]).contains("time"),
+            "the done copy must show the last analyzed time"
+        );
+    }
+
+    /// PBI 2026-11-30-01: the workflow module keeps the band's invariants the
+    /// way optimize.js pins its own — steps derive from a pure function, the
+    /// in-page analyze run reuses the existing `postAnalyze` client and the
+    /// shared `subscribePlanEvents` SSE route (header token, never the query
+    /// string), the current step is marked with `aria-current="step"` inside a
+    /// `<nav aria-label>`, and DOM is built with `createElement`/`textContent`
+    /// only.
+    #[test]
+    fn workflow_asset_derives_steps_purely_and_reuses_the_shared_sse_route() {
+        let state = state_with_dev_dir(None);
+        let src =
+            String::from_utf8(serve_static(&state, "/assets/workflow.js").unwrap().body).unwrap();
+        assert!(
+            src.contains("export function deriveWorkflowSteps"),
+            "step derivation must be one exported pure function"
+        );
+        assert!(
+            src.contains("postAnalyze"),
+            "the in-page analyze run must go through the api.js client"
+        );
+        assert!(
+            src.contains("subscribePlanEvents"),
+            "analyze completion must wait on the shared SSE route (renamed copies hide it)"
+        );
+        assert!(
+            !src.contains("?token=") && !src.contains("&token="),
+            "session token must never ride the query string"
+        );
+        assert!(
+            src.contains("aria-current") && src.contains("\"step\""),
+            "the current step must carry aria-current=step"
+        );
+        assert!(
+            src.contains("aria-label"),
+            "the band must be a labelled nav landmark"
+        );
+        assert!(src.contains("textContent"), "DOM must be built safely");
+        // The four steps are exactly four; only step 1 carries a machine
+        // completion condition (session_count > 0), steps 2-4 show position.
+        assert!(
+            src.contains("session_count"),
+            "step 1 completion must read /api/meta's session_count, not doctor"
+        );
+        assert!(
+            !src.contains("doctor"),
+            "the band must not key off the doctor view (its counts are filter-scoped)"
         );
     }
 }

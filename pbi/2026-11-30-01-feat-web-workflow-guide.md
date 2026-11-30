@@ -57,27 +57,27 @@ Scenario: 言語を切り替えると帯と現在地行の文言が追従する
 ## 受け入れ基準
 
 ### ステップ帯(Overview)
-- [ ] Overview 先頭に 4 工程の帯を常設する(完了後も折りたたまず、①のボタン格下げで最小面積を保つ)
-- [ ] ①の完了条件は `/api/meta` の `session_count > 0`(`doctor` の値は scope / window フィルタ後のため使わない)
-- [ ] ①の文言は 4 状態(未解析 / 空解析 / 解析中 / 失敗)を区別する
-- [ ] ④の文言に「設定を書き換えても安全に適用・ロールバックできる」を含める
-- [ ] 帯は手順を示し、語彙の学習は既存の用語集 `?` ポップと説明パネルに委譲する(限界宣言のとおり)
+- [x] Overview 先頭に 4 工程の帯を常設する(完了後も折りたたまず、①のボタン格下げで最小面積を保つ)(views.js が overview 先頭・ストアなし分岐でも先頭にマウント。e2e 08 で帯の表示と完了後の「再解析」格下げを主張)
+- [x] ①の完了条件は `/api/meta` の `session_count > 0`(`doctor` の値は scope / window フィルタ後のため使わない)(workflow.js の deriveWorkflowSteps が meta.session_count のみ使用。資産テストが workflow.js 内に session_count があり doctor を含まないことを主張)
+- [x] ①の文言は 4 状態(未解析 / 空解析 / 解析中 / 失敗)を区別する(資産テストが idle/empty/running/failed/done の 5 文言が両辞書に存在し相互に異なることを主張。running/done は e2e 08 でも主張)
+- [x] ④の文言に「設定を書き換えても安全に適用・ロールバックできる」を含める(`workflow.step_optimize_note` を en/ja で実装し ④カードで描画、キーは資産テストで担保)
+- [x] 帯は手順を示し、語彙の学習は既存の用語集 `?` ポップと説明パネルに委譲する(限界宣言のとおり)(workflow.js は手順・現在地・状態のみを担い、語彙の再定義をしない)
 
 ### 画面内解析実行
-- [ ] `api.js` に `postAnalyze` を追加し(既存 `postJson` 流用)、`202 { job_id }` を受け取って `subscribePlanEvents` で完了を待つ
-- [ ] 解析中は経過秒を表示する(analyze job は `started` / `done` / `error` のみを出し、progress フレームは存在しない)
-- [ ] `done` で meta と overview のキーを無効化して再取得し、帯を更新する
-- [ ] `409 already_running` は「既に解析が走っています。完了したら Reload してください」を表示する(job_id は返らないため合流しない)
-- [ ] `409 frozen_mode` は CLI ボックスを案内し、`409 harness_locked` は `--db` 固定の説明を出す
-- [ ] SSE の `error` / 切断は赤文言 + 「再試行」、ジョブ消失(404)は「サーバが再起動した可能性」を 1 行で案内する
-- [ ] 解析中のページ再読込後に ① が idle に戻ることは許容仕様とし、バグとして扱わない
+- [x] `api.js` に `postAnalyze` を追加し(既存 `postJson` 流用)、`202 { job_id }` を受け取って `subscribePlanEvents` で完了を待つ(api.js に postAnalyze 追加。資産テストが workflow.js の postAnalyze / subscribePlanEvents 利用を主張、e2e 08 が一連の流れを green)
+- [x] 解析中は経過秒を表示する(analyze job は `started` / `done` / `error` のみを出し、progress フレームは存在しない)(progress フレーム無しを確認済みのため startElapsedTimer のローカルタイマーで描画。e2e 08 が「2s」への進行を主張)
+- [x] `done` で meta と overview のキーを無効化して再取得し、帯を更新する(完了で actions.onReload()=既存 loadAllViews の単一データ経路。e2e 08 が完了後の sessions ピル増加(2001 sessions)を主張)
+- [x] `409 already_running` は「既に解析が走っています。完了したら Reload してください」を表示する(job_id は返らないため合流しない)(workflow.js の 409 分岐で info 案内。文言は資産テストで両辞書担保。E2E では落とし穴どおり再現せず辞書で担保)
+- [x] `409 frozen_mode` は CLI ボックスを案内し、`409 harness_locked` は `--db` 固定の説明を出す(同一 409 分岐で frozen_reason / harness_locked を出し分け。frozen の CLI 併記は e2e 08 が green、文言は資産テストで担保)
+- [x] SSE の `error` / 切断は赤文言 + 「再試行」、ジョブ消失(404)は「サーバが再起動した可能性」を 1 行で案内する(非 409/404/401 の失敗は phase failed で workflow-status-failed + 再試行ボタン、404 は job_lost 案内。文言は資産テストで担保)
+- [x] 解析中のページ再読込後に ① が idle に戻ることは許容仕様とし、バグとして扱わない(ジョブは workflow.js のモジュールスロットがメモリ保持し、再読込で意図的に破棄して /api/meta にフォールバックする設計を spec web.md に明記)
 
 ### 現在地行・i18n・品質
-- [ ] 他タブの `renderNav` 直下に 1 行の現在地(`aria-current="step"`、帯は `<nav aria-label>`)を置き、Overview へ戻れる
-- [ ] `workflow.*` を en/ja 両辞書に追加し、辞書パリティテストを通す
-- [ ] 新規 DOM は `textContent` / `createElement` のみ、外部 URL ゼロ、新 crate ゼロ、サーバ無変更(攻撃面増分ゼロ)
-- [ ] `docs/specs/web.md` に Workflow guidance の節を追記し、`tests/prose_reference_gate.rs` を通す
-- [ ] `cargo fmt --check` / `cargo clippy --all-targets --all-features -- -D warnings` / `cargo test` / `cargo deny check` / 既存 E2E 7 本がすべて緑
+- [x] 他タブの `renderNav` 直下に 1 行の現在地(`aria-current="step"`、帯は `<nav aria-label>`)を置き、Overview へ戻れる(e2e 08 が optimize タブでの現在地行・④(here)・Overview 復帰、frozen ja での ④(ここ) を主張)
+- [x] `workflow.*` を en/ja 両辞書に追加し、辞書パリティテストを通す(資産テスト workflow_i18n_covers_steps_states_and_locator_in_both_languages が 23 キーの両辞書存在と {time}/{seconds} プレースホルダ一致を主張)
+- [x] 新規 DOM は `textContent` / `createElement` のみ、外部 URL ゼロ、新 crate ゼロ、サーバ無変更(攻撃面増分ゼロ)(資産テスト 3 マーカーループに workflow.js を追加済み。サーバロジック無変更 — assets.rs は include_str! 登録と資産テストのみ)
+- [x] `docs/specs/web.md` に Workflow guidance の節を追記し、`tests/prose_reference_gate.rs` を通す(Frontend Architecture 節に bullet 追記、cargo test 1378 件 green に gate 含む)
+- [x] `cargo fmt --check` / `cargo clippy --all-targets --all-features -- -D warnings` / `cargo test` / `cargo deny check` / 既存 E2E 7 本がすべて緑(fmt OK、clippy 問題なし、test 1378 件、deny 全項目 ok、e2e 12 テスト(既存 7 本 + 新 08)全 green)
 
 ## テスト戦略(t_wada スタイル Outside-In)
 
@@ -140,9 +140,9 @@ grep -n "postJson" src/web/assets/api.js
 - **i18n プレースホルダ**: `{time}` / `{seconds}` 等は en/ja で同一の名前にし、辞書パリティテストに乗せる。
 
 ## Definition of Done
-- [ ] 全 BDD シナリオが E2E または資産テストとして実装され、パスする(自動化できないシナリオはその理由と代替の担保手段を実装者メモに記す)
-- [ ] ①の 4 状態文言と完了表示、現在地行、言語切替が E2E で主張されている
-- [ ] サーバ・Rust コードに変更がないことが `git diff --stat src/web/*.rs` で確認できる
-- [ ] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check`、E2E 7 本 + 新 spec がすべて green
-- [ ] `docs/specs/web.md` 更新済み、`tests/prose_reference_gate.rs` 緑
+- [x] 全 BDD シナリオが E2E または資産テストとして実装され、パスする(自動化できないシナリオはその理由と代替の担保手段を実装者メモに記す)(「再解析→完了」「frozen」「現在地」「ja 切替」は e2e 08 が green。「未解析」「空解析」は起動時 auto-refresh で安定観測できないため落とし穴の (a) どおり資産テスト(辞書カタログ)で担保)
+- [x] ①の 4 状態文言と完了表示、現在地行、言語切替が E2E で主張されている(解析中(経過秒進行)/完了/現在地行/ja 切替は e2e 08 が主張。未解析/空解析/失敗の文言は設計決定どおり資産テストで両辞書担保)
+- [x] サーバ・Rust コードに変更がないことが `git diff --stat src/web/*.rs` で確認できる(差分は src/web/assets.rs のみ = 新資産の include_str! 登録と資産テスト追加。api.rs / server.rs / jobs.rs 等のサーバロジックは無変更)
+- [x] `cargo fmt --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo test`、`cargo deny check`、E2E 7 本 + 新 spec がすべて green(fmt OK / clippy 問題なし / test 1378 件 / deny 全項目 ok / e2e 12 テスト全 green)
+- [x] `docs/specs/web.md` 更新済み、`tests/prose_reference_gate.rs` 緑
 - [ ] コードレビュー完了・リファクタリング完了(グリーン後)

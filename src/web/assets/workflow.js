@@ -1,0 +1,406 @@
+/**
+ * Workflow guidance for saniwalens web: the 4-step band at the top of
+ * Overview, the one-line position marker under the nav on every other tab,
+ * and the in-page analyze run (`POST /api/analyze` -> shared job SSE ->
+ * auto re-fetch on completion).
+ *
+ * The band shows the order of work; vocabulary teaching stays with the
+ * existing glossary `?` popovers and explanation panels, which the two
+ * entries complement. Only step 1 carries a machine completion condition
+ * (`/api/meta` `session_count > 0` — a filter-independent value); steps 2-4
+ * show position only.
+ *
+ * The analyze job lives here as one module-level slot because this module
+ * owns its whole lifecycle: reloading the page intentionally drops it (the
+ * job registry is memory-only on the server), after which step 1 falls back
+ * to what `/api/meta` says. Re-render on phase change swaps the band and
+ * locator nodes in place, so no global render loop is coupled to the job.
+ *
+ * Security invariant (mirrors views.js): strictly `createElement` /
+ * `textContent` / `setAttribute`; no HTML string is ever injected.
+ */
+
+import { ApiError, postAnalyze } from "/assets/api.js";
+import { formatAnalyzedTime, t } from "/assets/i18n.js";
+import { subscribePlanEvents } from "/assets/optimize.js";
+
+const STEP_NUMERALS = ["①", "②", "③", "④"];
+const DEEP_DIVE_TABS = ["trend", "friction", "usage", "prompts", "sql"];
+
+function el(tag, className = "", text = null) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== null && text !== undefined) {
+    node.textContent = String(text);
+  }
+  return node;
+}
+
+/* ---- Pure state derivation ---- */
+
+/**
+ * Derive the four workflow steps from data the page already holds.
+ *
+ * Returns one entry per step: `{ id, state, status }` where `state` is
+ * `"idle" | "here" | "done" | "blocked"` and `status` (step 1 only) is the
+ * copy state: `"idle"` (never analyzed), `"empty"` (analyzed but 0 sessions),
+ * `"running"`, `"failed"`, or `"done"`. `here`/`blocked` mark the current
+ * position (`aria-current="step"`); at most one step can hold it because the
+ * blocked branch only applies to step 1 while every later branch requires
+ * step 1 to be done.
+ */
+export function deriveWorkflowSteps({ meta, tab, analyzeJob }) {
+  const phase = (analyzeJob && analyzeJob.phase) || null;
+  const analyzed = Boolean(meta && meta.analyzed_at);
+  const sessions = meta ? Number(meta.session_count ?? 0) : 0;
+  const frozen = Boolean(meta && meta.frozen);
+  let status;
+  if (phase === "running") {
+    status = "running";
+  } else if (phase === "failed") {
+    status = "failed";
+  } else if (!analyzed) {
+    status = "idle";
+  } else if (sessions > 0) {
+    status = "done";
+  } else {
+    status = "empty";
+  }
+  const onOverview = !tab || tab === "overview";
+  return [
+    {
+      id: "prepare",
+      status,
+      state:
+        status === "done"
+          ? "done"
+          : frozen
+            ? "blocked"
+            : onOverview
+              ? "here"
+              : "idle",
+    },
+    { id: "read", state: onOverview && status === "done" ? "here" : "idle" },
+    { id: "dig", state: DEEP_DIVE_TABS.includes(tab) ? "here" : "idle" },
+    { id: "optimize", state: tab === "optimize" ? "here" : "idle" },
+  ];
+}
+
+/* ---- Analyze job slot (one per page) + repaint ---- */
+
+let analyzeJob = null; // { jobId, phase: "running" | "failed", startedAt }
+let bandNotice = null; // { key, danger } one-line guidance inside step 1
+let elapsedTimer = null;
+let bandSlot = null; // { el, state, actions }
+let locatorSlot = null; // { el, state, actions }
+
+function stopElapsedTimer() {
+  if (elapsedTimer) {
+    clearInterval(elapsedTimer);
+    elapsedTimer = null;
+  }
+}
+
+/**
+ * Drive the elapsed-seconds copy with a local timer: analyze jobs emit only
+ * `started` and terminal frames, so there is no progress tail to subscribe
+ * to — the seconds come from the client clock against `startedAt`.
+ */
+function startElapsedTimer(node, lang) {
+  stopElapsedTimer();
+  const startedAt = (analyzeJob && analyzeJob.startedAt) || Date.now();
+  const paint = () => {
+    node.textContent = t(lang, "workflow.status_running", {
+      seconds: Math.max(0, Math.round((Date.now() - startedAt) / 1000)),
+    });
+  };
+  paint();
+  elapsedTimer = setInterval(paint, 1000);
+}
+
+/** Swap the mounted band/locator nodes in place after a phase change. */
+function repaint() {
+  if (bandSlot && bandSlot.el.isConnected) {
+    const fresh = buildBand(bandSlot.state, bandSlot.actions);
+    bandSlot.el.replaceWith(fresh);
+    bandSlot.el = fresh;
+  }
+  if (locatorSlot && locatorSlot.el.isConnected) {
+    const fresh = buildLocator(locatorSlot.state, locatorSlot.actions);
+    locatorSlot.el.replaceWith(fresh);
+    locatorSlot.el = fresh;
+  }
+}
+
+/* ---- In-page analyze run ---- */
+
+async function runAnalyze(state, actions) {
+  if (analyzeJob && analyzeJob.phase === "running") return;
+  bandNotice = null;
+  analyzeJob = { jobId: null, phase: "running", startedAt: Date.now() };
+  repaint();
+  let jobId = null;
+  try {
+    const accepted = await postAnalyze(
+      (state.filter && state.filter.harness) || undefined,
+    );
+    jobId = accepted && accepted.job_id;
+    if (!jobId) {
+      throw new ApiError(500, "invalid_analyze_response", "analyze carried no job id");
+    }
+    analyzeJob = { jobId, phase: "running", startedAt: analyzeJob.startedAt };
+    repaint();
+    await subscribePlanEvents(jobId, {
+      onEvent: () => {
+        // Analyze jobs emit started/done/error only; the terminal frames
+        // resolve or reject the subscription promise, so per-frame work is
+        // unnecessary here.
+      },
+    });
+    analyzeJob = null;
+    bandNotice = null;
+    stopElapsedTimer();
+    actions.onReload();
+  } catch (err) {
+    stopElapsedTimer();
+    if (err instanceof ApiError && err.status === 409) {
+      // The gate answers 409 without a job id, so these are guidance, never
+      // a stream to join.
+      analyzeJob = null;
+      bandNotice = {
+        key:
+          err.code === "already_running"
+            ? "workflow.already_running"
+            : err.code === "harness_locked"
+              ? "workflow.harness_locked"
+              : "workflow.frozen_reason",
+        danger: err.code === "harness_locked",
+      };
+      repaint();
+      return;
+    }
+    if (err instanceof ApiError && err.status === 404) {
+      analyzeJob = null;
+      bandNotice = { key: "workflow.job_lost", danger: true };
+      repaint();
+      return;
+    }
+    if (err instanceof ApiError && err.status === 401) {
+      analyzeJob = null;
+      bandNotice = null;
+      actions.onReload();
+      return;
+    }
+    analyzeJob = {
+      jobId,
+      phase: "failed",
+      startedAt: (analyzeJob && analyzeJob.startedAt) || Date.now(),
+    };
+    repaint();
+  }
+}
+
+/* ---- Band DOM ---- */
+
+function cliAnalyzeCommand(state) {
+  const harness = (state.filter && state.filter.harness) || "";
+  return harness && harness !== "claude"
+    ? `saniwalens --harness ${harness} analyze`
+    : "saniwalens analyze";
+}
+
+function appendCliAlternative(body, state) {
+  body.append(
+    el(
+      "p",
+      "workflow-cli-alt mono",
+      `${t(state.lang, "workflow.cli_alt")} ${cliAnalyzeCommand(state)}`,
+    ),
+  );
+}
+
+function buildPrepareBody(body, step, state, actions) {
+  const { lang } = state;
+  const frozen = Boolean(state.meta && state.meta.frozen);
+  if (bandNotice) {
+    const note = el(
+      "p",
+      `workflow-notice ${bandNotice.danger ? "workflow-notice-danger" : "workflow-notice-info"}`,
+      t(lang, bandNotice.key),
+    );
+    note.setAttribute("role", "status");
+    body.append(note);
+  }
+
+  if (step.status === "running") {
+    const line = el("p", "workflow-status workflow-status-running");
+    line.setAttribute("role", "status");
+    body.append(line);
+    startElapsedTimer(line, lang);
+    return;
+  }
+  if (step.status === "failed") {
+    const line = el("p", "workflow-status workflow-status-failed", t(lang, "workflow.status_failed"));
+    line.setAttribute("role", "alert");
+    body.append(line);
+    const retry = el("button", "btn-secondary workflow-retry", t(lang, "workflow.retry"));
+    retry.type = "button";
+    retry.addEventListener("click", () => runAnalyze(state, actions));
+    body.append(retry);
+    return;
+  }
+  if (step.status === "empty") {
+    body.append(el("p", "workflow-status", t(lang, "workflow.status_empty")));
+    appendCliAlternative(body, state);
+    return;
+  }
+  if (step.status === "done") {
+    body.append(
+      el(
+        "p",
+        "workflow-status workflow-status-done",
+        t(lang, "workflow.status_done", {
+          time: formatAnalyzedTime(state.meta && state.meta.analyzed_at),
+        }),
+      ),
+    );
+    const again = el("button", "workflow-reanalyze", t(lang, "workflow.reanalyze"));
+    again.type = "button";
+    again.disabled = frozen;
+    again.addEventListener("click", () => runAnalyze(state, actions));
+    body.append(again);
+    if (frozen) {
+      body.append(el("p", "workflow-frozen-note", t(lang, "workflow.frozen_reason")));
+      appendCliAlternative(body, state);
+    }
+    return;
+  }
+  // Never analyzed: the band's primary entry point.
+  const run = el("button", "btn-primary workflow-run", t(lang, "workflow.run_analyze"));
+  run.type = "button";
+  run.disabled = frozen;
+  run.addEventListener("click", () => runAnalyze(state, actions));
+  body.append(run);
+  if (frozen) {
+    body.append(el("p", "workflow-frozen-note", t(lang, "workflow.frozen_reason")));
+    appendCliAlternative(body, state);
+  }
+}
+
+function buildReadBody(body, state, actions) {
+  const link = el("button", "workflow-link", t(state.lang, "workflow.open_health"));
+  link.type = "button";
+  link.addEventListener("click", () => {
+    actions.onNavChange("overview");
+    const target = document.getElementById("health-section");
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+  body.append(link);
+}
+
+function buildDigBody(body, state, actions) {
+  const row = el("div", "workflow-dig-links");
+  for (const tab of DEEP_DIVE_TABS) {
+    const link = el("button", "workflow-link", t(state.lang, `nav.${tab}`));
+    link.type = "button";
+    link.addEventListener("click", () => actions.onNavChange(tab));
+    row.append(link);
+  }
+  body.append(row);
+}
+
+function buildOptimizeBody(body, state, actions) {
+  const link = el("button", "workflow-link", t(state.lang, "nav.optimize"));
+  link.type = "button";
+  link.addEventListener("click", () => actions.onNavChange("optimize"));
+  body.append(link);
+  body.append(el("p", "workflow-note", t(state.lang, "workflow.step_optimize_note")));
+}
+
+function buildStepCard(step, idx, state, actions) {
+  const card = el("article", `workflow-step workflow-${step.state}`);
+  if (step.state === "here" || step.state === "blocked") {
+    card.setAttribute("aria-current", "step");
+  }
+  const head = el("div", "workflow-step-head");
+  const num = el("span", "workflow-num", STEP_NUMERALS[idx]);
+  num.setAttribute("aria-hidden", "true");
+  head.append(num, el("span", "workflow-step-name", t(state.lang, `workflow.step_${step.id}`)));
+  card.append(head);
+  const body = el("div", "workflow-step-body");
+  if (step.id === "prepare") buildPrepareBody(body, step, state, actions);
+  else if (step.id === "read") buildReadBody(body, state, actions);
+  else if (step.id === "dig") buildDigBody(body, state, actions);
+  else buildOptimizeBody(body, state, actions);
+  card.append(body);
+  return card;
+}
+
+function buildBand(state, actions) {
+  stopElapsedTimer();
+  const nav = el("nav", "workflow-band");
+  nav.setAttribute("aria-label", t(state.lang, "workflow.band_label"));
+  const steps = deriveWorkflowSteps({
+    meta: state.meta,
+    tab: state.tab,
+    analyzeJob,
+  });
+  steps.forEach((step, idx) => {
+    nav.append(buildStepCard(step, idx, state, actions));
+  });
+  return nav;
+}
+
+/** The persistent 4-step band; mounted at the top of Overview. */
+export function renderWorkflowBand(state, actions) {
+  const nav = buildBand(state, actions);
+  bandSlot = { el: nav, state, actions };
+  return nav;
+}
+
+/* ---- Locator line DOM (other tabs) ---- */
+
+function buildLocator(state, actions) {
+  const { lang } = state;
+  const nav = el("nav", "workflow-locator");
+  nav.setAttribute("aria-label", t(lang, "workflow.locator_label"));
+  const steps = deriveWorkflowSteps({
+    meta: state.meta,
+    tab: state.tab,
+    analyzeJob,
+  });
+  steps.forEach((step, idx) => {
+    if (idx > 0) {
+      const arrow = el("span", "workflow-locator-arrow", "→");
+      arrow.setAttribute("aria-hidden", "true");
+      nav.append(arrow);
+    }
+    const mark =
+      step.state === "done"
+        ? t(lang, "workflow.locator_done")
+        : step.state === "here"
+          ? t(lang, "workflow.locator_here")
+          : "";
+    const entry = el(
+      "span",
+      `workflow-locator-step workflow-${step.state}`,
+      `${STEP_NUMERALS[idx]}${mark} ${t(lang, `workflow.step_${step.id}`)}`,
+    );
+    if (step.state === "here" || step.state === "blocked") {
+      entry.setAttribute("aria-current", "step");
+    }
+    nav.append(entry);
+  });
+  const back = el("button", "workflow-link workflow-locator-back", t(lang, "workflow.locator_back"));
+  back.type = "button";
+  back.addEventListener("click", () => actions.onNavChange("overview"));
+  nav.append(back);
+  return nav;
+}
+
+/** The one-line position marker; mounted directly under the nav. */
+export function renderWorkflowLocator(state, actions) {
+  const nav = buildLocator(state, actions);
+  locatorSlot = { el: nav, state, actions };
+  return nav;
+}

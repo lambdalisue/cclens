@@ -338,6 +338,27 @@ DNS rebinding) and local argv snooping:
   directives) invalidates the previous plan's result/selection/preview so old
   diffs can never be applied against new conditions. Pinned by
   `tests/web_asset_contracts.rs`.
+- **Workflow band & in-page analyze (`src/web/assets/workflow.js`)**: The
+  Overview opens with a four-step band (prepare → read → dig → optimize) that
+  gives a session a working order, not another metric. Only step 1 carries a
+  machine completion condition — `/api/meta`'s `session_count`, the
+  filter-independent store count (the doctor's numbers are post-filter and
+  would make the step lie) — while steps 2-4 are position with jump links, and
+  a one-line locator under the nav takes over on every other tab; the two
+  never coexist. The in-page analyze keeps its job in one module-level slot:
+  `POST /api/analyze` → 202 with a job id → the shared job SSE, whose analyze
+  stream emits no progress frames, so the elapsed-seconds copy runs on a
+  client timer. The 409 answers (`already_running`, `frozen_mode`,
+  `harness_locked`) render as guidance — they name a state, not a failure —
+  404 as a lost-job alert, and completion reloads through the existing
+  `onReload` route so the screen keeps one data path under the
+  async-generation discipline above. The job registry is memory-only on the
+  server: a page reload intentionally drops the job, and step 1 falls back to
+  what `/api/meta` says. Phase changes repaint by swapping the band/locator
+  nodes in place, so the global render loop stays decoupled from the job.
+  Dictionary coverage (`workflow.*` in en/ja) and the module's DOM-security
+  invariants are pinned in `src/web/assets.rs`; the live run, frozen guard,
+  and cross-tab locator by `e2e/tests/08-workflow-guide.spec.ts`.
 - **CLI command quoting (`src/web/assets/views.js`)**: The clipboard is the
   one route a rendered command takes into the user's shell, so every value
   the UI interpolates into a copyable command must survive a paste. One

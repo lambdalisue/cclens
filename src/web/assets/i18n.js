@@ -587,6 +587,30 @@ export const DICTIONARIES = {
     "snapshot.overhead_line": "Config {config} tok, floor {floor} tok, residual {residual} tok",
     "footer.privacy": "Local loopback only · zero external requests · token kept in JS memory only",
     "footer.store": "Store: {path}",
+    "workflow.band_label": "Workflow",
+    "workflow.step_prepare": "Prepare data",
+    "workflow.step_read": "Read the health check",
+    "workflow.step_dig": "Dig into what matters",
+    "workflow.step_optimize": "Optimize and apply",
+    "workflow.step_optimize_note": "Config edits apply safely with rollback.",
+    "workflow.status_idle": "No analysis yet. Run it here to begin.",
+    "workflow.status_empty": "Analyzed, but no sessions were found. Import data with the CLI below, then Reload.",
+    "workflow.status_running": "Analyzing… ({seconds}s)",
+    "workflow.status_failed": "Analysis failed.",
+    "workflow.status_done": "Analyzed {time}",
+    "workflow.run_analyze": "Run analysis",
+    "workflow.reanalyze": "Re-analyze",
+    "workflow.retry": "Retry",
+    "workflow.frozen_reason": "Unavailable: the server runs with --frozen.",
+    "workflow.cli_alt": "Or analyze from a terminal:",
+    "workflow.already_running": "An analysis is already running. Reload when it finishes.",
+    "workflow.job_lost": "The analysis job is gone — the server may have restarted.",
+    "workflow.harness_locked": "The store is locked to one harness via --db.",
+    "workflow.open_health": "Open Health Check",
+    "workflow.locator_label": "Workflow position",
+    "workflow.locator_here": "(here)",
+    "workflow.locator_done": "✓",
+    "workflow.locator_back": "Back to Overview",
   },
   ja: {
     "app.title": "saniwalens",
@@ -1018,6 +1042,30 @@ export const DICTIONARIES = {
     "snapshot.overhead_line": "設定 {config} tok、下限 {floor} tok、残余 {residual} tok",
     "footer.privacy": "127.0.0.1 ローカル完結 · 外部通信ゼロ · トークンは JS メモリ内のみ保持",
     "footer.store": "ストア: {path}",
+    "workflow.band_label": "作業フロー",
+    "workflow.step_prepare": "データを用意",
+    "workflow.step_read": "健康診断を読む",
+    "workflow.step_dig": "気になるところを掘り下げる",
+    "workflow.step_optimize": "最適化して適用",
+    "workflow.step_optimize_note": "設定の書き換えは安全に適用・ロールバックできます。",
+    "workflow.status_idle": "まだ解析されていません。ここから実行して始めましょう。",
+    "workflow.status_empty": "解析済みですがセッションが見つかりません。下の CLI でデータを取り込んでから Reload してください。",
+    "workflow.status_running": "解析中… ({seconds}秒)",
+    "workflow.status_failed": "解析に失敗しました。",
+    "workflow.status_done": "解析済み {time}",
+    "workflow.run_analyze": "解析を実行",
+    "workflow.reanalyze": "再解析",
+    "workflow.retry": "再試行",
+    "workflow.frozen_reason": "利用できません: サーバが --frozen で起動しています。",
+    "workflow.cli_alt": "ターミナルから解析する場合:",
+    "workflow.already_running": "既に解析が走っています。完了したら Reload してください。",
+    "workflow.job_lost": "解析ジョブが見つかりません — サーバが再起動した可能性があります。",
+    "workflow.harness_locked": "ストアが --db で 1 ハーネスに固定されています。",
+    "workflow.open_health": "健康診断を開く",
+    "workflow.locator_label": "作業フローの現在地",
+    "workflow.locator_here": "(ここ)",
+    "workflow.locator_done": "✓",
+    "workflow.locator_back": "Overview に戻る",
   },
 };
 
@@ -1043,6 +1091,21 @@ export function formatTokens(n) {
     return `${(num / 1e3).toFixed(1)}k`;
   }
   return String(Math.round(num));
+}
+
+/**
+ * Render the store's `analyzed_at` timestamp (RFC 3339 UTC) as a stable
+ * `YYYY-MM-DD HH:MM:SS UTC` display form; other shapes pass through with the
+ * `T` separator spaced out.
+ */
+export function formatAnalyzedTime(iso) {
+  if (!iso) return "";
+  const trimmed = String(iso).trim();
+  const utc = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|\+00:00)?$/i.exec(trimmed);
+  if (utc) {
+    return `${utc[1]} ${utc[2]} UTC`;
+  }
+  return trimmed.replace("T", " ");
 }
 
 export function glossaryEntry(lang, termKey) {

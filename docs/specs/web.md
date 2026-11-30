@@ -226,7 +226,12 @@ unjustified dependency cost.
     its worker at the deadline, and a body that arrives late is answered with
     `408 Request Timeout` (`code: body_read_timeout`) and a closed socket. A
     declared body above `MAX_BODY_BYTES` takes the fast path (the router
-    answers `413`); bodies `tiny_http` already buffered are unaffected.
+    answers `413`); bodies `tiny_http` already buffered are unaffected. The
+    reader thread itself is detached and lives until the body completes or
+    the socket closes: the deadline frees the request worker, not the
+    reader, so a client that never stops sending pins only its own reader
+    thread and socket — bounded by the peer, acceptable for a loopback-only
+    server behind the token gate.
   - Long-lived SSE streams (`GET /api/jobs/:id/events`, Slice 3 Task 1 ―
     Landed) run on a separate bounded pool (max 4 concurrent streams, enforced
     by the registry; excess streams get `429 Too Many Requests`) and pull one

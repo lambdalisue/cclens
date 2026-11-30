@@ -1545,6 +1545,139 @@ fn gated_analyze_hook(
     (hook, started_rx)
 }
 
+/// A server started with a configured `db` (the `config.toml` db), switchable
+/// across harnesses.
+fn synthetic_config_with_config_db(
+    dir: &Path,
+    config_db: PathBuf,
+    analyze: AnalyzeHook,
+) -> WebStateConfig {
+    let mut config = synthetic_config_with_analyze(dir, None, false, analyze);
+    config.config_db = Some(config_db);
+    config
+}
+
+/// A minimal store stamped for one harness, enough for the harness guard.
+fn seed_empty_store_as(db_path: &Path, harness: &str) {
+    let mut store = Store::open(db_path, OpenMode::ReadWrite).unwrap();
+    store.set_meta("harness", harness).unwrap();
+}
+
+/// With a configured `db`, a switched harness must resolve to its OWN store:
+/// the config db path is never opened, and a missing own store is answered
+/// (`store_not_found`) instead of materialized by the worker's ReadWrite open.
+#[test]
+fn integration_config_db_never_leaks_into_a_switched_harness_analyze() {
+    let dir = ScratchDir::new("saniwalens-web-int", "config-db-gate-analyze");
+    let config_db = dir.join("claude-from-config.db");
+    assert!(!config_db.exists(), "precondition: the config db is absent");
+
+    // Mimics `cli::run_analyze`: opens whichever path the resolution handed
+    // over with ReadWrite, so the test observes the resolved path itself.
+    let hook: AnalyzeHook = Arc::new(|_, _, db: &Path| {
+        Store::open(db, OpenMode::ReadWrite)?;
+        Ok(AnalyzeStats {
+            sessions: 0,
+            skipped: 0,
+            spans_total: 0,
+            surface_count: 0,
+            denials: 0,
+        })
+    });
+    let config = synthetic_config_with_config_db(&dir, config_db.clone(), hook);
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    // Scenario: the switched harness has no store of its own -> an explicit
+    // not-found, and the config db path stays untouched.
+    let body = serde_json::to_vec(&serde_json::json!({ "harness": "opencode" })).unwrap();
+    let resp = post_analyze(addr, &token, &body);
+    assert_eq!(resp.status, 404, "{}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(resp.json()["error"]["code"], "store_not_found");
+    assert!(
+        !config_db.exists(),
+        "the config db path was materialized by a switched harness"
+    );
+
+    // Scenario: with its OWN store present, the switched harness analyzes
+    // into its own store, still never touching the config db path.
+    let own_db = dir
+        .join("state")
+        .join("saniwalens")
+        .join("saniwalens-opencode.db");
+    seed_empty_store_as(&own_db, "opencode");
+    let resp = post_analyze(addr, &token, &body);
+    assert_eq!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+    let job_id = resp.json()["job_id"].as_str().expect("job_id").to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while handle.state().jobs.is_done(&job_id) != Some(true) {
+        assert!(Instant::now() < deadline, "opencode analyze never finished");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !config_db.exists(),
+        "the config db path was touched by a switched harness"
+    );
+    assert!(
+        own_db.exists(),
+        "the switched harness analyzed its own store"
+    );
+
+    handle.shutdown();
+}
+
+/// The configured `db` serves the default harness as before: a switched
+/// harness's plan must follow the same resolution rule and refuse its own
+/// missing store instead of planning against the configured (claude) store.
+#[test]
+fn integration_config_db_never_leaks_into_a_switched_harness_plan() {
+    let dir = ScratchDir::new("saniwalens-web-int", "config-db-gate-plan");
+    let config_db = dir.join("claude-from-config.db");
+    seed_empty_store_as(&config_db, "claude");
+
+    let hook: AnalyzeHook = Arc::new(|_, _, _| {
+        Ok(AnalyzeStats {
+            sessions: 0,
+            skipped: 0,
+            spans_total: 0,
+            surface_count: 0,
+            denials: 0,
+        })
+    });
+    let config = synthetic_config_with_config_db(&dir, config_db.clone(), hook);
+    let handle = ServerHandle::spawn(config, 0).unwrap();
+    let addr = handle.addr();
+    let launch_url = handle.issue_launch_url().unwrap();
+    let token = exchange_token(addr, &launch_url);
+
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let body = serde_json::to_vec(&serde_json::json!({ "harness": "opencode" })).unwrap();
+    let resp = send_http(
+        addr,
+        "POST",
+        "/api/optimize/plan",
+        &[
+            ("Origin", origin.as_str()),
+            ("X-Saniwalens-Token", &token),
+            ("Content-Type", "application/json"),
+        ],
+        &body,
+    );
+    // The switched harness's own store is absent: refuse before any job
+    // starts, rather than opening the configured claude store in the worker.
+    assert_eq!(resp.status, 404, "{}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(resp.json()["error"]["code"], "store_not_found");
+    assert_eq!(
+        handle.state().jobs.len(),
+        0,
+        "a refused plan must not claim a job"
+    );
+
+    handle.shutdown();
+}
+
 /// An open SSE stream: headers already consumed, body chunks read incrementally
 /// so the test can assert progress arrived before completion.
 struct OpenSse {

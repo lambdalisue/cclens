@@ -142,9 +142,11 @@ fn open_readonly_store(
     harness: Harness,
 ) -> Result<(PathBuf, Option<Store>), WebError> {
     let env = state.session_env();
-    let config_db = (harness == state.default_harness)
-        .then_some(state.config_db.as_deref())
-        .flatten();
+    let config_db = crate::web::config_db_for_harness(
+        harness,
+        state.default_harness,
+        state.config_db.as_deref(),
+    );
     let db_path = crate::session::Session::resolve_frozen_path(
         &harness,
         state.explicit_db.clone(),
@@ -735,10 +737,15 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
         return Ok(RawResponse::new(409, "application/json", body));
     }
     let env = state.session_env();
+    let config_db = crate::web::config_db_for_harness(
+        resolved.harness,
+        state.default_harness,
+        state.config_db.as_deref(),
+    );
     let db_path = crate::session::Session::resolve_frozen_path(
         &resolved.harness,
         state.explicit_db.clone(),
-        state.config_db.as_deref(),
+        config_db,
         &env,
     )
     .map_err(WebError::Internal)?;

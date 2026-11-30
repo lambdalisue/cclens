@@ -5,7 +5,7 @@
 //! stays isolated in a thin adapter (`docs/specs/web.md`).
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -82,6 +82,20 @@ impl WebStateConfig {
             timeouts: self.timeouts,
         })
     }
+}
+
+/// Which `config.toml` `db` a harness's store resolution may apply: only the
+/// default harness's. A configured `db` names ONE harness's store file, so a
+/// switched harness must never resolve to it — its analyze would open (and
+/// `ReadWrite` materialize) the wrong store. Pure over its inputs, and the
+/// single gate every store-resolving route (open / readonly / analyze / plan)
+/// goes through; `--db` precedence is resolved by the caller, not here.
+pub(crate) fn config_db_for_harness(
+    harness: Harness,
+    default_harness: Harness,
+    config_db: Option<&Path>,
+) -> Option<&Path> {
+    (harness == default_harness).then_some(config_db).flatten()
 }
 
 /// Shared read-only configuration and transient auth state for the Web server.

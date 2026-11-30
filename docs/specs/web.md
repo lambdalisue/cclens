@@ -110,6 +110,16 @@ server would serialize concurrent reads and block during `analyze`.
   secondary harness's SQLite file does not yet exist on disk, API handlers
   return `200 OK` with `store_exists: false, empty: true` instead of failing or
   creating an empty database.
+- **Configured `db` gates to the default harness**: A `db` written in
+  `config.toml` (`WebState::config_db`) names ONE harness's store file, so every
+  store-resolving route (read opens, `POST /api/analyze`,
+  `POST /api/optimize/plan`) applies it only when the target harness equals the
+  default (`web::config_db_for_harness`); a switched harness resolves to its own
+  per-harness file. With a configured `db`, a switched harness without its own
+  store is answered `404 store_not_found` — analyze and plan never open (and
+  analyze's `ReadWrite` never materializes) the configured path for another
+  harness. The default harness's behavior, including bootstrapping its
+  configured store, is unchanged.
 - **Explicit `--db` lock**: When `--db <path>` is passed explicitly, the server
   binds to that single store and disables harness switching
   (`harness_switchable: false` in `GET /api/meta`; requests naming another

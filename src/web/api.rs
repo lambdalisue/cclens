@@ -246,9 +246,11 @@ fn open_store_for_harness(
     harness: Harness,
 ) -> Result<(PathBuf, Option<Store>), WebError> {
     let env = state.session_env();
-    let config_db = (harness == state.default_harness)
-        .then_some(state.config_db.as_deref())
-        .flatten();
+    let config_db = crate::web::config_db_for_harness(
+        harness,
+        state.default_harness,
+        state.config_db.as_deref(),
+    );
     let db_path = crate::session::Session::resolve_frozen_path(
         &harness,
         state.explicit_db.clone(),
@@ -959,13 +961,32 @@ pub(crate) fn handle_analyze(
     // short-lived ReadOnly open that is dropped before the worker starts — the
     // shared state never holds an open Store.
     let env = state.session_env();
+    let config_db = crate::web::config_db_for_harness(
+        harness,
+        state.default_harness,
+        state.config_db.as_deref(),
+    );
     let db_path = crate::session::Session::resolve_frozen_path(
         &harness,
         state.explicit_db.clone(),
-        state.config_db.as_deref(),
+        config_db,
         &env,
     )
     .map_err(WebError::Internal)?;
+    // A configured `db` pins the store layout: a switched harness without its
+    // own store is a not-found, never a ReadWrite materialization of a
+    // surprising path (the plan route refuses the same way). The default
+    // harness keeps bootstrapping its configured store here.
+    if state.explicit_db.is_none()
+        && state.config_db.is_some()
+        && harness != state.default_harness
+        && !db_path.exists()
+    {
+        return Err(WebError::ResourceNotFound {
+            code: "store_not_found",
+            message: format!("no analyzed store found for harness '{}'", harness.label()),
+        });
+    }
     let projects = read_projects_dir_best_effort(&db_path);
 
     let job_id = new_job_id();
@@ -1511,7 +1532,8 @@ mod tests {
     use crate::store::{IngestBatch, OpenMode, SessionMeta, Store};
     use crate::web::{
         CSP_HEADER_VALUE, EXCHANGE_TTL, ExchangeStore, MAX_BODY_BYTES, Method, RawRequest,
-        RawResponse, SessionToken, WebState, handle_request_at, handle_request_at_epoch,
+        RawResponse, SessionToken, WebState, config_db_for_harness, handle_request_at,
+        handle_request_at_epoch,
     };
 
     const PORT: u16 = 4567;
@@ -3061,6 +3083,35 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn config_db_applies_only_to_the_default_harness() {
+        let config_db = Path::new("/tmp/example/claude-from-config.db");
+
+        // The default harness consumes the configured db.
+        assert_eq!(
+            config_db_for_harness(Harness::Claude, Harness::Claude, Some(config_db)),
+            Some(config_db)
+        );
+        // A switched harness never does: a config `db` names one harness's
+        // store file, and pointing another harness's analyze/plan at it would
+        // read or (ReadWrite) create the wrong store.
+        assert_eq!(
+            config_db_for_harness(Harness::Opencode, Harness::Claude, Some(config_db)),
+            None
+        );
+        // No configured db: nothing to apply either way.
+        assert_eq!(
+            config_db_for_harness(Harness::Claude, Harness::Claude, None),
+            None
+        );
+        assert_eq!(
+            config_db_for_harness(Harness::Opencode, Harness::Claude, None),
+            None
+        );
+        // The gate decides only config_db; explicit_db stays a separate
+        // resolution argument so `--db` precedence is untouched.
     }
 
     #[test]

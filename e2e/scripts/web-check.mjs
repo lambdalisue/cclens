@@ -32,9 +32,14 @@ for (const name of assetFiles) {
 if (failed) process.exit(1);
 console.log(`[web-check] syntax ok for ${assetFiles.length} assets`);
 
-const testFiles = ["keydiff.test.mjs", "i18n-parity.test.mjs"].map((name) =>
-  fileURLToPath(new URL(name, import.meta.url)),
-);
+const testFiles = [
+  "keydiff.test.mjs",
+  "i18n-parity.test.mjs",
+  // junit aggregate core + pinned real-output shape (PBI 06). Fixture-based,
+  // no live junit.xml needed, so they are safe before npm ci.
+  "junitagg.test.mjs",
+  "junit-shape.test.mjs",
+].map((name) => fileURLToPath(new URL(name, import.meta.url)));
 const tests = spawnSync(process.execPath, ["--test", ...testFiles], {
   stdio: "inherit",
 });

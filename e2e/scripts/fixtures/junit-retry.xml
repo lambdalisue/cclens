@@ -1,0 +1,115 @@
+<!-- Real Playwright 1.65.1 output of the throwaway retry probe described in
+     e2e/README.md (a spec deleted after the run: 1 flaky pass, 1 pass,
+     1 fail, retries: 1, junit includeRetries: true). Only edit: the two
+     absolute stack-trace paths were normalized to repo-relative. Pinned by
+     junit-shape.test.mjs — regenerate via the probe recipe there, never by
+     hand. -->
+<testsuites id="" name="" tests="3" failures="1" skipped="0" errors="0" time="1.180752">
+<testsuite name="99-junit-probe.spec.ts" timestamp="2026-12-01T14:46:24.545Z" hostname="chromium" tests="3" failures="1" skipped="0" time="0.021" errors="0">
+<testcase name="probe: passes on retry" classname="99-junit-probe.spec.ts" time="0.003">
+<flakyFailure message="intentional one-shot probe failure (synthetic, throwaway spec)" type="expect.toBe" time="0.006">
+<stackTrace>
+<![CDATA[Error: intentional one-shot probe failure (synthetic, throwaway spec)
+
+expect(received).toBe(expected) // Object.is equality
+
+Expected: "passed on retry"
+Received: "first attempt"
+    at e2e/tests/99-junit-probe.spec.ts:12:8]]>
+</stackTrace>
+<system-out>
+<![CDATA[
+[[ATTACHMENT|99-junit-probe-probe-passes-on-retry-chromium/error-context.md]]
+
+[[ATTACHMENT|99-junit-probe-probe-passes-on-retry-chromium/trace.zip]]
+]]>
+</system-out>
+</flakyFailure>
+</testcase>
+<testcase name="probe: always green" classname="99-junit-probe.spec.ts" time="0.003">
+</testcase>
+<testcase name="probe: always fails" classname="99-junit-probe.spec.ts" time="0.003">
+<system-out>
+<![CDATA[
+[[ATTACHMENT|99-junit-probe-probe-always-fails-chromium/error-context.md]]
+
+[[ATTACHMENT|99-junit-probe-probe-always-fails-chromium/trace.zip]]
+]]>
+</system-out>
+<rerunFailure message="intentional always-fail probe (synthetic, throwaway spec)" type="expect.toBe" time="0.006">
+<stackTrace>
+<![CDATA[Error: intentional always-fail probe (synthetic, throwaway spec)
+
+expect(received).toBe(expected) // Object.is equality
+
+Expected: "something else"
+Received: "probe"
+    at e2e/tests/99-junit-probe.spec.ts:24:6]]>
+</stackTrace>
+<system-out>
+<![CDATA[
+[[ATTACHMENT|99-junit-probe-probe-always-fails-chromium-retry1/error-context.md]]
+
+[[ATTACHMENT|99-junit-probe-probe-always-fails-chromium-retry1/trace.zip]]
+]]>
+</system-out>
+</rerunFailure>
+<failure message="intentional always-fail probe (synthetic, throwaway spec)" type="expect.toBe">
+<![CDATA[  [chromium] › 99-junit-probe.spec.ts:21:1 › probe: always fails ───────────────────────────────────
+
+    Error: intentional always-fail probe (synthetic, throwaway spec)
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: "something else"
+    Received: "probe"
+
+      22 |   expect("probe", {
+      23 |     message: "intentional always-fail probe (synthetic, throwaway spec)",
+    > 24 |   }).toBe("something else");
+         |      ^
+      25 | });
+      26 |
+        at e2e/tests/99-junit-probe.spec.ts:24:6
+
+    Error Context: ../test-results/99-junit-probe-probe-always-fails-chromium/error-context.md
+
+    attachment #2: trace (application/zip) ─────────────────────────────────────────────────────────
+    ../test-results/99-junit-probe-probe-always-fails-chromium/trace.zip
+    Usage:
+
+        npx playwright show-trace ../test-results/99-junit-probe-probe-always-fails-chromium/trace.zip
+
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+
+    Retry #1 ───────────────────────────────────────────────────────────────────────────────────────
+
+    Error: intentional always-fail probe (synthetic, throwaway spec)
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: "something else"
+    Received: "probe"
+
+      22 |   expect("probe", {
+      23 |     message: "intentional always-fail probe (synthetic, throwaway spec)",
+    > 24 |   }).toBe("something else");
+         |      ^
+      25 | });
+      26 |
+        at e2e/tests/99-junit-probe.spec.ts:24:6
+
+    Error Context: ../test-results/99-junit-probe-probe-always-fails-chromium-retry1/error-context.md
+
+    attachment #2: trace (application/zip) ─────────────────────────────────────────────────────────
+    ../test-results/99-junit-probe-probe-always-fails-chromium-retry1/trace.zip
+    Usage:
+
+        npx playwright show-trace ../test-results/99-junit-probe-probe-always-fails-chromium-retry1/trace.zip
+
+    ────────────────────────────────────────────────────────────────────────────────────────────────
+]]>
+</failure>
+</testcase>
+</testsuite>
+</testsuites>

@@ -1,0 +1,9 @@
+<!-- Real Playwright 1.65.1 output of `npx playwright test tests/01-smoke.spec.ts`
+     (all green). Pinned by junit-shape.test.mjs — regenerate from a real run,
+     never by hand. -->
+<testsuites id="" name="" tests="1" failures="0" skipped="0" errors="0" time="2.625571">
+<testsuite name="01-smoke.spec.ts" timestamp="2026-12-01T14:45:43.214Z" hostname="chromium" tests="1" failures="0" skipped="0" time="0.874" errors="0">
+<testcase name="launch, exchange, overview, EN/JA toggle" classname="01-smoke.spec.ts" time="0.874">
+</testcase>
+</testsuite>
+</testsuites>

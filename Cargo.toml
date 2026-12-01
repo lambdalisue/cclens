@@ -54,7 +54,7 @@ ctrlc = { version = "3", features = ["termination"] }
 # idempotence, glob budget determinism, time round-trips): the boundary
 # values these fixtures hand-write are exactly what a generator produces.
 proptest = "1"
-criterion = { version = "0.5", default-features = false }
+criterion = { version = "0.8", default-features = false }
 
 [[bench]]
 name = "hot_paths"

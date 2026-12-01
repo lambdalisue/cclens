@@ -371,11 +371,22 @@ impl JobState {
     }
 }
 
-/// The job holding a harness's in-flight guard.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The job holding a harness's in-flight guard. `started_at_ms` is the
+/// epoch time the guard was claimed, so a page that joins the run late
+/// counts its elapsed seconds from the real start, not from the join.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RunningJob {
     pub job_id: String,
     pub kind: JobKind,
+    pub started_at_ms: u64,
+}
+
+fn epoch_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 struct Inner {
@@ -429,6 +440,7 @@ impl JobManager {
             RunningJob {
                 job_id: job_id.to_string(),
                 kind,
+                started_at_ms: epoch_ms_now(),
             },
         );
         guard.order.push_back(job_id.to_string());
@@ -755,12 +767,14 @@ mod tests {
         let jobs = manager();
         assert_eq!(jobs.running_job(Harness::Opencode), None);
         assert!(jobs.try_start("plan-1", Harness::Opencode, JobKind::Plan));
-        assert_eq!(
-            jobs.running_job(Harness::Opencode),
-            Some(RunningJob {
-                job_id: "plan-1".to_string(),
-                kind: JobKind::Plan,
-            })
+        let running = jobs
+            .running_job(Harness::Opencode)
+            .expect("plan-1 holds the guard");
+        assert_eq!(running.job_id, "plan-1");
+        assert_eq!(running.kind, JobKind::Plan);
+        assert!(
+            running.started_at_ms > 0,
+            "the claim records its epoch time"
         );
         assert_eq!(jobs.running_job(Harness::Claude), None);
         jobs.finish(

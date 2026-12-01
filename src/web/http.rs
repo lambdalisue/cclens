@@ -167,6 +167,8 @@ impl WebError {
             job_id: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             job_kind: Option<crate::web::jobs::JobKind>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            job_started_at_ms: Option<u64>,
         }
 
         let status = self.status_code();
@@ -211,6 +213,7 @@ impl WebError {
                 failure,
                 job_id: running.map(|job| job.job_id.as_str()),
                 job_kind: running.map(|job| job.kind),
+                job_started_at_ms: running.map(|job| job.started_at_ms),
             },
         })
         .unwrap_or_else(|_| {

@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { makeTempHome } from "../helpers/seed.js";
 import { seedOpencodeDb, bumpOpencodeSessions } from "../helpers/opencode-seed.js";
-import { startWeb, stopWeb, type WebServer } from "../helpers/server.js";
+import { startWeb, stopWeb, apiHeaders, type WebServer } from "../helpers/server.js";
 import { gotoWithExchange } from "../helpers/auth.js";
 
 /**
@@ -127,30 +127,37 @@ async function slowAnalyzeHome(prefix: string) {
   return { home, dbPath };
 }
 
-test("a reload during an analyze rejoins its stream and keeps the digest moving", async ({
+test("starting an analyze another client already runs joins it with the real elapsed time", async ({
   page,
 }) => {
   test.setTimeout(180_000);
-  const { home, dbPath } = await slowAnalyzeHome("progress-digest-rejoin");
+  const { home, dbPath } = await slowAnalyzeHome("progress-digest-join");
   const srv: WebServer = await startWeb(home, ["--harness", "opencode"]);
   try {
     await gotoWithExchange(page, srv.launchUrl);
     const again = page.locator(".workflow-band .workflow-reanalyze");
     await expect(again).toBeVisible();
-    await bumpOpencodeSessions(dbPath);
-    await again.click();
-    await expect(page.locator(".workflow-progress")).toContainText(/sessions \d+\/\d+/, {
-      timeout: 30_000,
-    });
 
-    await page.reload();
-    // The reloaded page does not know the run; starting one joins it instead
-    // of stopping at "already running".
-    await page.locator(".workflow-band .workflow-reanalyze").click();
+    // Another client starts the run after this page booted, so the page
+    // only learns about it from the 409 its own start request gets.
+    await bumpOpencodeSessions(dbPath);
+    const token = await page.evaluate(() => window.sessionStorage.getItem("saniwalens:session"));
+    const origin = `http://127.0.0.1:${srv.port}`;
+    const started = await fetch(`${origin}/api/analyze`, {
+      method: "POST",
+      headers: { ...apiHeaders(token ?? ""), Origin: origin },
+      body: "{}",
+    });
+    expect(started.status).toBe(202);
+    await page.waitForTimeout(3_000);
+
+    await again.click();
     const progress = page.locator(".workflow-progress");
-    await expect(progress).toBeVisible({ timeout: 10_000 });
-    await expect(progress).toContainText(/ — \d+s/);
+    await expect(progress).toContainText(/ — \d+s/, { timeout: 2_000 });
     await expect(page.locator(".workflow-notice")).toHaveCount(0);
+    const status = page.locator(".workflow-status-running");
+    const seconds = Number(/\((\d+)s\)/.exec((await status.textContent()) ?? "")?.[1] ?? -1);
+    expect(seconds, "elapsed counts from the server's start").toBeGreaterThanOrEqual(3);
     await expect(page.locator(".workflow-summary")).toBeVisible({ timeout: 120_000 });
   } finally {
     await stopWeb(srv);
@@ -228,6 +235,42 @@ test("one failed request while the server is up keeps the dashboard", async ({ p
     await page.waitForTimeout(2_000);
     await expect(page.locator(".reconnect-card")).toHaveCount(0);
     await expect(page.locator("#nav-tab-overview")).toBeVisible();
+  } finally {
+    await stopWeb(srv);
+  }
+});
+
+test("a reload mid-analyze resumes the digest within 2s without a click", async ({ page }) => {
+  test.setTimeout(180_000);
+  const { home, dbPath } = await slowAnalyzeHome("progress-digest-resume");
+  const srv: WebServer = await startWeb(home, ["--harness", "opencode"]);
+  try {
+    await gotoWithExchange(page, srv.launchUrl);
+    const again = page.locator(".workflow-band .workflow-reanalyze");
+    await expect(again).toBeVisible();
+    await bumpOpencodeSessions(dbPath);
+    await again.click();
+    await expect(page.locator(".workflow-progress")).toContainText(/sessions \d+\/\d+/, {
+      timeout: 30_000,
+    });
+    // Let the run age so a restarted elapsed counter would be visible.
+    await page.waitForTimeout(3_000);
+    const status = page.locator(".workflow-status-running");
+    const secondsOf = async () => Number(/\((\d+)s\)/.exec((await status.textContent()) ?? "")?.[1] ?? -1);
+    const beforeReload = await secondsOf();
+    expect(beforeReload).toBeGreaterThanOrEqual(3);
+
+    await page.reload();
+    // No interaction: the boot rejoins the run on its own.
+    const progress = page.locator(".workflow-progress");
+    await expect(progress).toContainText(/ — \d+s/, { timeout: 2_000 });
+    const first = await progress.textContent();
+    await expect
+      .poll(async () => progress.textContent(), { timeout: MAX_SILENCE_MS, intervals: [100] })
+      .not.toBe(first);
+    // The overall elapsed seconds count from the server's start time.
+    expect(await secondsOf()).toBeGreaterThanOrEqual(beforeReload);
+    await expect(page.locator(".workflow-summary")).toBeVisible({ timeout: 120_000 });
   } finally {
     await stopWeb(srv);
   }

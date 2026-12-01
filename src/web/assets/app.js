@@ -42,7 +42,7 @@ import {
   subscribePlanEvents,
 } from "/assets/optimize.js";
 import { SQL_PRESETS } from "/assets/views_extra.js";
-import { clearFreshResults } from "/assets/workflow.js";
+import { clearFreshResults, resumeAnalyze } from "/assets/workflow.js";
 import {
   closeGlossaryPopover,
   renderAuthGate,
@@ -324,6 +324,107 @@ async function finishPlanStream(jobId, startedAt) {
   }
 }
 
+/**
+ * Stream one plan job into `state.optimize.plan` until its terminal frame,
+ * then fetch the result. Shared by a fresh run and a run resumed at boot.
+ */
+async function followPlan(jobId, startedAt) {
+  const opt = state.optimize;
+  const controller = new AbortController();
+  planStreamController = controller;
+  try {
+    await subscribePlanEvents(jobId, {
+      signal: controller.signal,
+      onEvent: (frame) => {
+        if (isCurrentPlanJob(opt.plan, jobId) && opt.plan.status === "running") {
+          opt.plan.elapsedMs = Date.now() - startedAt;
+          const data = (frame && frame.data) || {};
+          if (frame && frame.event === "progress") {
+            opt.plan.digest = { ...data, receivedAt: Date.now() };
+            if (data.stage === "advisor" && Number.isFinite(data.done)) {
+              opt.plan.events = data.done;
+            }
+            // Heartbeats restate the stage and carry no tool marker; a
+            // regular frame batches every marker since the previous one,
+            // so each extends the live tail in order. The pure helper owns
+            // the run-length compression, the raw tail, and the cap.
+            if (!data.heartbeat && Array.isArray(data.details)) {
+              let log = Array.isArray(opt.plan.liveLog) ? opt.plan.liveLog : [];
+              for (const marker of data.details) {
+                if (typeof marker === "string" && marker) {
+                  log = pushProgressLine(log, marker);
+                }
+              }
+              opt.plan.liveLog = log;
+            }
+          }
+          rerender();
+        }
+      },
+    });
+    if (planStreamController === controller) planStreamController = null;
+    await finishPlanStream(jobId, startedAt);
+  } catch (err) {
+    if (planStreamController === controller) planStreamController = null;
+    if (err && err.name === "AbortError") {
+      if (isCurrentPlanJob(opt.plan, jobId)) opt.plan.status = "waiting";
+      rerender();
+      return;
+    }
+    if (err instanceof ApiError && err.status === 401) {
+      handleError(err);
+      return;
+    }
+    if (isConnectionLoss(err)) {
+      if (await confirmConnectionLoss()) return;
+      // The server is alive and the run may still be going: offer to
+      // fetch its result rather than declaring it failed.
+      if (isCurrentPlanJob(opt.plan, jobId)) opt.plan.status = "waiting";
+      rerender();
+      return;
+    }
+    if (isCurrentPlanJob(opt.plan, jobId)) {
+      opt.plan.status = "error";
+      opt.plan.error = apiDetail(err);
+      // A failure may carry its run's event statistics (only `empty_plan`
+      // does today); kept beside the message, rendered only when present.
+      opt.plan.stats = err && err.stats ? err.stats : null;
+    }
+    rerender();
+  }
+}
+
+/**
+ * Rejoin the runs `/api/meta` reports for this harness (`running_jobs`): a
+ * reloaded page resumes their digests at boot without a click, counting
+ * elapsed time from the server's start time.
+ */
+function resumeRunningJobs(meta) {
+  const jobs = (meta && Array.isArray(meta.running_jobs) && meta.running_jobs) || [];
+  for (const job of jobs) {
+    if (!job || !job.job_id) continue;
+    if (job.kind === "analyze") {
+      resumeAnalyze(job, state, actions);
+    } else if (job.kind === "plan") {
+      const opt = state.optimize;
+      if (opt.planLoading || (opt.plan && opt.plan.status === "running")) continue;
+      const startedAt = Number(job.started_at_ms) || Date.now();
+      opt.plan = {
+        jobId: job.job_id,
+        status: "running",
+        events: 0,
+        liveLog: [],
+        startedAt,
+        elapsedMs: Date.now() - startedAt,
+        error: null,
+      };
+      opt.result = null;
+      opt.selected = [];
+      followPlan(job.job_id, startedAt);
+    }
+  }
+}
+
 function inferBrowserLanguage() {
   const nav = (navigator.language || "").toLowerCase();
   return nav.startsWith("ja") ? "ja" : "en";
@@ -378,6 +479,7 @@ async function initializeSession() {
     if (meta.language === "en" || meta.language === "ja") {
       state.lang = meta.language;
     }
+    resumeRunningJobs(meta);
     await loadAllViews();
   } catch (err) {
     state.bootFailed = true;
@@ -1205,68 +1307,7 @@ const actions = {
     opt.result = null;
     opt.selected = [];
     rerender();
-    const controller = new AbortController();
-    planStreamController = controller;
-    try {
-      await subscribePlanEvents(jobId, {
-        signal: controller.signal,
-        onEvent: (frame) => {
-          if (isCurrentPlanJob(opt.plan, jobId) && opt.plan.status === "running") {
-            opt.plan.elapsedMs = Date.now() - startedAt;
-            const data = (frame && frame.data) || {};
-            if (frame && frame.event === "progress") {
-              opt.plan.digest = { ...data, receivedAt: Date.now() };
-              if (data.stage === "advisor" && Number.isFinite(data.done)) {
-                opt.plan.events = data.done;
-              }
-              // Heartbeats restate the stage and carry no tool marker; a
-              // regular frame batches every marker since the previous one,
-              // so each extends the live tail in order. The pure helper owns
-              // the run-length compression, the raw tail, and the cap.
-              if (!data.heartbeat && Array.isArray(data.details)) {
-                let log = Array.isArray(opt.plan.liveLog) ? opt.plan.liveLog : [];
-                for (const marker of data.details) {
-                  if (typeof marker === "string" && marker) {
-                    log = pushProgressLine(log, marker);
-                  }
-                }
-                opt.plan.liveLog = log;
-              }
-            }
-            rerender();
-          }
-        },
-      });
-      if (planStreamController === controller) planStreamController = null;
-      await finishPlanStream(jobId, startedAt);
-    } catch (err) {
-      if (planStreamController === controller) planStreamController = null;
-      if (err && err.name === "AbortError") {
-        if (isCurrentPlanJob(opt.plan, jobId)) opt.plan.status = "waiting";
-        rerender();
-        return;
-      }
-      if (err instanceof ApiError && err.status === 401) {
-        handleError(err);
-        return;
-      }
-      if (isConnectionLoss(err)) {
-        if (await confirmConnectionLoss()) return;
-        // The server is alive and the run may still be going: offer to
-        // fetch its result rather than declaring it failed.
-        if (isCurrentPlanJob(opt.plan, jobId)) opt.plan.status = "waiting";
-        rerender();
-        return;
-      }
-      if (isCurrentPlanJob(opt.plan, jobId)) {
-        opt.plan.status = "error";
-        opt.plan.error = apiDetail(err);
-        // A failure may carry its run's event statistics (only `empty_plan`
-        // does today); kept beside the message, rendered only when present.
-        opt.plan.stats = err && err.stats ? err.stats : null;
-      }
-      rerender();
-    }
+    await followPlan(jobId, startedAt);
   },
   onOptimizeCancel() {
     if (planStreamController) {

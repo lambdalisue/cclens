@@ -317,9 +317,9 @@ function repaint() {
 const STREAM_REJOINS = 3;
 
 /**
- * Start an analyze, or join the one already running for this harness: a
- * reloaded page does not know its earlier run, and the `409` names it so the
- * digest picks up from the replayed history instead of going silent.
+ * Start an analyze, or join the one already running for this harness: the
+ * `409` names it, so the digest picks up from the replayed history instead
+ * of stopping at "already running".
  */
 async function runAnalyze(state, actions) {
   if (analyzeJob && analyzeJob.phase === "running") return;
@@ -328,6 +328,7 @@ async function runAnalyze(state, actions) {
   analyzeJob = { jobId: null, phase: "running", startedAt: Date.now(), digest: null };
   repaint();
   let jobId = null;
+  let startedAt = analyzeJob.startedAt;
   try {
     const accepted = await postAnalyze(
       (state.filter && state.filter.harness) || undefined,
@@ -340,12 +341,30 @@ async function runAnalyze(state, actions) {
     const running = err instanceof ApiError && err.code === "already_running" && err.job;
     if (running && running.kind === "analyze") {
       jobId = running.id;
+      startedAt = running.startedAtMs || startedAt;
     } else {
       await settleAnalyzeError(err, null, actions);
       return;
     }
   }
-  analyzeJob = { jobId, phase: "running", startedAt: analyzeJob.startedAt, digest: null };
+  await followAnalyze(jobId, startedAt, state, actions);
+}
+
+/**
+ * Rejoin an analyze `/api/meta` reports as running (`running_jobs`): a
+ * reloaded page resumes the digest from the replayed history at boot, with
+ * no click, and counts elapsed seconds from the server's start time.
+ */
+export function resumeAnalyze(job, state, actions) {
+  if (!job || job.kind !== "analyze" || !job.job_id) return;
+  if (analyzeJob && analyzeJob.phase === "running") return;
+  bandNotice = null;
+  lastSummary = null;
+  followAnalyze(job.job_id, Number(job.started_at_ms) || Date.now(), state, actions);
+}
+
+async function followAnalyze(jobId, startedAt, state, actions) {
+  analyzeJob = { jobId, phase: "running", startedAt, digest: null };
   repaint();
   for (let rejoins = 0; ; rejoins += 1) {
     try {

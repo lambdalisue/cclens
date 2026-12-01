@@ -25,7 +25,8 @@ export class ApiError extends Error {
     // already-redacted cause), when the error carries one.
     this.failure = failure || null;
     // `409 already_running` names the job holding the harness:
-    // `{ id, kind: "analyze" | "plan" }`, so the caller can join its stream.
+    // `{ id, kind: "analyze" | "plan", startedAtMs }`, so the caller can join
+    // its stream and count elapsed time from the run's real start.
     this.job = null;
   }
 }
@@ -33,7 +34,11 @@ export class ApiError extends Error {
 function apiErrorFrom(status, errObj) {
   const err = new ApiError(status, errObj.code, errObj.message, null, errObj.failure);
   if (typeof errObj.job_id === "string" && errObj.job_id) {
-    err.job = { id: errObj.job_id, kind: errObj.job_kind || null };
+    err.job = {
+      id: errObj.job_id,
+      kind: errObj.job_kind || null,
+      startedAtMs: Number.isFinite(errObj.job_started_at_ms) ? errObj.job_started_at_ms : null,
+    };
   }
   return err;
 }

@@ -529,11 +529,17 @@ DNS rebinding) and local argv snooping:
   frames without inventing progress. The terminal `done` frame's stats stay
   in the module slot and render under "Analyzed" as the run's
   sessions / events / surfaces summary (`workflow.summary`) until the next
-  run starts. An `already_running` 409 names the job holding the harness
-  (`job_id`, `job_kind`); when that job is an analyze the page joins its
-  stream, whose replayed history restates the current stage, so a page
-  reloaded mid-run regains its digest at its first click instead of going
-  silent. The remaining 409 answers (`already_running` for a plan,
+  run starts. A page never loses a run it did not start: at boot
+  `/api/meta`'s `running_jobs` names the analyze or plan holding the
+  harness, and the page rejoins its stream at once — no click — so a reload
+  mid-run shows the digest again within the 2-second promise (the replayed
+  history restates the current stage, and the next heartbeat follows within
+  1.5 s). An `already_running` 409 names the same job (`job_id`,
+  `job_kind`, `job_started_at_ms`) for a run another client started after
+  this page booted, and an analyze one is joined the same way. Either path
+  counts the band's elapsed seconds from the server's `started_at_ms`, not
+  from the join, so a rejoin never restarts the clock at 0. The remaining
+  409 answers (`already_running` for a plan,
   `frozen_mode`, `harness_locked`) render as guidance — they name a state, not a failure —
   404 as a lost-job alert, and an `error` terminal as a `.workflow-failure`
   block: the category's cause, the recommended action, the redacted detail
@@ -544,8 +550,9 @@ DNS rebinding) and local argv snooping:
   analyze is unavailable (`--frozen`). Completion reloads through the existing
   `onReload` route so the screen keeps one data path under the
   async-generation discipline above. The job registry is memory-only on the
-  server and the page keeps no job across a reload: step 1 falls back to
-  what `/api/meta` says until a start request rejoins a run still going.
+  server and the page keeps no job across a reload; the boot rejoin above
+  restores the running display, and otherwise step 1 falls back to what
+  `/api/meta` says.
   On every other tab the locator's `wait_analyze` / `wait_plan` step carries
   the same digest (`.workflow-next-digest`, `formatProgressDigest`) on its
   own 500 ms timer, so the 2-second promise holds wherever the user is. Phase changes repaint by swapping the band/locator
@@ -675,7 +682,9 @@ body).
   `supports_subagent_split`, `supports_skill_usage`, `supports_denials`,
   `gap_notes`), `profiles`, resolved `language` + `language_source`, `frozen`,
   `store_exists`, `store_path`, `analyzed_at`, `session_count`, `project_count`,
-  and `projects`. `profiles` and the startup-resolved language are read
+  `projects`, and `running_jobs` (the run holding this harness's in-flight
+  guard as `{ job_id, kind, started_at_ms }`, empty when idle, so a reloaded
+  page rejoins it at boot). `profiles` and the startup-resolved language are read
   best-effort from the live `config.toml`: a missing file is the normal empty
   case, and a file that cannot be read or parsed degrades to empty profiles
   after being recorded on stderr and in `config_error` (a `failure`, omitted
@@ -755,8 +764,8 @@ body).
 - `POST /api/analyze` + `GET /api/jobs/:id/events` (Slice 3 Task 1 ― Landed):
   Trigger incremental `analyze` for the selected harness (`202 Accepted` with
   `{ "job_id" }`; `409 Conflict` with `already_running` — plus the running
-  job's `job_id` and `job_kind` (`analyze` / `plan`; the per-harness guard
-  is shared by both) — / `frozen_mode` / `harness_locked`) and stream `started`, digest `progress` frames
+  job's `job_id`, `job_kind` (`analyze` / `plan`; the per-harness guard is
+  shared by both), and `job_started_at_ms` (epoch ms) — / `frozen_mode` / `harness_locked`) and stream `started`, digest `progress` frames
   (`stage`, `done`/`total`, `elapsed_ms`, `heartbeat`, `folded`, `details`
   when the frame batches tool markers, and a plain
   English `text`), then `done` with the stats as `text/event-stream` frames

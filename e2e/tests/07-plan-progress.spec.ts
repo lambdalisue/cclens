@@ -103,3 +103,25 @@ test("a running plan keeps its digest in the locator and a stopped server reconn
   await expect(screen).toBeVisible({ timeout: 15000 });
   await expect(screen).toContainText("The server is not reachable");
 });
+
+test("a reload mid-plan resumes its digest without a click", async ({ page }) => {
+  const { home, stub } = await planHome("planresume");
+  const srv = await startPlanWeb(home, stub);
+  try {
+    await gotoWithExchange(page, srv.launchUrl);
+    await page.locator("#nav-tab-optimize").click();
+    await page.getByRole("button", { name: "Generate plan" }).click();
+    await expect(page.locator(".plan-digest")).toContainText("advisor running", { timeout: 30000 });
+
+    await page.reload();
+    // The boot finds the running plan in /api/meta and rejoins its stream.
+    await page.locator("#nav-tab-optimize").click();
+    const digest = page.locator(".plan-digest");
+    await expect(digest).toContainText(/advisor running.* — \d+s/, { timeout: 2000 });
+    const first = await digest.textContent();
+    await expect.poll(async () => digest.textContent(), { timeout: 2000, intervals: [100] }).not.toBe(first);
+    await page.getByRole("button", { name: "Stop waiting" }).click();
+  } finally {
+    await stopWeb(srv);
+  }
+});

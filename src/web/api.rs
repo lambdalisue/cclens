@@ -78,6 +78,9 @@ pub struct MetaResponse {
     /// Recent server-internal faults that belong to no job.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub health: Vec<Failure>,
+    /// The analyze or plan run holding this harness's in-flight guard, so a
+    /// reloaded page can rejoin its stream at boot (at most one per harness).
+    pub running_jobs: Vec<crate::web::jobs::RunningJob>,
 }
 
 /// Typed response returned by `GET /api/views/doctor`.
@@ -439,6 +442,7 @@ pub(crate) fn handle_meta(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
         projects,
         config_error,
         health: crate::web::failure::server_faults(),
+        running_jobs: state.jobs.running_job(harness).into_iter().collect(),
     })
 }
 
@@ -3551,6 +3555,28 @@ mod tests {
         let first_id: serde_json::Value = serde_json::from_slice(&first.body).unwrap();
         assert_eq!(err["error"]["job_id"], first_id["job_id"]);
         assert_eq!(err["error"]["job_kind"], "analyze");
+        let before_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let started = err["error"]["job_started_at_ms"]
+            .as_u64()
+            .expect("the refusal carries the run's start time");
+        assert!(
+            started <= before_ms && before_ms - started < 60_000,
+            "started_at_ms is the epoch time the run started: {started} vs {before_ms}"
+        );
+
+        // A reloaded page learns about the run without starting anything:
+        // `/api/meta` lists it with the same id, kind, and start time.
+        let meta = handle_request_at(&state, &get_req("/api/meta", "", Some(&token)), t0);
+        assert_eq!(meta.status, 200);
+        let meta: serde_json::Value = serde_json::from_slice(&meta.body).unwrap();
+        let running = meta["running_jobs"].as_array().expect("running_jobs");
+        assert_eq!(running.len(), 1, "{running:?}");
+        assert_eq!(running[0]["job_id"], first_id["job_id"]);
+        assert_eq!(running[0]["kind"], "analyze");
+        assert_eq!(running[0]["started_at_ms"].as_u64(), Some(started));
 
         // A different harness is not blocked by the first run.
         let other_body = serde_json::to_vec(&serde_json::json!({"harness": "opencode"})).unwrap();

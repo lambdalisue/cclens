@@ -89,7 +89,11 @@ test.describe("nextStep and friends (pure, table-driven)", () => {
       ["no input", undefined, { id: "reload", step: "prepare", kind: "action" }],
     ];
     const got = await page.evaluate(async (inputs) => {
-      const mod = await import("/assets/guide.js");
+      // Non-literal specifier: the asset is browser-served, not a TS module,
+      // so tsc must not resolve it at compile time (TS2307). The browser-side
+      // dynamic import is unchanged.
+      const asset: string = "/assets/guide.js";
+      const mod = await import(asset);
       return inputs.map((input) => mod.nextStep(input));
     }, rows.map((r) => r[1]));
     rows.forEach(([name, , want], i) => {
@@ -118,7 +122,11 @@ test.describe("nextStep and friends (pure, table-driven)", () => {
       ["fresh results already read", { meta: ready, freshResults: false, healthVisited: true, findings: 1 }, "findings"],
     ];
     const got = await page.evaluate(async (inputs) => {
-      const mod = await import("/assets/guide.js");
+      // Non-literal specifier: the asset is browser-served, not a TS module,
+      // so tsc must not resolve it at compile time (TS2307). The browser-side
+      // dynamic import is unchanged.
+      const asset: string = "/assets/guide.js";
+      const mod = await import(asset);
       return inputs.map((input) => mod.deriveAppStatus(input));
     }, rows.map((r) => r[1]));
     rows.forEach(([name, , want], i) => {
@@ -148,7 +156,11 @@ test.describe("nextStep and friends (pure, table-driven)", () => {
       ["unknown empty state", "bogus", {}, "reload"],
     ];
     const got = await page.evaluate(async (inputs) => {
-      const mod = await import("/assets/guide.js");
+      // Non-literal specifier: the asset is browser-served, not a TS module,
+      // so tsc must not resolve it at compile time (TS2307). The browser-side
+      // dynamic import is unchanged.
+      const asset: string = "/assets/guide.js";
+      const mod = await import(asset);
       return inputs.map(([kind, ctx]) => mod.emptyStateAction(kind, ctx));
     }, rows.map((r) => [r[1], r[2]] as [string, Record<string, unknown>]));
     rows.forEach(([name, , , want], i) => {

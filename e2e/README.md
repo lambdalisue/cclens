@@ -34,6 +34,14 @@ collapses retries into an unmarked testcase, making flaky runs invisible. The
 file holds test names, durations and failure messages only — never session
 tokens, exchange codes or real user data.
 
+The reload-family progress tests (07/11) additionally record their reload →
+first-digest-paint wait inline, as a `first-paint-ms` property on the
+testcase (annotations, not attachments: 1.65.1 writes body attachments only
+to gitignored sidecar files, while annotations become junit properties).
+The value is a record only — the 15-second expect stays the pass condition;
+`first-paint-upper-bound` appears alongside when the digest painted before
+the sampler could install.
+
 ### Aggregate in one command
 
 ```sh
@@ -80,10 +88,14 @@ browser, no `npm install`, seconds to run:
 2. Runs the `node:test` files in `e2e/scripts/`: `keydiff.test.mjs` (pure
    `keyDiff(en, ja)` unit tests), `i18n-parity.test.mjs`, which imports the
    real `src/web/assets/i18n.js` and asserts en/ja parity **by key name, not
-   count**, and the junit aggregation tests from PBI 06 (`junitagg.test.mjs`
+   count**, the junit aggregation tests from PBI 06 (`junitagg.test.mjs`
    for the pure core, `junit-shape.test.mjs` for the pinned real-output
-   fixtures) — fixture-based, so they need no live junit.xml and are safe to
-   run before `npm ci`.
+   fixtures — fixture-based, so safe before `npm ci`), and
+   `first-paint.test.mjs` from PBI 07 (pure first-paint measurement unit
+   tests, importing the TypeScript helper `helpers/first-paint.ts` directly
+   through Node's built-in type stripping — the spawn passes
+   `--experimental-strip-types`, default-on since Node 23.6, so Node 22.6+
+   runs the same way; dependency-free, safe before `npm ci`).
 
 Only `i18n.js` is imported; every other asset is syntax-checked only, because
 they touch the DOM or run side effects and cannot load under plain Node. No

@@ -10,8 +10,10 @@ import {
   agedRunningAnalyze,
   collectTextSamples,
   installTextSampler,
+  samplerPaintedBeforeInstall,
   worstGapMs,
 } from "../helpers/progress.js";
+import { attachFirstPaint } from "../helpers/first-paint.js";
 
 /**
  * Two thousand seeded sessions make the re-analyze a multi-second run, long
@@ -216,7 +218,10 @@ test("one failed request while the server is up keeps the dashboard", async ({ p
   }
 });
 
-test("a reload mid-analyze resumes the digest within 2s without a click", async ({ page }) => {
+test("a reload mid-analyze resumes the digest within 2s without a click", async (
+  { page },
+  testInfo,
+) => {
   test.setTimeout(180_000);
   const { home, dbPath } = await slowAnalyzeHome("progress-digest-resume");
   const srv: WebServer = await startWeb(home, ["--harness", "opencode"]);
@@ -255,6 +260,11 @@ test("a reload mid-analyze resumes the digest within 2s without a click", async 
     expect(worstGapMs(samples), JSON.stringify(samples.slice(0, 20))).toBeLessThanOrEqual(
       MAX_SILENCE_MS,
     );
+    // Measurement only (docs/specs/web.md): the reload → first-paint wait is
+    // recorded as a junit annotation, never asserted.
+    attachFirstPaint(testInfo, samples, {
+      paintedBeforeInstall: await samplerPaintedBeforeInstall(page),
+    });
     // The overall elapsed seconds count from the server's start time.
     expect(await secondsOf()).toBeGreaterThanOrEqual(beforeReload);
     await expect(page.locator(".workflow-summary")).toBeVisible({ timeout: 120_000 });

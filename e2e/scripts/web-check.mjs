@@ -39,12 +39,17 @@ const testFiles = [
   // no live junit.xml needed, so they are safe before npm ci.
   "junitagg.test.mjs",
   "junit-shape.test.mjs",
+  // First-paint measurement (PBI 07): imports helpers/first-paint.ts, which
+  // holds no runtime imports. --experimental-strip-types is default-on since
+  // Node 23.6 and accepted as a no-op later; on Node 22.6-23.5 it is what
+  // makes the .ts import load at all.
+  "first-paint.test.mjs",
 ].map((name) => fileURLToPath(new URL(name, import.meta.url)));
-const tests = spawnSync(process.execPath, ["--test", ...testFiles], {
+const tests = spawnSync(process.execPath, ["--experimental-strip-types", "--test", ...testFiles], {
   stdio: "inherit",
 });
 if (tests.status !== 0) {
-  console.error("[web-check] node:test suite (keydiff, i18n parity, junitagg) failed");
+  console.error("[web-check] node:test suite (keydiff, i18n parity, junitagg, first-paint) failed");
   process.exit(tests.status ?? 1);
 }
-console.log("[web-check] node:test suite (keydiff, i18n parity, junitagg) ok");
+console.log("[web-check] node:test suite (keydiff, i18n parity, junitagg, first-paint) ok");

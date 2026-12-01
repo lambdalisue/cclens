@@ -11,6 +11,8 @@ export interface TextSample {
 
 interface SamplerWindow {
   __samples: TextSample[];
+  /** The selector's text when the sampler installed: "" when absent or empty. */
+  __initialText: string;
 }
 
 /**
@@ -23,6 +25,11 @@ export async function installTextSampler(page: Page, selector: string): Promise<
     const w = window as unknown as SamplerWindow & { __sampler?: MutationObserver };
     if (w.__sampler) w.__sampler.disconnect();
     w.__samples = [];
+    // Text held at install time: non-empty means the display painted before
+    // sampling could see it, so a first-paint record from these samples is
+    // only an upper bound (see helpers/first-paint.ts).
+    const existing = document.querySelector(sel);
+    w.__initialText = existing ? existing.textContent ?? "" : "";
     const read = () => {
       const node = document.querySelector(sel);
       if (!node) return;
@@ -41,6 +48,11 @@ export async function installTextSampler(page: Page, selector: string): Promise<
 
 export async function collectTextSamples(page: Page): Promise<TextSample[]> {
   return page.evaluate(() => (window as unknown as SamplerWindow).__samples ?? []);
+}
+
+/** Whether the target already held text when the sampler installed. */
+export async function samplerPaintedBeforeInstall(page: Page): Promise<boolean> {
+  return page.evaluate(() => (window as unknown as SamplerWindow).__initialText !== "");
 }
 
 /** The longest stretch the sampled text stayed unchanged. */

@@ -539,7 +539,16 @@ DNS rebinding) and local argv snooping:
   may take longer than 2 s to mount it on a loaded machine), and it caps the
   longest gap between successive digest updates after that first paint —
   which the 1.5 s heartbeat and the locally ticking elapsed seconds keep
-  under the bound. An `already_running` 409 names the same job (`job_id`,
+  under the bound. The reload-family e2e records how long that first paint
+  actually takes: the elapsed page time from the post-reload document's
+  navigation start — 0 in the page's own `performance.now()` clock, so no
+  Node-side time is ever mixed in — to the digest's first painted content
+  (an empty mount is not a paint), attached to the junit result as a
+  `first-paint-ms` annotation. The duration is a record only, never a pass
+  condition: the pass window stays a generous 15-second expect, and when
+  the sampler installs after the digest already painted, the record is
+  marked an upper bound instead of claiming the paint time. An
+  `already_running` 409 names the same job (`job_id`,
   `job_kind`, `job_started_at_ms`) for a run another client started after
   this page booted, and an analyze one is joined the same way. Either path
   counts the band's elapsed seconds from the server's `started_at_ms`, not

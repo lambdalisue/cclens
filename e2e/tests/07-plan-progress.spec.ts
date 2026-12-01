@@ -9,8 +9,10 @@ import {
   MAX_SILENCE_MS,
   collectTextSamples,
   installTextSampler,
+  samplerPaintedBeforeInstall,
   worstGapMs,
 } from "../helpers/progress.js";
+import { attachFirstPaint } from "../helpers/first-paint.js";
 
 const STUB_ENV = "SANIWALENS_WEB_PLAN_STUB";
 
@@ -110,7 +112,7 @@ test("a running plan keeps its digest in the locator and a stopped server reconn
   await expect(screen).toContainText("The server is not reachable");
 });
 
-test("a reload mid-plan resumes its digest without a click", async ({ page }) => {
+test("a reload mid-plan resumes its digest without a click", async ({ page }, testInfo) => {
   const { home, stub } = await planHome("planresume");
   const srv = await startPlanWeb(home, stub);
   try {
@@ -135,6 +137,11 @@ test("a reload mid-plan resumes its digest without a click", async ({ page }) =>
     expect(worstGapMs(samples), JSON.stringify(samples.slice(0, 20))).toBeLessThanOrEqual(
       MAX_SILENCE_MS,
     );
+    // Measurement only (docs/specs/web.md): the reload → first-paint wait is
+    // recorded as a junit annotation, never asserted.
+    attachFirstPaint(testInfo, samples, {
+      paintedBeforeInstall: await samplerPaintedBeforeInstall(page),
+    });
     await page.getByRole("button", { name: "Stop waiting" }).click();
   } finally {
     await stopWeb(srv);

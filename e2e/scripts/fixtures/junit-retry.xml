@@ -2,8 +2,8 @@
      e2e/README.md (a spec deleted after the run: 1 flaky pass, 1 pass,
      1 fail, retries: 1, junit includeRetries: true). Only edit: the two
      absolute stack-trace paths were normalized to repo-relative. Pinned by
-     junit-shape.test.mjs — regenerate via the probe recipe there, never by
-     hand. -->
+     junit-shape.test.mjs — regenerate by re-running a throwaway probe like
+     the one described above, never by hand. -->
 <testsuites id="" name="" tests="3" failures="1" skipped="0" errors="0" time="1.180752">
 <testsuite name="99-junit-probe.spec.ts" timestamp="2026-12-01T14:46:24.545Z" hostname="chromium" tests="3" failures="1" skipped="0" time="0.021" errors="0">
 <testcase name="probe: passes on retry" classname="99-junit-probe.spec.ts" time="0.003">

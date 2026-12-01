@@ -44,7 +44,7 @@ const tests = spawnSync(process.execPath, ["--test", ...testFiles], {
   stdio: "inherit",
 });
 if (tests.status !== 0) {
-  console.error("[web-check] i18n parity tests failed");
+  console.error("[web-check] node:test suite (keydiff, i18n parity, junitagg) failed");
   process.exit(tests.status ?? 1);
 }
-console.log("[web-check] i18n en/ja key parity ok");
+console.log("[web-check] node:test suite (keydiff, i18n parity, junitagg) ok");

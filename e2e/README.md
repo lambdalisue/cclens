@@ -66,7 +66,8 @@ worth recording (the standing harness, or any full-suite run):
 The committed `scripts/fixtures/junit-*.xml` are real 1.65.1 output kept as
 the shape contract behind `junit-shape.test.mjs`. If a Playwright upgrade
 turns that test red, re-capture both fixtures from real targeted runs before
-trusting new numbers (probe recipe in the fixture header comment).
+trusting new numbers — each fixture header comment describes the throwaway
+probe run it was captured from.
 
 ## JS gate (web-check)
 

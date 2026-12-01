@@ -73,7 +73,8 @@ export function parseJUnitXml(xml) {
       i = end + 1;
     } else {
       // Inter-tag text: only whitespace in reporter output; skipped.
-      i = xml.indexOf("<", i) === -1 ? xml.length : xml.indexOf("<", i);
+      const next = xml.indexOf("<", i);
+      i = next === -1 ? xml.length : next;
     }
   }
   if (stack.length !== 1) {

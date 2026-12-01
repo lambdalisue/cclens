@@ -7,7 +7,7 @@
  * it is offered (`kind`): `action` is a button the guide renders, `inline`
  * marks a control the current tab already shows (Generate plan on Optimize),
  * and `wait` is a status line with no button because nothing useful can be
- * clicked until the running job ends or the user reads the failure.
+ * clicked until the running job ends.
  */
 
 const DEEP_DIVE_TABS = ["trend", "friction", "usage", "prompts", "sql"];
@@ -19,7 +19,6 @@ const STEP_OF = {
   reanalyze: "prepare",
   wait_analyze: "prepare",
   retry_analyze: "prepare",
-  read_failure: "prepare",
   open_settings: "prepare",
   copy_cli: "prepare",
   switch_harness: "prepare",
@@ -34,7 +33,7 @@ const STEP_OF = {
   apply_plan: "optimize",
 };
 
-const WAIT_IDS = new Set(["wait_analyze", "wait_plan", "read_failure"]);
+const WAIT_IDS = new Set(["wait_analyze", "wait_plan"]);
 const OPTIMIZE_INLINE_IDS = new Set(["generate_plan", "preview_briefing", "apply_plan"]);
 
 /**
@@ -78,25 +77,30 @@ function analyzeDetour(blocked) {
   return null;
 }
 
-function failedStep(failure) {
-  if (failure && failure.action === "fix_config") return "open_settings";
-  if (failure && failure.retryable === false) return "read_failure";
-  return "retry_analyze";
+/**
+ * Before (re-)analyzing: a frozen server's terminal command comes first (its
+ * Settings cannot save), then a broken `config.toml`, which Settings repairs
+ * and which would otherwise fail the CLI route and leave profiles unread.
+ */
+function prepareStep(blocked, configError, fallback) {
+  if (blocked === "frozen") return "copy_cli";
+  if (configError) return "open_settings";
+  return analyzeDetour(blocked) || fallback;
 }
 
 function planOnOptimize(blocked) {
   return blocked === "frozen" ? "preview_briefing" : "generate_plan";
 }
 
-function nextId({ status, blocked, failure, tab }) {
+function nextId({ status, blocked, configError, tab }) {
   switch (status) {
     case "no_store":
     case "empty":
-      return analyzeDetour(blocked) || "run_analyze";
+      return prepareStep(blocked, configError, "run_analyze");
     case "running":
       return "wait_analyze";
     case "failed":
-      return failedStep(failure);
+      return prepareStep(blocked, configError, "retry_analyze");
     case "done":
       return "open_health";
     case "findings":
@@ -117,9 +121,11 @@ function nextId({ status, blocked, failure, tab }) {
 }
 
 /**
- * The single next step for `{ status, blocked, failure, tab }`, where
- * `blocked` is `"frozen" | "harness_locked" | null` and `failure` is the
- * structured failure of the last analyze (`{ retryable, action }`).
+ * The single next step for `{ status, blocked, configError, tab }`, where
+ * `blocked` is `"frozen" | "harness_locked" | null` and `configError` says
+ * `/api/meta` reported an unreadable `config.toml`. Every analyze failure
+ * is retryable (its classified categories all are), so a failed run retries
+ * unless the config needs fixing first.
  */
 export function nextStep(input) {
   const ctx = input || {};

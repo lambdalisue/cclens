@@ -650,7 +650,6 @@ mod tests {
                     "reanalyze",
                     "wait_analyze",
                     "retry_analyze",
-                    "read_failure",
                     "open_settings",
                     "copy_cli",
                     "switch_harness",

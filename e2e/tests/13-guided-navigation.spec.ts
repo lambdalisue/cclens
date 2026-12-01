@@ -67,8 +67,11 @@ test.describe("nextStep and friends (pure, table-driven)", () => {
       ["running", { status: "running", tab: "overview" }, { id: "wait_analyze", step: "prepare", kind: "wait" }],
       ["failed, retryable", { status: "failed", failure: { retryable: true, action: "wait_and_retry" } }, { id: "retry_analyze", step: "prepare", kind: "action" }],
       ["failed, no structured failure", { status: "failed", failure: null }, { id: "retry_analyze", step: "prepare", kind: "action" }],
-      ["failed, not retryable", { status: "failed", failure: { retryable: false, action: "restart_server" } }, { id: "read_failure", step: "prepare", kind: "wait" }],
-      ["failed, broken config", { status: "failed", failure: { retryable: false, action: "fix_config" } }, { id: "open_settings", step: "prepare", kind: "action" }],
+      ["failed, broken config.toml", { status: "failed", configError: true }, { id: "open_settings", step: "prepare", kind: "action" }],
+      ["no store, broken config.toml", { status: "no_store", configError: true }, { id: "open_settings", step: "prepare", kind: "action" }],
+      ["empty store, broken config.toml", { status: "empty", configError: true }, { id: "open_settings", step: "prepare", kind: "action" }],
+      ["no store, frozen, broken config.toml", { status: "no_store", blocked: "frozen", configError: true }, { id: "copy_cli", step: "prepare", kind: "action" }],
+      ["findings, broken config.toml", { status: "findings", tab: "overview", configError: true }, { id: "open_optimize", step: "optimize", kind: "action" }],
       ["done", { status: "done", tab: "overview" }, { id: "open_health", step: "read", kind: "action" }],
       ["done, elsewhere", { status: "done", tab: "sql" }, { id: "open_health", step: "read", kind: "action" }],
       ["findings", { status: "findings", tab: "overview" }, { id: "open_optimize", step: "optimize", kind: "action" }],
@@ -109,6 +112,8 @@ test.describe("nextStep and friends (pure, table-driven)", () => {
       ["plan shown", { meta: ready, hasPlanResult: true }, "planned"],
       ["re-analyzed over a shown plan", { meta: ready, freshResults: true, hasPlanResult: true }, "done"],
       ["re-analyzed while a plan runs", { meta: ready, freshResults: true, planStatus: "running" }, "done"],
+      ["plan started after an unread re-analyze", { meta: ready, freshResults: false, healthVisited: false, planStatus: "running" }, "planning"],
+      ["plan shown after an unread re-analyze", { meta: ready, freshResults: false, healthVisited: false, hasPlanResult: true }, "planned"],
       ["fresh results already read", { meta: ready, freshResults: false, healthVisited: true, findings: 1 }, "findings"],
     ];
     const got = await page.evaluate(async (inputs) => {
@@ -160,7 +165,12 @@ const UNUSED_SKILL =
  * A stub advisor that streams one strict change block for `target` as
  * opencode `--format json` text events, one line per event.
  */
-async function writePlanStub(dir: string, target: string, before: string): Promise<string> {
+async function writePlanStub(
+  dir: string,
+  target: string,
+  before: string,
+  delaySeconds = 0,
+): Promise<string> {
   const sha = createHash("sha256").update(before).digest("hex");
   const plan =
     "Consider slimming the config.\n\n" +
@@ -180,7 +190,11 @@ async function writePlanStub(dir: string, target: string, before: string): Promi
     if (ev.includes("'")) throw new Error("stub events must avoid single quotes");
   }
   const stub = join(dir, "plan-advisor.sh");
-  await fs.writeFile(stub, `#!/bin/sh\n${events.map((ev) => `printf '%s\\n' '${ev}'`).join("\n")}\n`);
+  const pause = delaySeconds > 0 ? `sleep ${delaySeconds}\n` : "";
+  await fs.writeFile(
+    stub,
+    `#!/bin/sh\n${pause}${events.map((ev) => `printf '%s\\n' '${ev}'`).join("\n")}\n`,
+  );
   await fs.chmod(stub, 0o755);
   return stub;
 }
@@ -328,6 +342,68 @@ test("widening a narrowed empty view reloads the views once", async ({ page }) =
     await expect(page.locator("#control-scope")).toHaveValue("");
     await page.waitForLoadState("networkidle");
     expect(doctorLoads).toBe(1);
+  } finally {
+    await stopWeb(srv);
+  }
+});
+
+test("a plan generated after an unread re-analyze becomes the next step", async ({ page }) => {
+  test.setTimeout(150_000);
+  const home = await opencodeHome("guided-fresh-plan", 3);
+  const skillDir = join(home.dir, "config", "opencode", "skills", "synthetic-unused");
+  await fs.mkdir(skillDir, { recursive: true });
+  const target = join(skillDir, "SKILL.md");
+  await fs.writeFile(target, UNUSED_SKILL);
+  // The pause keeps the plan run observable as "running".
+  const stub = await writePlanStub(home.dir, target, UNUSED_SKILL, 3);
+
+  let srv!: WebServer;
+  const prev = process.env[STUB_ENV];
+  process.env[STUB_ENV] = stub;
+  try {
+    srv = await startWeb(home, ["--harness", "opencode"]);
+  } finally {
+    if (prev === undefined) delete process.env[STUB_ENV];
+    else process.env[STUB_ENV] = prev;
+  }
+  try {
+    await gotoWithExchange(page, srv.launchUrl);
+    const band = page.locator(".workflow-band");
+    await band.locator(".workflow-reanalyze").click();
+    await expect(band.locator(".workflow-status-done")).toBeVisible({ timeout: 60_000 });
+    // Fresh results are unread: the band asks for the health check.
+    await expect(page.locator(".workflow-cta")).toHaveText("Open Health Check");
+
+    // Skip it and go straight to a plan.
+    await page.locator("#nav-tab-optimize").click();
+    const next = page.locator(".workflow-locator .workflow-next");
+    await page.getByRole("button", { name: "Generate plan" }).click();
+    await expect(next).toHaveAttribute("data-next", "wait_plan");
+    await expect(page.locator(".opt-change")).toBeVisible({ timeout: 60_000 });
+    await expect(next).toHaveAttribute("data-next", "apply_plan");
+    await expect(page.locator(".workflow-cta")).toContainText("Apply selected");
+  } finally {
+    await stopWeb(srv);
+  }
+});
+
+test("a config.toml broken while the server runs makes Settings the next step", async ({
+  page,
+}) => {
+  const home = await opencodeHome("guided-broken-config", 1);
+  const srv = await startWeb(home, ["--harness", "opencode"]);
+  try {
+    await dropStore(home);
+    const configDir = join(home.dir, "config", "saniwalens");
+    await fs.mkdir(configDir, { recursive: true });
+    await fs.writeFile(join(configDir, "config.toml"), "this is = = not toml\n");
+    await gotoWithExchange(page, srv.launchUrl);
+
+    const cta = page.locator(".workflow-cta");
+    await expect(cta).toHaveCount(1);
+    await expect(cta).toHaveText("Open Settings");
+    await cta.click();
+    await expect(page.locator(".settings-panel")).toBeVisible();
   } finally {
     await stopWeb(srv);
   }

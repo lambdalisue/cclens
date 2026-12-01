@@ -131,10 +131,18 @@ export function currentNextStep(state) {
   const step = nextStep({
     status,
     blocked: analyzeBlocker(state),
-    failure: analyzeJob && analyzeJob.failure,
+    configError: Boolean(state.meta && state.meta.config_error),
     tab: state.tab || "overview",
   });
   return { ...step, status };
+}
+
+/**
+ * A plan run is starting: it is built on the data now in the store, so an
+ * unread re-analyze no longer outranks it (`deriveAppStatus`).
+ */
+export function clearFreshResults() {
+  freshResults = false;
 }
 
 function openHealth(actions) {
@@ -615,6 +623,7 @@ export function renderWorkflowBand(state, actions) {
  */
 function buildLocatorNext(state, actions, next) {
   const box = el("span", "workflow-next");
+  box.dataset.next = next.id;
   box.append(el("span", "workflow-next-label", `${t(state.lang, "next.label")}: `));
   if (next.kind === "action") {
     box.append(ctaButton(next, state, actions));

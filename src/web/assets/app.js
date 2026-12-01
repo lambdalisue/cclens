@@ -40,6 +40,7 @@ import {
   subscribePlanEvents,
 } from "/assets/optimize.js";
 import { SQL_PRESETS } from "/assets/views_extra.js";
+import { clearFreshResults } from "/assets/workflow.js";
 import {
   closeGlossaryPopover,
   renderAuthGate,
@@ -1154,6 +1155,7 @@ const actions = {
   async onOptimizePlan() {
     const opt = state.optimize;
     if (opt.planLoading || (opt.plan && opt.plan.status === "running")) return;
+    clearFreshResults();
     if (planStreamController) {
       planStreamController.abort();
       planStreamController = null;

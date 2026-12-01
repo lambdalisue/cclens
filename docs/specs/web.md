@@ -553,20 +553,27 @@ DNS rebinding) and local argv snooping:
   health check was opened, with or without flagged waste), `planning`,
   `planned`, or `unknown`. A finished analyze whose health check is still
   unread outranks any plan, because that plan was built on the data the
-  analyze just replaced. `nextStep` maps the state, the tab, the
-  analyze blocker (`--frozen`, or a `--db` harness lock), and the last
-  structured failure to `{ id, step, kind }`. `step` is the band step that
+  analyze just replaced; starting a plan run clears that mark
+  (`clearFreshResults`), because the new plan is built on the replaced data
+  and is the latest work again. `nextStep` maps the state, the tab, the
+  analyze blocker (`--frozen`, or a `--db` harness lock), and whether
+  `/api/meta` reported a `config_error` to `{ id, step, kind }`. `step` is the band step that
   hosts the CTA, so on Overview the band's `aria-current` follows it (fresh
   results move it to "read the health check"; opening the health check moves
   it on). `kind` is `action` (the guide renders the button), `inline` (the
   tab already shows the control, such as Generate plan or Apply selected on
   Optimize, so the guide marks that control and the locator names it with
   the same words), or `wait` (a
-  running job or a non-retryable failure, so there is nothing to click). A
+  running job, so there is nothing to click). A
   refused analyze never becomes the CTA: `--frozen` offers to copy the
   terminal command, and a `--db` lock offers to switch back to the pinned
-  harness. A failure retries unless the structured failure says it cannot
-  (`retryable: false`), or names `fix_config`, which opens Settings. An
+  harness. A failed analyze retries, because every category an analyze is
+  classified into is retryable. Before an analyze or its retry, an
+  unreadable `config.toml` (`config_error`, `fix_config`) makes Open Settings
+  the step, because Settings repairs it and the terminal route would fail on
+  the same file; `--frozen` still offers the terminal command first, since
+  its Settings cannot save. Once the store holds data the config banner
+  carries the problem and the CTA follows the results. An
   unknown state reloads, because a reload re-derives every input. Nothing
   flagged leads to the dig tabs and then to Optimize, and on Optimize the
   plan run is the step, never a jump back. The

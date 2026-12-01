@@ -25,16 +25,6 @@ yanked = "deny"
 # against deny 0.20.2 on 2026-11-10 (check output below).
 unmaintained = "all"
 unsound = "workspace"
-# RUSTSEC-2026-0459 (libsqlite3-sys < 0.39, bundled SQLite < 3.54): the fix
-# needs rusqlite 0.41, but rusqlite stays pinned to 0.32 - newer
-# libsqlite3-sys build scripts use the still-unstable `cfg_select` feature
-# and fail on stable Rust (see the pin comment on `rusqlite` in Cargo.toml).
-# Attack vector is local (a crafted db plus sibling -wal the victim opens);
-# this tool opens the user's own harness databases, written by the harness
-# itself, so exposure is that of the local user. Revisit with the pin.
-ignore = [
-    "RUSTSEC-2026-0459",
-]
 
 [licenses]
 # Single SPDX ids only - 0.20.x matches each crate's license expression
@@ -70,17 +60,11 @@ ignore = false
 multiple-versions = "deny"
 wildcards = "deny"
 highlight = "all"
-# rusqlite pins libsqlite3-sys via Cargo.toml comments (stable-toolchain
-# breakage); an automated bump PR must not fight that pin, so major bumps of
-# the SQLite stack stay manual.
-#
-# hashbrown 0.14.5 (via hashlink 0.9 <- rusqlite 0.32) alongside 0.17.1 (via
-# indexmap <- toml): the split unifies only through the blocked rusqlite
-# upgrade above, so the older transitive copy is skipped, not the policy
-# weakened - `multiple-versions` still denies every other duplicate.
-skip = [
-    { name = "hashbrown", version = "=0.14.5" },
-]
+# History: hashbrown 0.14.5 (via hashlink 0.9 <- rusqlite 0.32) rode next to
+# 0.17 (via indexmap) and was skipped here; the rusqlite 0.32 -> 0.43 upgrade
+# (2026-12-01) collapsed the split, so the skip is gone and the policy is
+# back to plain `multiple-versions`.
+skip = []
 skip-tree = []
 
 [sources]

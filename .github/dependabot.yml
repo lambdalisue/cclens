@@ -3,11 +3,11 @@
 # other change. Frequency is weekly — this is a CLI with a small tree, not a
 # service with a CVE window to chase daily.
 #
-# Pin policy: `rusqlite` is pinned in Cargo.toml with a comment (newer
-# libsqlite3-sys needs an unstable feature on stable Rust). Dependabot cannot
-# know that, so rusqlite updates are reviewed-and-closed by hand when CI
-# shows the toolchain breakage — recorded here so the next reviewer does not
-# re-derive it. Everything else merges when green.
+# History: rusqlite used to be pinned in Cargo.toml (newer libsqlite3-sys
+# needed an unstable feature on stable Rust), and its update PRs were
+# reviewed-and-closed by hand. The pin was lifted on 2026-12-01 (rusqlite
+# 0.43 / libsqlite3-sys 0.40 build on stable 1.100), so rusqlite updates now
+# behave like everything else. Everything merges when green.
 version: 2
 updates:
   - package-ecosystem: cargo
@@ -17,5 +17,3 @@ updates:
       day: monday
     open-pull-requests-limit: 5
     # No `ignore` entries: every update arrives as a PR and CI decides.
-    # rusqlite in particular stays review-to-close while the Cargo.toml pin
-    # comment applies (see above).

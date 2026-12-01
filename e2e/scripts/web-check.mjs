@@ -2,7 +2,8 @@
 //   1. syntax-check every src/web/assets/*.js through
 //      `node --input-type=module --check` on stdin (a child process per file,
 //      no package.json is ever added under src/web/assets),
-//   2. run the node:test files (keyDiff unit tests + real i18n en/ja parity).
+//   2. run the node:test suites under e2e/scripts (keyDiff unit tests, real
+//      i18n en/ja parity, junitagg parser, first-paint, elapsed format).
 // No browser, no npm dependencies: Node standard library only, so `npm run
 // web-check` needs no install and finishes in seconds. The loop lives here
 // instead of in a shell snippet so Windows needs no shell-specific syntax.

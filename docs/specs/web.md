@@ -488,6 +488,44 @@ DNS rebinding) and local argv snooping:
   `src/web/assets/views_extra.js` (including curated SQL presets and a schema
   drawer), interactive glossary `?` popovers, and keyboard accessibility
   (`Escape` / click-outside dismissal). Zero external libraries or CDNs.
+- **Visual design system (`styles.css` tokens)**: The dashboard is a dense
+  local tool, so the visual system is built from a handful of tokens instead of
+  ad-hoc values, and every styling change should reach for them first.
+  - **Type scale**: exactly three body sizes as custom properties —
+    `--text-xs` (13px: labels, pills, table headers, captions, chart legends),
+    `--text-sm` (14px: body, tables, controls), `--text-md` (16px: section,
+    card, and sub-heading titles) — differentiated further by weight and color
+    only. No rendered text sits below 13px; the sole larger steps are display
+    numerals (`.kpi-value`, `.workflow-num`) and the navbar wordmark. UI labels
+    and table headers are sentence case (beat tags ride the dictionary's own
+    sentence case; no `text-transform` re-casing).
+  - **Numerals**: tabular figures via `font-variant-numeric: tabular-nums` on
+    KPI values, metric cells, numeric table cells, and progress lines.
+    `--font-mono` is reserved for code-shaped content (CLI commands, file
+    paths, session ids, SQL, diffs, boot logs), not for counts.
+  - **Color & contrast**: the palette tokens meet WCAG AA against the surfaces
+    they sit on in both schemes (`--ink-subtle` and `--warn` were darkened for
+    this; re-check with a contrast calculator when touching them). Semantic
+    tones (`--good/--warn/--danger`) carry state, never decoration.
+  - **Surfaces**: panels are the only boxed layer; inner measures (KPI strip)
+    are flat cells separated by 1px dividers rather than cards inside cards.
+    Bordered pills are reserved for genuine semantic status (`Live`/`Frozen`,
+    severity, window clamp notices).
+  - **Motion & focus**: interactive surfaces transition a fixed set of
+    properties (`background-color`, `border-color`, `color`, `opacity`,
+    `box-shadow`) over `--speed` (160 ms) with `--ease-out`
+    (`cubic-bezier(0.22, 1, 0.36, 1)`); `@media (prefers-reduced-motion:
+    reduce)` collapses animations and transitions. Keyboard focus is a visible
+    2px `--accent` outline (`:focus-visible`) on every control.
+  - **SVG chart text scale**: the Slice-2 charts use a 1080-unit viewBox
+    (`VIEW_W` in `charts_extra.js`) so one viewBox unit is ≈1 CSS pixel at
+    desktop panel width; in-SVG font sizes (11–12.5) render near their literal
+    size instead of being stretched by the old 720-unit viewBox, and chart
+    bars lengthen with the wider plot while labels keep a fixed column.
+  - **Topbar discipline**: the control bar stays a single compact line on
+    desktop — the sessions/projects counts share one pill, and the scope
+    select is width-capped (`#control-scope`) so long transcript-derived
+    project paths clip inside the control instead of stretching the bar.
 - **Async response discipline (`src/web/assets/app.js`)**: The screen must
   only ever be a response to the *current* conditions, because a late reply
   for an older harness/condition that repaints a newer screen destroys trust

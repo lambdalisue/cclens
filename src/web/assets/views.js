@@ -295,8 +295,10 @@ function renderTopBar(state, actions) {
     const badges = el("div", "meta-badges");
     badges.append(
       makePill(meta.frozen ? t(lang, "badge.frozen") : t(lang, "badge.live"), meta.frozen ? "warn" : "good"),
-      makePill(t(lang, "badge.sessions", { count: meta.session_count }), "neutral"),
-      makePill(t(lang, "badge.projects", { count: meta.project_count }), "neutral"),
+      makePill(
+        `${t(lang, "badge.sessions", { count: meta.session_count })} · ${t(lang, "badge.projects", { count: meta.project_count })}`,
+        "neutral",
+      ),
       makePill(
         meta.analyzed_at
           ? t(lang, "badge.analyzed_at", { time: formatAnalyzedTime(meta.analyzed_at) })
@@ -1091,7 +1093,7 @@ function renderHealthSection({ doctor, overhead, waste, state, actions }) {
     lbl.append(el("span", "", t(lang, "health.kpi_floor")), createGlossaryBadge("floor", lang));
     const val = el(
       "div",
-      "kpi-value mono",
+      "kpi-value",
       floorVal !== null ? `${formatTokens(floorVal)} tok` : t(lang, "health.kpi_floor_unknown"),
     );
     const subText =
@@ -1113,7 +1115,7 @@ function renderHealthSection({ doctor, overhead, waste, state, actions }) {
     const card = el("div", "kpi-card");
     card.append(
       el("div", "kpi-label", t(lang, "health.kpi_output")),
-      el("div", "kpi-value mono", `${formatTokens((g.main_out || 0) + (g.sub_tokens || 0))} tok`),
+      el("div", "kpi-value", `${formatTokens((g.main_out || 0) + (g.sub_tokens || 0))} tok`),
       el(
         "div",
         "kpi-sub",
@@ -1136,7 +1138,7 @@ function renderHealthSection({ doctor, overhead, waste, state, actions }) {
     lbl.append(el("span", "", t(lang, "health.kpi_waste")), createGlossaryBadge("wedge", lang));
     card.append(
       lbl,
-      el("div", "kpi-value mono", String(wedges.length)),
+      el("div", "kpi-value", String(wedges.length)),
       el(
         "div",
         "kpi-sub",
@@ -1158,7 +1160,7 @@ function renderHealthSection({ doctor, overhead, waste, state, actions }) {
       el("div", "kpi-label", t(lang, "health.kpi_prompt_mix")),
       el(
         "div",
-        "kpi-value mono",
+        "kpi-value",
         hasMix ? `${g.steer_pct}% / ${g.correct_pct}%` : t(lang, "health.kpi_prompt_mix_none"),
       ),
       el(
@@ -1800,7 +1802,7 @@ function renderExplainPanel(panel, item, state, emptyAction) {
 
 function makeMetricCell(label, val) {
   const box = el("div", "explain-metric");
-  box.append(el("div", "explain-metric-label", label), el("div", "explain-metric-val mono", val));
+  box.append(el("div", "explain-metric-label", label), el("div", "explain-metric-val", val));
   return box;
 }
 

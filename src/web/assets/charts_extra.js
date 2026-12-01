@@ -9,7 +9,10 @@
 import { formatTokens, t } from "/assets/i18n.js";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const VIEW_W = 720;
+/* View width matches a typical rendered chart column so 1 viewBox unit is
+   ≈1 CSS pixel on desktop: label font sizes below keep their literal pixel
+   size instead of being stretched ~1.7x by a narrower viewBox. */
+const VIEW_W = 1080;
 
 function svgEl(tag, attrs = {}, text = null) {
   const node = document.createElementNS(SVG_NS, tag);
@@ -131,7 +134,7 @@ export function renderTrendChart(container, trend, lang) {
   rows.forEach((r, i) => {
     const y = 4 + i * rowH;
     const g = svgEl("g");
-    g.append(svgEl("text", { x: 0, y: y + 27, fill: "var(--ink)", "font-size": 12 }, truncate(r.label, 30)));
+    g.append(svgEl("text", { x: 0, y: y + 27, fill: "var(--ink)", "font-size": 12.5 }, truncate(r.label, 30)));
     const prev = Number(r.previous) || 0;
     const curr = Number(r.current) || 0;
     const rowMax = Math.max(1, prev, curr);
@@ -143,7 +146,7 @@ export function renderTrendChart(container, trend, lang) {
       const w = Math.max(val > 0 ? 2 : 0, (val / rowMax) * barMax);
       g.append(
         tip(svgEl("rect", { x: barX, y: by, width: w, height: 14, rx: 3, fill: color }), `${name}: ${fmtNum(val)}`),
-        svgEl("text", { x: barX + w + 6, y: by + 11, fill: "var(--ink-muted)", "font-size": 11 }, fmtNum(val)),
+        svgEl("text", { x: barX + w + 6, y: by + 11, fill: "var(--ink-muted)", "font-size": 12 }, fmtNum(val)),
       );
     }
     const bx = VIEW_W - badgeW;
@@ -152,7 +155,7 @@ export function renderTrendChart(container, trend, lang) {
       svgEl("rect", { x: bx, y: y + 12, width: badgeW, height: 22, rx: 11, fill: directionTone(r.direction) }),
       svgEl(
         "text",
-        { x: bx + badgeW / 2, y: y + 27, "text-anchor": "middle", fill: "var(--ink)", "font-size": 11 },
+        { x: bx + badgeW / 2, y: y + 27, "text-anchor": "middle", fill: "var(--ink)", "font-size": 12 },
         directionLabel(lang, r.direction, r.reason),
       ),
     );
@@ -191,11 +194,11 @@ export function renderFailuresChart(container, failures, lang) {
     const count = Number(r.count) || 0;
     const w = Math.max(2, (count / max) * barMax);
     svg.append(
-      svgEl("text", { x: 0, y: y + 17, fill: "var(--ink)", "font-size": 12 }, truncate(label, 36)),
+      svgEl("text", { x: 0, y: y + 17, fill: "var(--ink)", "font-size": 12.5 }, truncate(label, 36)),
       tip(svgEl("rect", { x: barX, y: y + 4, width: w, height: 16, rx: 3, fill: "var(--danger)" }), `${label}: ${count}`),
       svgEl(
         "text",
-        { x: barX + w + 6, y: y + 17, fill: "var(--ink-muted)", "font-size": 11 },
+        { x: barX + w + 6, y: y + 17, fill: "var(--ink-muted)", "font-size": 12 },
         r.spread_projects === null || r.spread_projects === undefined
           ? String(count)
           : `${count} · ${t(lang, "friction.spread", { count: r.spread_projects })}`,
@@ -225,8 +228,8 @@ export function renderUsageTimeChart(container, usage, lang, metric = "count") {
   const svg = makeSvg(H, t(lang, "usage.time_chart"));
   svg.append(
     svgEl("line", { x1: padL, y1: 12 + plotH, x2: VIEW_W - 8, y2: 12 + plotH, stroke: "var(--border-strong)" }),
-    svgEl("text", { x: padL - 6, y: 20, "text-anchor": "end", fill: "var(--ink-muted)", "font-size": 10 }, metric === "tokens" ? formatTokens(max) : fmtNum(max)),
-    svgEl("text", { x: padL - 6, y: 12 + plotH, "text-anchor": "end", fill: "var(--ink-muted)", "font-size": 10 }, "0"),
+    svgEl("text", { x: padL - 6, y: 20, "text-anchor": "end", fill: "var(--ink-muted)", "font-size": 11 }, metric === "tokens" ? formatTokens(max) : fmtNum(max)),
+    svgEl("text", { x: padL - 6, y: 12 + plotH, "text-anchor": "end", fill: "var(--ink-muted)", "font-size": 11 }, "0"),
   );
   const every = Math.max(1, Math.ceil(buckets.length / 10));
   buckets.forEach((b, i) => {
@@ -243,7 +246,7 @@ export function renderUsageTimeChart(container, usage, lang, metric = "count") {
       svg.append(
         svgEl(
           "text",
-          { x: x + barW / 2, y: H - 20, "text-anchor": "middle", fill: "var(--ink-muted)", "font-size": 10 },
+          { x: x + barW / 2, y: H - 20, "text-anchor": "middle", fill: "var(--ink-muted)", "font-size": 11 },
           truncate(b.bucket, 13),
         ),
       );
@@ -280,7 +283,7 @@ export function renderModelsChart(container, models, lang) {
     const label = r.name === "unknown" ? t(lang, "models.unknown") : r.name;
     const mainW = (r.main / max) * barMax;
     const subW = (r.sub / max) * barMax;
-    svg.append(svgEl("text", { x: 0, y: y + 19, fill: "var(--ink)", "font-size": 12 }, truncate(label, 32)));
+    svg.append(svgEl("text", { x: 0, y: y + 19, fill: "var(--ink)", "font-size": 12.5 }, truncate(label, 32)));
     if (r.main > 0) {
       svg.append(tip(svgEl("rect", { x: barX, y: y + 5, width: Math.max(2, mainW), height: 18, fill: "var(--accent)" }), `${t(lang, "models.main")}: ${formatTokens(r.main)}`));
     }
@@ -288,7 +291,7 @@ export function renderModelsChart(container, models, lang) {
       svg.append(tip(svgEl("rect", { x: barX + (r.main > 0 ? Math.max(2, mainW) : 0), y: y + 5, width: Math.max(2, subW), height: 18, fill: "var(--residual)" }), `${t(lang, "models.sub")}: ${formatTokens(r.sub)}`));
     }
     svg.append(
-      svgEl("text", { x: barX + Math.max(2, mainW) + Math.max(0, r.sub > 0 ? Math.max(2, subW) : 0) + 6, y: y + 19, fill: "var(--ink-muted)", "font-size": 11 }, formatTokens(r.total)),
+      svgEl("text", { x: barX + Math.max(2, mainW) + Math.max(0, r.sub > 0 ? Math.max(2, subW) : 0) + 6, y: y + 19, fill: "var(--ink-muted)", "font-size": 12 }, formatTokens(r.total)),
     );
   });
   container.append(

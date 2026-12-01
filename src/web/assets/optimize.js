@@ -265,6 +265,21 @@ function showToast(msg) {
   toastTimer = setTimeout(() => toast.remove(), 2200);
 }
 
+/**
+ * Copy a command and say how it went. On failure the toast shows the command
+ * itself so it can be copied by hand (same guidance as views.js
+ * copyCommand); never a success toast.
+ */
+export async function copyWithToast(cmd, lang) {
+  const ok = await copyText(cmd);
+  if (ok) {
+    showToast(t(lang, "health.copy_toast"));
+  } else {
+    showToast(cmd);
+  }
+  return ok;
+}
+
 function cliBox(cmd, lang) {
   const box = el("div", "cli-box");
   const code = el("code", "cli-code", cmd);
@@ -273,17 +288,11 @@ function cliBox(cmd, lang) {
   btn.type = "button";
   btn.addEventListener("click", async (ev) => {
     ev.stopPropagation();
-    const ok = await copyText(cmd);
-    if (ok) {
+    if (await copyWithToast(cmd, lang)) {
       btn.textContent = t(lang, "health.copied");
-      showToast(t(lang, "health.copy_toast"));
       setTimeout(() => {
         btn.textContent = copyLabel;
       }, 1500);
-    } else {
-      // Same failure guidance as views.js copyCommand: show the command
-      // itself so it can be copied by hand; never a success toast.
-      showToast(cmd);
     }
   });
   box.append(code, btn);
@@ -648,7 +657,7 @@ function renderPlanCard(state, actions, next) {
   applyBtn.type = "button";
   applyBtn.disabled = Boolean(opt.applying || frozen || (opt.selected || []).length === 0);
   applyBtn.addEventListener("click", () => actions.onOptimizeApplyPreview());
-  markNextStep(applyBtn, next, "review_plan");
+  markNextStep(applyBtn, next, "apply_plan");
   applyRow.append(applyBtn);
   if ((opt.selected || []).length === 0) {
     applyRow.append(el("span", "section-desc", t(lang, "optimize.apply_none")));

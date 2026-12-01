@@ -547,25 +547,31 @@ DNS rebinding) and local argv snooping:
   folds the page's data into one state — `no_store`, `empty`, `running`,
   `failed`, `done` (fresh results nobody opened), `findings` / `healthy` (the
   health check was opened, with or without flagged waste), `planning`,
-  `planned`, or `unknown` — and `nextStep` maps the state, the tab, the
+  `planned`, or `unknown`. A finished analyze whose health check is still
+  unread outranks any plan, because that plan was built on the data the
+  analyze just replaced. `nextStep` maps the state, the tab, the
   analyze blocker (`--frozen`, or a `--db` harness lock), and the last
   structured failure to `{ id, step, kind }`. `step` is the band step that
   hosts the CTA, so on Overview the band's `aria-current` follows it (fresh
   results move it to "read the health check"; opening the health check moves
   it on). `kind` is `action` (the guide renders the button), `inline` (the
-  tab already shows the control, such as Generate plan on Optimize, so the
-  guide marks that control and the locator only names it), or `wait` (a
+  tab already shows the control, such as Generate plan or Apply selected on
+  Optimize, so the guide marks that control and the locator names it with
+  the same words), or `wait` (a
   running job or a non-retryable failure, so there is nothing to click). A
   refused analyze never becomes the CTA: `--frozen` offers to copy the
   terminal command, and a `--db` lock offers to switch back to the pinned
   harness. A failure retries unless the structured failure says it cannot
   (`retryable: false`), or names `fix_config`, which opens Settings. An
-  unknown state reloads, because a reload re-derives every input. The
+  unknown state reloads, because a reload re-derives every input. Nothing
+  flagged leads to the dig tabs and then to Optimize, and on Optimize the
+  plan run is the step, never a jump back. The
   "health opened" fact is per page and resets after every finished analyze,
   so new results are read before anything else is suggested. Every empty
   view also gets a direct button for its prerequisite (`emptyStateAction`):
   no store → analyze, an empty window or scope → widen the filters when
-  narrowed and otherwise re-analyze, filtered-out explorer rows → clear the
+  narrowed (scope and window drop together in one reload) and otherwise
+  re-analyze, filtered-out explorer rows → clear the
   table filters, and an unselected explain panel → show the top flagged
   item. Labels live under `next.*` in both dictionaries. The tables are
   pinned by page-evaluated table tests in

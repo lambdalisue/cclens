@@ -23,7 +23,7 @@
 import { ApiError, postAnalyze } from "/assets/api.js";
 import { deriveAppStatus, emptyStateAction, nextStep } from "/assets/guide.js";
 import { failureCopy, formatAnalyzedTime, t } from "/assets/i18n.js";
-import { copyText, formatProgressDigest, subscribePlanEvents } from "/assets/optimize.js";
+import { copyWithToast, formatProgressDigest, subscribePlanEvents } from "/assets/optimize.js";
 
 const STEP_NUMERALS = ["①", "②", "③", "④"];
 const DEEP_DIVE_TABS = ["trend", "friction", "usage", "prompts", "sql"];
@@ -94,7 +94,8 @@ export function deriveWorkflowSteps({ meta, tab, analyzeJob, hereStep = "read" }
 
 /* ---- Next step (one CTA per app state) ---- */
 
-let healthVisited = false; // reset by every finished analyze: fresh results are unread
+let healthVisited = false;
+let freshResults = false; // a finished analyze whose health check is still unread
 
 function analyzeBlocker(state) {
   const meta = state.meta;
@@ -121,6 +122,7 @@ export function currentNextStep(state) {
   const status = deriveAppStatus({
     meta: state.meta,
     analyzePhase: analyzeJob && analyzeJob.phase,
+    freshResults,
     healthVisited,
     findings: waste && Array.isArray(waste.wedges) ? waste.wedges.length : 0,
     planStatus: opt.plan && opt.plan.status,
@@ -137,6 +139,7 @@ export function currentNextStep(state) {
 
 function openHealth(actions) {
   healthVisited = true;
+  freshResults = false;
   actions.onNavChange("overview");
   // The re-render runs synchronously, so the section exists by the next frame.
   requestAnimationFrame(() => {
@@ -154,7 +157,6 @@ function performNext(id, state, actions, local = {}) {
     local[id]();
     return;
   }
-  const f = state.filter || {};
   switch (id) {
     case "run_analyze":
     case "reanalyze":
@@ -162,10 +164,10 @@ function performNext(id, state, actions, local = {}) {
       runAnalyze(state, actions);
       return;
     case "open_settings":
-      actions.onSettingsToggle();
+      if (!state.settingsOpen) actions.onSettingsToggle();
       return;
     case "copy_cli":
-      copyText(cliAnalyzeCommand(state));
+      copyWithToast(cliAnalyzeCommand(state), state.lang);
       return;
     case "switch_harness":
       actions.onHarnessChange(state.meta.harness);
@@ -180,6 +182,9 @@ function performNext(id, state, actions, local = {}) {
     case "review_plan":
       actions.onNavChange("optimize");
       return;
+    case "apply_plan":
+      actions.onOptimizeApplyPreview();
+      return;
     case "generate_plan":
       actions.onOptimizePlan();
       return;
@@ -187,8 +192,7 @@ function performNext(id, state, actions, local = {}) {
       actions.onOptimizeBriefing();
       return;
     case "widen_filters":
-      if (f.scope) actions.onScopeChange("");
-      if (f.windowPreset && f.windowPreset !== "all") actions.onWindowPresetChange("all");
+      actions.onWidenFilters();
       return;
     default:
       actions.onReload();
@@ -331,6 +335,7 @@ async function runAnalyze(state, actions) {
     lastSummary = terminal && terminal.data && terminal.data.kind === "analyze" && stats ? stats : null;
     analyzeJob = null;
     healthVisited = false;
+    freshResults = true;
     bandNotice = null;
     stopElapsedTimer();
     actions.onReload();

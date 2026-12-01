@@ -38,8 +38,12 @@ async function dropStore(home: TempHome): Promise<void> {
   }
 }
 
-/** Pure-module table tests run in the page: the repo has no JS unit runner. */
-async function importGuide(page: Page, srv: WebServer) {
+/**
+ * Land on the server's origin so `import("/assets/guide.js")` resolves: the
+ * pure-module table tests run in the page because the repo has no JS unit
+ * runner.
+ */
+async function openServerOrigin(page: Page, srv: WebServer) {
   await page.goto(`http://127.0.0.1:${srv.port}/`, { waitUntil: "domcontentloaded" });
 }
 
@@ -55,7 +59,7 @@ test.describe("nextStep and friends (pure, table-driven)", () => {
   test("nextStep resolves one CTA per state, with a safe default for unknown input", async ({
     page,
   }) => {
-    await importGuide(page, srv);
+    await openServerOrigin(page, srv);
     const rows: [string, Record<string, unknown> | undefined, { id: string; step: string; kind: string }][] = [
       ["no store", { status: "no_store", tab: "overview" }, { id: "run_analyze", step: "prepare", kind: "action" }],
       ["no store, frozen", { status: "no_store", blocked: "frozen" }, { id: "copy_cli", step: "prepare", kind: "action" }],
@@ -73,9 +77,11 @@ test.describe("nextStep and friends (pure, table-driven)", () => {
       ["findings, on optimize, frozen", { status: "findings", tab: "optimize", blocked: "frozen" }, { id: "preview_briefing", step: "optimize", kind: "inline" }],
       ["healthy", { status: "healthy", tab: "overview" }, { id: "open_dig", step: "dig", kind: "action" }],
       ["healthy, already digging", { status: "healthy", tab: "trend" }, { id: "open_optimize", step: "optimize", kind: "action" }],
+      ["healthy, on optimize", { status: "healthy", tab: "optimize" }, { id: "generate_plan", step: "optimize", kind: "inline" }],
+      ["healthy, on optimize, frozen", { status: "healthy", tab: "optimize", blocked: "frozen" }, { id: "preview_briefing", step: "optimize", kind: "inline" }],
       ["planning", { status: "planning", tab: "optimize" }, { id: "wait_plan", step: "optimize", kind: "wait" }],
       ["planned", { status: "planned", tab: "overview" }, { id: "review_plan", step: "optimize", kind: "action" }],
-      ["planned, on optimize", { status: "planned", tab: "optimize" }, { id: "review_plan", step: "optimize", kind: "inline" }],
+      ["planned, on optimize", { status: "planned", tab: "optimize" }, { id: "apply_plan", step: "optimize", kind: "inline" }],
       ["unknown status", { status: "bogus" }, { id: "reload", step: "prepare", kind: "action" }],
       ["no input", undefined, { id: "reload", step: "prepare", kind: "action" }],
     ];
@@ -89,7 +95,7 @@ test.describe("nextStep and friends (pure, table-driven)", () => {
   });
 
   test("deriveAppStatus folds page data into one app state", async ({ page }) => {
-    await importGuide(page, srv);
+    await openServerOrigin(page, srv);
     const ready = { store_exists: true, session_count: 4 };
     const rows: [string, Record<string, unknown>, string][] = [
       ["no meta yet", {}, "unknown"],
@@ -102,6 +108,9 @@ test.describe("nextStep and friends (pure, table-driven)", () => {
       ["read, nothing flagged", { meta: ready, healthVisited: true, findings: 0 }, "healthy"],
       ["plan running", { meta: ready, healthVisited: true, planStatus: "running" }, "planning"],
       ["plan shown", { meta: ready, hasPlanResult: true }, "planned"],
+      ["re-analyzed over a shown plan", { meta: ready, freshResults: true, hasPlanResult: true }, "done"],
+      ["re-analyzed while a plan runs", { meta: ready, freshResults: true, planStatus: "running" }, "done"],
+      ["fresh results already read", { meta: ready, freshResults: false, healthVisited: true, findings: 1 }, "findings"],
     ];
     const got = await page.evaluate(async (inputs) => {
       const mod = await import("/assets/guide.js");
@@ -115,7 +124,7 @@ test.describe("nextStep and friends (pure, table-driven)", () => {
   test("every empty state maps to the action that satisfies its prerequisite", async ({
     page,
   }) => {
-    await importGuide(page, srv);
+    await openServerOrigin(page, srv);
     const rows: [string, string, Record<string, unknown>, string][] = [
       ["no store", "no_store", {}, "run_analyze"],
       ["no store, frozen", "no_store", { blocked: "frozen" }, "copy_cli"],
@@ -290,6 +299,36 @@ test("a frozen server without a store offers the terminal command as its one nex
     await expect(cta).toHaveText("Copy the analyze command");
     await expect(page.locator(".workflow-run")).toHaveCount(0);
     await expect(page.locator(".empty-state .empty-state-cta")).toHaveText("Copy the analyze command");
+
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await cta.click();
+    await expect(page.locator(".toast")).toHaveText("Copied command to clipboard");
+  } finally {
+    await stopWeb(srv);
+  }
+});
+
+test("widening a narrowed empty view reloads the views once", async ({ page }) => {
+  // The seeded sessions sit in 2023, so a last-7-days window is empty.
+  const home = await opencodeHome("guided-widen", 2);
+  const srv = await startWeb(home, ["--harness", "opencode"]);
+  try {
+    await gotoWithExchange(page, srv.launchUrl);
+    await page.locator("#control-scope").selectOption({ index: 2 });
+    await page.locator("#control-window").selectOption("7d");
+    await page.locator("#nav-tab-friction").click();
+    const widen = page.locator(".empty-note-cta").first();
+    await expect(widen).toHaveText("Show all time and projects");
+
+    let doctorLoads = 0;
+    page.on("request", (req) => {
+      if (req.url().includes("/api/views/doctor")) doctorLoads += 1;
+    });
+    await widen.click();
+    await expect(page.locator("#control-window")).toHaveValue("all");
+    await expect(page.locator("#control-scope")).toHaveValue("");
+    await page.waitForLoadState("networkidle");
+    expect(doctorLoads).toBe(1);
   } finally {
     await stopWeb(srv);
   }

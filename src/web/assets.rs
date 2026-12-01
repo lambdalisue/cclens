@@ -661,6 +661,7 @@ mod tests {
                     "preview_briefing",
                     "wait_plan",
                     "review_plan",
+                    "apply_plan",
                     "widen_filters",
                     "clear_filters",
                     "select_top",
@@ -935,10 +936,11 @@ mod tests {
     }
 
     /// PBI 2026-11-30-23: both copy widgets share one failure contract — a
-    /// failed copy never shows the success toast. optimize.js's cliBox must
-    /// branch its toast on the copy result exactly like views.js's
-    /// copyCommand: success gets the copied label and the copy toast,
-    /// failure surfaces the command itself so it can be copied by hand.
+    /// failed copy never shows the success toast. optimize.js's
+    /// copyWithToast (behind cliBox and the guide's copy CTA) must branch its
+    /// toast on the copy result exactly like views.js's copyCommand: success
+    /// gets the copy toast, failure surfaces the command itself so it can be
+    /// copied by hand.
     #[test]
     fn optimize_clibox_branches_the_copy_toast_on_the_copy_result() {
         let state = state_with_dev_dir(None);
@@ -947,7 +949,7 @@ mod tests {
 
         let copy_at = optimize
             .find("await copyText(cmd)")
-            .expect("cliBox copies through copyText");
+            .expect("copyWithToast copies through copyText");
         let ok_at = optimize[copy_at..]
             .find("if (ok) {")
             .expect("the copy result must be branched on");

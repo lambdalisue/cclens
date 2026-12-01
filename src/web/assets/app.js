@@ -719,6 +719,15 @@ const actions = {
     state.selectedKey = null;
     loadAllViews();
   },
+  /** Drop the scope and window together: one reload, not one per filter. */
+  onWidenFilters() {
+    state.filter.scope = "";
+    state.filter.windowPreset = "all";
+    state.filter.since = "";
+    state.filter.until = "";
+    state.selectedKey = null;
+    loadAllViews();
+  },
   onWindowPresetChange(preset) {
     state.filter.windowPreset = preset;
     if (preset !== "custom" || state.filter.since || state.filter.until) {

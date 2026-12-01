@@ -31,10 +31,11 @@ const STEP_OF = {
   preview_briefing: "optimize",
   wait_plan: "optimize",
   review_plan: "optimize",
+  apply_plan: "optimize",
 };
 
 const WAIT_IDS = new Set(["wait_analyze", "wait_plan", "read_failure"]);
-const OPTIMIZE_INLINE_IDS = new Set(["generate_plan", "preview_briefing", "review_plan"]);
+const OPTIMIZE_INLINE_IDS = new Set(["generate_plan", "preview_briefing", "apply_plan"]);
 
 /**
  * Fold the page's data into one app state:
@@ -42,13 +43,17 @@ const OPTIMIZE_INLINE_IDS = new Set(["generate_plan", "preview_briefing", "revie
  * planning | planned`.
  *
  * A job in flight or just failed outranks the store, because the store still
- * shows the previous run. `done` means fresh results nobody has opened yet;
- * once the health check was opened the state splits on whether anything was
+ * shows the previous run. `done` means fresh results nobody has opened yet:
+ * `freshResults` (an analyze finished on this page and its health check is
+ * unread) outranks any plan, since that plan was built on the data the
+ * analyze just replaced. Without it a plan still counts as the latest work.
+ * Once the health check was opened the state splits on whether anything was
  * flagged.
  */
 export function deriveAppStatus({
   meta,
   analyzePhase,
+  freshResults,
   healthVisited,
   findings,
   planStatus,
@@ -59,6 +64,7 @@ export function deriveAppStatus({
   if (!meta) return "unknown";
   if (!meta.store_exists) return "no_store";
   if (!(Number(meta.session_count) > 0)) return "empty";
+  if (freshResults) return "done";
   if (planStatus === "running") return "planning";
   if (hasPlanResult) return "planned";
   if (!healthVisited) return "done";
@@ -78,6 +84,10 @@ function failedStep(failure) {
   return "retry_analyze";
 }
 
+function planOnOptimize(blocked) {
+  return blocked === "frozen" ? "preview_briefing" : "generate_plan";
+}
+
 function nextId({ status, blocked, failure, tab }) {
   switch (status) {
     case "no_store":
@@ -90,14 +100,16 @@ function nextId({ status, blocked, failure, tab }) {
     case "done":
       return "open_health";
     case "findings":
-      if (tab !== "optimize") return "open_optimize";
-      return blocked === "frozen" ? "preview_briefing" : "generate_plan";
+      return tab === "optimize" ? planOnOptimize(blocked) : "open_optimize";
     case "healthy":
+      // Nothing flagged: dig first, then optimize; once on Optimize the plan
+      // run is the step, never a jump back to the dig tabs.
+      if (tab === "optimize") return planOnOptimize(blocked);
       return DEEP_DIVE_TABS.includes(tab) ? "open_optimize" : "open_dig";
     case "planning":
       return "wait_plan";
     case "planned":
-      return "review_plan";
+      return tab === "optimize" ? "apply_plan" : "review_plan";
     default:
       // Reloading re-derives every input, so it is safe from any state.
       return "reload";

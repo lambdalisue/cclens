@@ -11,6 +11,7 @@ import { renderEmptyAction, renderWorkflowBand, renderWorkflowLocator } from "/a
 import {
   failureCopy,
   formatAnalyzedTime,
+  formatElapsed,
   formatTokens,
   glossaryEntry,
   harnessCopyMeta,
@@ -922,16 +923,19 @@ export function renderDashboard(root, state, actions) {
   if (meta && Array.isArray(meta.health) && meta.health.length > 0) {
     const latest = meta.health[meta.health.length - 1];
     const copy = failureCopy(lang, latest);
+    // The record time is a fact the server stamps (epoch ms); a payload
+    // without it (an older server) keeps the count/cause banner instead of
+    // guessing an age.
+    const recorded = Number(latest.recorded_at_ms);
+    const hasTime = Number.isFinite(recorded);
+    const key = hasTime ? "failure.health_banner_elapsed" : "failure.health_banner";
+    const params = { count: meta.health.length, cause: latest.cause || "" };
+    if (hasTime) {
+      params.elapsed = formatElapsed(lang, Date.now() - recorded);
+    }
     const b = el("div", "banner banner-warn server-health-banner");
     b.setAttribute("role", "status");
-    b.append(
-      el(
-        "span",
-        "",
-        t(lang, "failure.health_banner", { count: meta.health.length, cause: latest.cause || "" }),
-      ),
-      el("span", "", ` ${copy ? copy.action : ""}`),
-    );
+    b.append(el("span", "", t(lang, key, params)), el("span", "", ` ${copy ? copy.action : ""}`));
     main.append(b);
   }
 

@@ -618,6 +618,7 @@ export const DICTIONARIES = {
     "failure.action_restart_server": "If the page stops responding, restart saniwalens web.",
     "failure.config_banner": "config.toml could not be read: {cause}",
     "failure.health_banner": "The server reported {count} internal problem(s). Latest: {cause}",
+    "failure.health_banner_elapsed": "The server reported {count} internal problem(s). Latest: {cause} ({elapsed})",
     "reconnect.title": "Reconnect to saniwalens",
     "reconnect.refused": "The server no longer accepts this tab's session. It was most likely restarted, which issues a new key.",
     "reconnect.refused_next": "A restarted server holds a key this tab has never seen: paste the launch URL it printed below, or run `saniwalens web` again.",
@@ -1128,6 +1129,7 @@ export const DICTIONARIES = {
     "failure.action_restart_server": "画面が応答しなくなったら saniwalens web を再起動してください。",
     "failure.config_banner": "config.toml を読み込めませんでした: {cause}",
     "failure.health_banner": "サーバ内部の問題が {count} 件あります。直近: {cause}",
+    "failure.health_banner_elapsed": "サーバ内部の問題が {count} 件あります。直近: {cause}（{elapsed}）",
     "reconnect.title": "saniwalens に再接続",
     "reconnect.refused": "サーバがこのタブのセッションを受け付けなくなりました。再起動して新しい鍵が発行された可能性が高いです。",
     "reconnect.refused_next": "再起動したサーバの鍵はこのタブにはありません。表示された起動 URL を下に貼り付けるか、`saniwalens web` を再実行してください。",
@@ -1239,6 +1241,35 @@ export function formatAnalyzedTime(iso) {
     return `${utc[1]} ${utc[2]} UTC`;
   }
   return trimmed.replace("T", " ");
+}
+
+/**
+ * Render how long ago a server fault was recorded, from the elapsed
+ * milliseconds the caller computes (`Date.now() - recorded_at_ms`): the
+ * bucket ladder is just now / Xs / Xm / the 10m+ ceiling, because the banner
+ * only needs to separate fresh from old, and an exact age past ten minutes
+ * would imply a precision the page cannot act on. The first two seconds read
+ * as "just now", which absorbs the server-vs-browser clock skew the
+ * subtraction is exposed to; a clock behind the server's clamps the same
+ * way. Callers must pass a finite number (views.js guards recorded_at_ms);
+ * anything else degrades to the least alarming bucket rather than breaking
+ * the banner. Tested by e2e/scripts/elapsed.test.mjs.
+ */
+export function formatElapsed(lang, elapsedMs) {
+  const l = lang === "ja" ? "ja" : "en";
+  const elapsed = Number(elapsedMs);
+  const seconds = Number.isFinite(elapsed) ? Math.max(0, Math.floor(elapsed / 1000)) : 0;
+  if (seconds < 2) {
+    return l === "ja" ? "たった今" : "just now";
+  }
+  if (seconds < 60) {
+    return l === "ja" ? `${seconds} 秒前` : `${seconds}s ago`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 10) {
+    return l === "ja" ? `${minutes} 分前` : `${minutes}m ago`;
+  }
+  return l === "ja" ? "10 分以上前" : "10m+ ago";
 }
 
 export function glossaryEntry(lang, termKey) {

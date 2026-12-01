@@ -13,5 +13,14 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   projects: [{ name: "chromium", use: { browserName: "chromium" } }],
-  reporter: [["list"], ["html", { open: "never" }]],
+  // includeRetries makes the junit output distinguish retried tests: a test
+  // that passed after retry gets <flakyFailure> children (no <failure>), one
+  // that failed everything gets <rerunFailure> children. Without it 1.65.1
+  // collapses retries into an unmarked testcase with a summed time, so flaky
+  // runs would be invisible in the machine-readable record.
+  reporter: [
+    ["list"],
+    ["html", { open: "never" }],
+    ["junit", { outputFile: "test-results/junit.xml", includeRetries: true }],
+  ],
 });

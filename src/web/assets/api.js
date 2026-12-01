@@ -24,6 +24,52 @@ export class ApiError extends Error {
     // The server's classified failure (category, action, retryable, and an
     // already-redacted cause), when the error carries one.
     this.failure = failure || null;
+    // `409 already_running` names the job holding the harness:
+    // `{ id, kind: "analyze" | "plan" }`, so the caller can join its stream.
+    this.job = null;
+  }
+}
+
+function apiErrorFrom(status, errObj) {
+  const err = new ApiError(status, errObj.code, errObj.message, null, errObj.failure);
+  if (typeof errObj.job_id === "string" && errObj.job_id) {
+    err.job = { id: errObj.job_id, kind: errObj.job_kind || null };
+  }
+  return err;
+}
+
+/**
+ * Whether `err` may mean the server went away: a fetch that never reached
+ * it, or a job stream that ended without its terminal frame. Only a hint —
+ * a dropped connection on a live server looks the same, which
+ * `probeServer` tells apart.
+ */
+export function isConnectionLoss(err) {
+  if (err instanceof ApiError) return err.code === "stream_closed";
+  return err instanceof TypeError && /fetch|network|load failed/i.test(err.message || "");
+}
+
+/**
+ * One short `/api/meta` round trip to judge a connection loss:
+ * `"ok"` (the server answered), `"refused"` (it answered 401, so it no longer
+ * knows this tab's token), or `"unreachable"` (no answer in time).
+ */
+export async function probeServer(timeoutMs = 2500) {
+  if (!hasSessionToken()) return "refused";
+  try {
+    const res = await fetch("/api/meta", {
+      method: "GET",
+      cache: "no-store",
+      headers: { "X-Saniwalens-Token": sessionToken },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status === 401) {
+      clearSessionToken();
+      return "refused";
+    }
+    return "ok";
+  } catch {
+    return "unreachable";
   }
 }
 
@@ -91,7 +137,7 @@ export async function apiPostJson(path, body, signal) {
       clearSessionToken();
     }
     const errObj = parsed && parsed.error ? parsed.error : {};
-    throw new ApiError(res.status, errObj.code, errObj.message, null, errObj.failure);
+    throw apiErrorFrom(res.status, errObj);
   }
   return parsed;
 }
@@ -362,7 +408,7 @@ export async function saveConfig(payload, signal) {
       clearSessionToken();
     }
     const errObj = parsed && parsed.error ? parsed.error : {};
-    throw new ApiError(res.status, errObj.code, errObj.message, null, errObj.failure);
+    throw apiErrorFrom(res.status, errObj);
   }
   return parsed;
 }
@@ -375,8 +421,8 @@ export function fetchCleanup(signal) {
 /**
  * POST /api/analyze: trigger a background analyze for the harness and
  * resolve with `202 { job_id }`. Completion streams on the shared job SSE
- * route (`subscribePlanEvents`); `409` carries `already_running`,
- * `frozen_mode`, or `harness_locked` and never a job id.
+ * route (`subscribePlanEvents`); `409` carries `already_running` (with the
+ * running job as `err.job`), `frozen_mode`, or `harness_locked`.
  */
 export function postAnalyze(harness, signal) {
   return apiPostJson("/api/analyze", harness ? { harness } : {}, signal);
@@ -402,7 +448,7 @@ export async function postCleanup(keep, dryRun, signal) {
       clearSessionToken();
     }
     const errObj = parsed && parsed.error ? parsed.error : {};
-    throw new ApiError(res.status, errObj.code, errObj.message, null, errObj.failure);
+    throw apiErrorFrom(res.status, errObj);
   }
   return parsed;
 }

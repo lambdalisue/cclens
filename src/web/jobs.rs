@@ -6,7 +6,7 @@
 //! thin HTTP adapter in `server.rs` owns the threads, the chunked framing,
 //! and the shutdown watch.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -371,8 +371,17 @@ impl JobState {
     }
 }
 
+/// The job holding a harness's in-flight guard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningJob {
+    pub job_id: String,
+    pub kind: JobKind,
+}
+
 struct Inner {
-    in_flight: HashSet<Harness>,
+    /// The running job per harness, by id and kind, so a refused start can
+    /// name the run the caller should join instead.
+    in_flight: HashMap<Harness, RunningJob>,
     order: VecDeque<String>,
     map: HashMap<String, Arc<JobRecord>>,
     sse_used: usize,
@@ -392,7 +401,7 @@ impl JobManager {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(Inner {
-                in_flight: HashSet::new(),
+                in_flight: HashMap::new(),
                 order: VecDeque::new(),
                 map: HashMap::new(),
                 sse_used: 0,
@@ -408,13 +417,20 @@ impl JobManager {
 
     /// Atomically claim the per-harness in-flight guard and register the job.
     /// Returns `false` when that harness already has a running job: the caller
-    /// answers `409 Conflict` (`already_running`) without spawning anything.
-    pub fn try_start(&self, job_id: &str, harness: Harness) -> bool {
+    /// answers `409 Conflict` (`already_running`) without spawning anything,
+    /// naming the running job ([`JobManager::running_job`]).
+    pub fn try_start(&self, job_id: &str, harness: Harness, kind: JobKind) -> bool {
         let mut guard = self.lock();
-        if guard.in_flight.contains(&harness) {
+        if guard.in_flight.contains_key(&harness) {
             return false;
         }
-        guard.in_flight.insert(harness);
+        guard.in_flight.insert(
+            harness,
+            RunningJob {
+                job_id: job_id.to_string(),
+                kind,
+            },
+        );
         guard.order.push_back(job_id.to_string());
         guard.map.insert(
             job_id.to_string(),
@@ -501,7 +517,12 @@ impl JobManager {
 
     /// Whether `harness` currently has a running job.
     pub fn is_in_flight(&self, harness: Harness) -> bool {
-        self.lock().in_flight.contains(&harness)
+        self.lock().in_flight.contains_key(&harness)
+    }
+
+    /// The job currently holding `harness`'s in-flight guard, if any.
+    pub fn running_job(&self, harness: Harness) -> Option<RunningJob> {
+        self.lock().in_flight.get(&harness).cloned()
     }
 
     /// Whether the job's terminal event was recorded (`None`: unknown id).
@@ -703,11 +724,11 @@ mod tests {
     #[test]
     fn same_harness_cannot_start_twice_while_other_harnesses_can() {
         let jobs = manager();
-        assert!(jobs.try_start("job-1", Harness::Claude));
-        assert!(!jobs.try_start("job-2", Harness::Claude));
+        assert!(jobs.try_start("job-1", Harness::Claude, JobKind::Analyze));
+        assert!(!jobs.try_start("job-2", Harness::Claude, JobKind::Analyze));
         assert!(jobs.is_in_flight(Harness::Claude));
 
-        assert!(jobs.try_start("job-3", Harness::Opencode));
+        assert!(jobs.try_start("job-3", Harness::Opencode, JobKind::Analyze));
         assert!(jobs.is_in_flight(Harness::Opencode));
 
         jobs.finish(
@@ -726,7 +747,28 @@ mod tests {
             ),
         );
         assert!(!jobs.is_in_flight(Harness::Claude));
-        assert!(jobs.try_start("job-4", Harness::Claude));
+        assert!(jobs.try_start("job-4", Harness::Claude, JobKind::Analyze));
+    }
+
+    #[test]
+    fn running_job_names_the_guard_holder_until_it_finishes() {
+        let jobs = manager();
+        assert_eq!(jobs.running_job(Harness::Opencode), None);
+        assert!(jobs.try_start("plan-1", Harness::Opencode, JobKind::Plan));
+        assert_eq!(
+            jobs.running_job(Harness::Opencode),
+            Some(RunningJob {
+                job_id: "plan-1".to_string(),
+                kind: JobKind::Plan,
+            })
+        );
+        assert_eq!(jobs.running_job(Harness::Claude), None);
+        jobs.finish(
+            "plan-1",
+            Harness::Opencode,
+            JobEvent::plan_done("plan-1", Harness::Opencode),
+        );
+        assert_eq!(jobs.running_job(Harness::Opencode), None);
     }
 
     #[test]
@@ -735,7 +777,7 @@ mod tests {
         for i in 0..(MAX_RETAINED_JOBS + 1) {
             let id = format!("job-{i:02}");
             let harness = Harness::ALL[i % Harness::ALL.len()];
-            assert!(jobs.try_start(&id, harness));
+            assert!(jobs.try_start(&id, harness, JobKind::Analyze));
             jobs.finish(
                 &id,
                 harness,
@@ -763,7 +805,7 @@ mod tests {
     #[test]
     fn subscriber_replays_history_then_receives_live_events() {
         let jobs = manager();
-        assert!(jobs.try_start("job-1", Harness::Claude));
+        assert!(jobs.try_start("job-1", Harness::Claude, JobKind::Analyze));
         jobs.push_event("job-1", JobEvent::started("job-1", Harness::Claude));
 
         let (history, rx) = jobs.subscribe("job-1").expect("known job");
@@ -869,7 +911,7 @@ mod tests {
     #[test]
     fn frames_carrying_tool_markers_are_all_kept_for_replay() {
         let jobs = manager();
-        assert!(jobs.try_start("job-1", Harness::Opencode));
+        assert!(jobs.try_start("job-1", Harness::Opencode, JobKind::Analyze));
         jobs.push_event(
             "job-1",
             progress("job-1", ProgressUpdate::tally(Stage::Advisor, 0)),
@@ -899,7 +941,7 @@ mod tests {
     #[test]
     fn heartbeats_reach_live_subscribers_but_never_the_replay_history() {
         let jobs = manager();
-        assert!(jobs.try_start("job-1", Harness::Opencode));
+        assert!(jobs.try_start("job-1", Harness::Opencode, JobKind::Analyze));
         jobs.push_event("job-1", JobEvent::started("job-1", Harness::Opencode));
         let (_, rx) = jobs.subscribe("job-1").expect("known job");
         jobs.push_event(
@@ -931,7 +973,7 @@ mod tests {
     #[test]
     fn replay_history_keeps_each_stage_entry_and_its_latest_update_only() {
         let jobs = manager();
-        assert!(jobs.try_start("job-1", Harness::Opencode));
+        assert!(jobs.try_start("job-1", Harness::Opencode, JobKind::Analyze));
         jobs.push_event("job-1", JobEvent::started("job-1", Harness::Opencode));
         for done in 0..=100 {
             jobs.push_event(
@@ -967,7 +1009,7 @@ mod tests {
     #[test]
     fn progress_after_the_terminal_is_dropped() {
         let jobs = manager();
-        assert!(jobs.try_start("job-1", Harness::Opencode));
+        assert!(jobs.try_start("job-1", Harness::Opencode, JobKind::Analyze));
         let (_, rx) = jobs.subscribe("job-1").expect("known job");
         jobs.finish(
             "job-1",
@@ -1065,10 +1107,13 @@ mod tests {
     #[test]
     fn eviction_never_drops_a_running_job() {
         let jobs = manager();
-        assert!(jobs.try_start("running", Harness::Claude));
+        assert!(jobs.try_start("running", Harness::Claude, JobKind::Analyze));
         for i in 0..MAX_RETAINED_JOBS {
             let id = format!("done-{i:02}");
-            assert!(jobs.try_start(&id, Harness::Opencode), "start {id}");
+            assert!(
+                jobs.try_start(&id, Harness::Opencode, JobKind::Analyze),
+                "start {id}"
+            );
             jobs.finish(
                 &id,
                 Harness::Opencode,
@@ -1098,7 +1143,7 @@ mod tests {
     #[test]
     fn worker_panic_becomes_an_error_terminal_and_releases_in_flight() {
         let jobs = manager();
-        assert!(jobs.try_start("job-1", Harness::Claude));
+        assert!(jobs.try_start("job-1", Harness::Claude, JobKind::Analyze));
         let jobs_for_body = Arc::clone(&jobs);
         jobs.run_terminal_guarded("job-1", Harness::Claude, JobKind::Analyze, move || {
             jobs_for_body.push_event("job-1", JobEvent::started("job-1", Harness::Claude));
@@ -1120,13 +1165,13 @@ mod tests {
             other => panic!("panic must deliver the safe error terminal: {other:?}"),
         }
         // The same harness can start again.
-        assert!(jobs.try_start("job-2", Harness::Claude));
+        assert!(jobs.try_start("job-2", Harness::Claude, JobKind::Analyze));
     }
 
     #[test]
     fn worker_panic_guard_keeps_the_plan_kind_on_the_terminal() {
         let jobs = manager();
-        assert!(jobs.try_start("job-1", Harness::Opencode));
+        assert!(jobs.try_start("job-1", Harness::Opencode, JobKind::Analyze));
         jobs.run_terminal_guarded("job-1", Harness::Opencode, JobKind::Plan, || {
             panic!("synthetic plan worker panic");
         });
@@ -1168,7 +1213,7 @@ mod tests {
     #[test]
     fn busy_sse_pool_registers_no_subscriber() {
         let jobs = manager();
-        assert!(jobs.try_start("job-1", Harness::Claude));
+        assert!(jobs.try_start("job-1", Harness::Claude, JobKind::Analyze));
         let mut permits = Vec::new();
         for _ in 0..MAX_SSE_CONNECTIONS {
             permits.push(jobs.try_acquire_sse().expect("slot"));
@@ -1204,7 +1249,7 @@ mod tests {
     #[test]
     fn sse_handoff_subscribes_only_after_the_slot_is_held() {
         let jobs = manager();
-        assert!(jobs.try_start("job-1", Harness::Claude));
+        assert!(jobs.try_start("job-1", Harness::Claude, JobKind::Analyze));
         jobs.push_event("job-1", JobEvent::started("job-1", Harness::Claude));
         let (history, rx, _permit) = jobs.subscribe_sse("job-1").expect("handoff");
         assert_eq!(history.len(), 1);
@@ -1234,7 +1279,7 @@ mod tests {
         // concurrent try_start's eviction can never land between them and
         // turn a subscribable job into a spurious 404.
         let jobs = manager();
-        assert!(jobs.try_start("done-job", Harness::Claude));
+        assert!(jobs.try_start("done-job", Harness::Claude, JobKind::Analyze));
         jobs.push_event("done-job", JobEvent::started("done-job", Harness::Claude));
         jobs.finish(
             "done-job",
@@ -1322,7 +1367,7 @@ mod tests {
         // Redaction happens before the event is recorded: a late subscriber
         // replays history, so a display-side scrub would come too late.
         let manager = Arc::new(JobManager::new());
-        assert!(manager.try_start("job-r", Harness::Claude));
+        assert!(manager.try_start("job-r", Harness::Claude, JobKind::Analyze));
         let failure = crate::web::failure::Failure::new(
             crate::web::failure::FailureCategory::InputUnreadable,
             "read /home/synth-user/projects/a.jsonl: not found",

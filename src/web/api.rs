@@ -1037,10 +1037,10 @@ pub(crate) fn handle_analyze(
     let projects = read_projects_dir_best_effort(&db_path);
 
     let job_id = new_job_id();
-    if !state.jobs.try_start(&job_id, harness) {
-        return Err(WebError::Conflict {
-            code: "already_running",
+    if !state.jobs.try_start(&job_id, harness, JobKind::Analyze) {
+        return Err(WebError::JobRunning {
             message: format!("analyze is already running for '{}'", harness.label()),
+            running: state.jobs.running_job(harness),
         });
     }
 
@@ -3546,6 +3546,11 @@ mod tests {
         assert_eq!(second.status, 409);
         let err: serde_json::Value = serde_json::from_slice(&second.body).unwrap();
         assert_eq!(err["error"]["code"], "already_running");
+        // The refusal names the running job, so a reloaded page can rejoin
+        // its stream instead of losing the progress display.
+        let first_id: serde_json::Value = serde_json::from_slice(&first.body).unwrap();
+        assert_eq!(err["error"]["job_id"], first_id["job_id"]);
+        assert_eq!(err["error"]["job_kind"], "analyze");
 
         // A different harness is not blocked by the first run.
         let other_body = serde_json::to_vec(&serde_json::json!({"harness": "opencode"})).unwrap();

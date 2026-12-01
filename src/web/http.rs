@@ -80,14 +80,35 @@ impl RawResponse {
 /// guarantees `Internal` errors never leak sensitive details to clients.
 #[derive(Debug)]
 pub enum WebError {
-    BadRequest { code: &'static str, message: String },
+    BadRequest {
+        code: &'static str,
+        message: String,
+    },
     Unauthorized,
     Forbidden(&'static str),
     NotFound,
-    ResourceNotFound { code: &'static str, message: String },
-    RequestTimeout { code: &'static str, message: String },
-    Conflict { code: &'static str, message: String },
-    TooManyRequests { code: &'static str, message: String },
+    ResourceNotFound {
+        code: &'static str,
+        message: String,
+    },
+    RequestTimeout {
+        code: &'static str,
+        message: String,
+    },
+    Conflict {
+        code: &'static str,
+        message: String,
+    },
+    /// `409 already_running`, naming the job that holds the harness guard
+    /// (`None` when it finished between the refusal and the lookup).
+    JobRunning {
+        message: String,
+        running: Option<crate::web::jobs::RunningJob>,
+    },
+    TooManyRequests {
+        code: &'static str,
+        message: String,
+    },
     PayloadTooLarge,
     MethodNotAllowed,
     Internal(anyhow::Error),
@@ -103,7 +124,7 @@ impl WebError {
             Self::NotFound | Self::ResourceNotFound { .. } => 404,
             Self::MethodNotAllowed => 405,
             Self::RequestTimeout { .. } => 408,
-            Self::Conflict { .. } => 409,
+            Self::Conflict { .. } | Self::JobRunning { .. } => 409,
             Self::TooManyRequests { .. } => 429,
             Self::PayloadTooLarge => 413,
             Self::Internal(_) => 500,
@@ -118,6 +139,7 @@ impl WebError {
             | Self::RequestTimeout { code, .. }
             | Self::TooManyRequests { code, .. }
             | Self::Conflict { code, .. } => code,
+            Self::JobRunning { .. } => "already_running",
             Self::Unauthorized => "unauthorized",
             Self::Forbidden(_) => "forbidden",
             Self::NotFound => "not_found",
@@ -141,6 +163,10 @@ impl WebError {
             message: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
             failure: Option<crate::web::failure::Failure>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            job_id: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            job_kind: Option<crate::web::jobs::JobKind>,
         }
 
         let status = self.status_code();
@@ -161,7 +187,8 @@ impl WebError {
             | Self::ResourceNotFound { message, .. }
             | Self::RequestTimeout { message, .. }
             | Self::TooManyRequests { message, .. }
-            | Self::Conflict { message, .. } => message.clone(),
+            | Self::Conflict { message, .. }
+            | Self::JobRunning { message, .. } => message.clone(),
             Self::Unauthorized => "unauthorized".to_string(),
             Self::Forbidden(reason) => (*reason).to_string(),
             Self::NotFound => "not found".to_string(),
@@ -173,11 +200,17 @@ impl WebError {
             }
         };
 
+        let running = match &self {
+            Self::JobRunning { running, .. } => running.as_ref(),
+            _ => None,
+        };
         let body = serde_json::to_vec(&ErrorEnvelope {
             error: ErrorBody {
                 code,
                 message: &message,
                 failure,
+                job_id: running.map(|job| job.job_id.as_str()),
+                job_kind: running.map(|job| job.kind),
             },
         })
         .unwrap_or_else(|_| {
@@ -198,6 +231,7 @@ impl fmt::Display for WebError {
             | Self::Conflict { code, message } => {
                 write!(f, "{code}: {message}")
             }
+            Self::JobRunning { message, .. } => write!(f, "already_running: {message}"),
             Self::Unauthorized => f.write_str("unauthorized"),
             Self::Forbidden(reason) => write!(f, "forbidden: {reason}"),
             Self::NotFound => f.write_str("not found"),

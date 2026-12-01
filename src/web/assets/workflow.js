@@ -20,7 +20,7 @@
  * `textContent` / `setAttribute`; no HTML string is ever injected.
  */
 
-import { ApiError, postAnalyze } from "/assets/api.js";
+import { ApiError, isConnectionLoss, postAnalyze } from "/assets/api.js";
 import { deriveAppStatus, emptyStateAction, nextStep } from "/assets/guide.js";
 import { failureCopy, formatAnalyzedTime, t } from "/assets/i18n.js";
 import { copyWithToast, formatProgressDigest, subscribePlanEvents } from "/assets/optimize.js";
@@ -313,6 +313,14 @@ function repaint() {
 
 /* ---- In-page analyze run ---- */
 
+/** How many times a dropped stream on a live server is rejoined. */
+const STREAM_REJOINS = 3;
+
+/**
+ * Start an analyze, or join the one already running for this harness: a
+ * reloaded page does not know its earlier run, and the `409` names it so the
+ * digest picks up from the replayed history instead of going silent.
+ */
 async function runAnalyze(state, actions) {
   if (analyzeJob && analyzeJob.phase === "running") return;
   bandNotice = null;
@@ -328,63 +336,95 @@ async function runAnalyze(state, actions) {
     if (!jobId) {
       throw new ApiError(500, "invalid_analyze_response", "analyze carried no job id");
     }
-    analyzeJob = { jobId, phase: "running", startedAt: analyzeJob.startedAt, digest: null };
-    repaint();
-    const terminal = await subscribePlanEvents(jobId, {
-      onEvent: (frame) => {
-        // Progress frames repaint only the digest line; the terminal frames
-        // resolve or reject the subscription promise.
-        if (frame.event !== "progress" || !frame.data || !analyzeJob) return;
-        analyzeJob.digest = { ...frame.data, receivedAt: Date.now() };
-        paintDigest(state.lang);
-      },
-    });
-    const stats = terminal && terminal.data && terminal.data.stats;
-    lastSummary = terminal && terminal.data && terminal.data.kind === "analyze" && stats ? stats : null;
-    analyzeJob = null;
-    healthVisited = false;
-    freshResults = true;
-    bandNotice = null;
-    stopElapsedTimer();
-    actions.onReload();
   } catch (err) {
-    stopElapsedTimer();
-    if (err instanceof ApiError && err.status === 409) {
-      // The gate answers 409 without a job id, so these are guidance, never
-      // a stream to join.
-      analyzeJob = null;
-      bandNotice = {
-        key:
-          err.code === "already_running"
-            ? "workflow.already_running"
-            : err.code === "harness_locked"
-              ? "workflow.harness_locked"
-              : "workflow.frozen_reason",
-        danger: err.code === "harness_locked",
-      };
-      repaint();
+    const running = err instanceof ApiError && err.code === "already_running" && err.job;
+    if (running && running.kind === "analyze") {
+      jobId = running.id;
+    } else {
+      await settleAnalyzeError(err, null, actions);
       return;
     }
-    if (err instanceof ApiError && err.status === 404) {
+  }
+  analyzeJob = { jobId, phase: "running", startedAt: analyzeJob.startedAt, digest: null };
+  repaint();
+  for (let rejoins = 0; ; rejoins += 1) {
+    try {
+      const terminal = await subscribePlanEvents(jobId, {
+        onEvent: (frame) => {
+          // Progress frames repaint only the digest line; the terminal frames
+          // resolve or reject the subscription promise.
+          if (frame.event !== "progress" || !frame.data || !analyzeJob) return;
+          analyzeJob.digest = { ...frame.data, receivedAt: Date.now() };
+          paintDigest(state.lang);
+        },
+      });
+      const stats = terminal && terminal.data && terminal.data.stats;
+      lastSummary =
+        terminal && terminal.data && terminal.data.kind === "analyze" && stats ? stats : null;
       analyzeJob = null;
-      bandNotice = { key: "workflow.job_lost", danger: true };
-      repaint();
-      return;
-    }
-    if (err instanceof ApiError && err.status === 401) {
-      analyzeJob = null;
+      healthVisited = false;
+      freshResults = true;
       bandNotice = null;
+      stopElapsedTimer();
       actions.onReload();
       return;
+    } catch (err) {
+      if (isConnectionLoss(err) && rejoins < STREAM_REJOINS) {
+        // A stopped server goes to the reconnect screen; a live one only
+        // dropped this stream, so the run is rejoined from its history.
+        if (await actions.onConnectionLost()) {
+          stopElapsedTimer();
+          analyzeJob = null;
+          return;
+        }
+        continue;
+      }
+      await settleAnalyzeError(err, jobId, actions);
+      return;
     }
-    analyzeJob = {
-      jobId,
-      phase: "failed",
-      startedAt: (analyzeJob && analyzeJob.startedAt) || Date.now(),
-      failure: (err instanceof ApiError && err.failure) || null,
+  }
+}
+
+/** End a run that did not finish: guidance, a reconnect, or the failure box. */
+async function settleAnalyzeError(err, jobId, actions) {
+  stopElapsedTimer();
+  if (err instanceof ApiError && err.status === 409) {
+    analyzeJob = null;
+    bandNotice = {
+      key:
+        err.code === "already_running"
+          ? "workflow.already_running"
+          : err.code === "harness_locked"
+            ? "workflow.harness_locked"
+            : "workflow.frozen_reason",
+      danger: err.code === "harness_locked",
     };
     repaint();
+    return;
   }
+  if (err instanceof ApiError && err.status === 404) {
+    analyzeJob = null;
+    bandNotice = { key: "workflow.job_lost", danger: true };
+    repaint();
+    return;
+  }
+  if (err instanceof ApiError && err.status === 401) {
+    analyzeJob = null;
+    bandNotice = null;
+    actions.onReload();
+    return;
+  }
+  if (isConnectionLoss(err) && (await actions.onConnectionLost())) {
+    analyzeJob = null;
+    return;
+  }
+  analyzeJob = {
+    jobId,
+    phase: "failed",
+    startedAt: (analyzeJob && analyzeJob.startedAt) || Date.now(),
+    failure: (err instanceof ApiError && err.failure) || null,
+  };
+  repaint();
 }
 
 /* ---- Band DOM ---- */
@@ -620,6 +660,8 @@ export function renderWorkflowBand(state, actions) {
 /**
  * "Next step: …" at the end of the locator. An `inline` step names the
  * control the tab already shows instead of adding a second button for it.
+ * A `wait` step also carries the running job's digest, repainted by the
+ * locator timer, so a tab other than Overview keeps the 2-second promise.
  */
 function buildLocatorNext(state, actions, next) {
   const box = el("span", "workflow-next");
@@ -630,10 +672,53 @@ function buildLocatorNext(state, actions, next) {
   } else {
     box.append(el("span", "workflow-next-hint", t(state.lang, `next.${next.id}`)));
   }
+  if (next.id === "wait_analyze" || next.id === "wait_plan") {
+    const digest = el("span", "workflow-next-digest mono");
+    box.append(digest);
+    startLocatorTimer(digest, state, next.id);
+  }
   return box;
 }
 
+let locatorTimer = null;
+
+function stopLocatorTimer() {
+  if (locatorTimer) {
+    clearInterval(locatorTimer);
+    locatorTimer = null;
+  }
+}
+
+/** The digest a waiting locator shows: the analyze slot's, or the plan's. */
+function waitingDigest(state, id) {
+  if (id === "wait_analyze") return analyzeJob && analyzeJob.digest;
+  const plan = state.optimize && state.optimize.plan;
+  return plan && plan.status === "running" ? plan.digest : null;
+}
+
+/**
+ * Repaint the locator digest on the same 500 ms cadence as the band: the
+ * stage and counts come from the job's frames, the seconds run on locally
+ * between them. The timer stops once its node leaves the page.
+ */
+function startLocatorTimer(digestNode, state, id) {
+  stopLocatorTimer();
+  const repaintDigest = () => {
+    const text = formatProgressDigest(state.lang, waitingDigest(state, id), Date.now());
+    digestNode.textContent = text ? ` ${text}` : "";
+  };
+  repaintDigest();
+  locatorTimer = setInterval(() => {
+    if (!digestNode.isConnected) {
+      stopLocatorTimer();
+      return;
+    }
+    repaintDigest();
+  }, 500);
+}
+
 function buildLocator(state, actions) {
+  stopLocatorTimer();
   const { lang } = state;
   const nav = el("nav", "workflow-locator");
   nav.setAttribute("aria-label", t(lang, "workflow.locator_label"));

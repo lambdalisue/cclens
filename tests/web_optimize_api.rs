@@ -21,7 +21,7 @@ use saniwalens::core::optimize::AdvisorLanguage;
 use saniwalens::core::optimize_apply::sha256_hex;
 use saniwalens::session_env::{EnvRoots, LanguageSource};
 use saniwalens::store::{IngestBatch, OpenMode, SessionMeta, Store};
-use saniwalens::web::jobs::{JobEvent, MAX_SSE_CONNECTIONS};
+use saniwalens::web::jobs::{JobEvent, JobKind, MAX_SSE_CONNECTIONS};
 use saniwalens::web::{ServerHandle, WebStateConfig, WebTimeouts, default_analyze_hook};
 
 mod common;
@@ -1672,7 +1672,11 @@ fn stalled_sse_readers_release_stream_slots() {
     let token = exchange_token(addr, &launch_url);
     let state = Arc::clone(handle.state());
     let job_id = "job-stall-test".to_string();
-    assert!(state.jobs.try_start(&job_id, Harness::Opencode));
+    assert!(
+        state
+            .jobs
+            .try_start(&job_id, Harness::Opencode, JobKind::Plan)
+    );
 
     // Four subscribers that never read a byte take every slot.
     let mut stalled = Vec::new();
@@ -1760,7 +1764,11 @@ fn shutdown_completes_with_stalled_sse_and_running_job() {
     let token = exchange_token(addr, &launch_url);
     let state = Arc::clone(handle.state());
     let job_id = "job-stall-shutdown".to_string();
-    assert!(state.jobs.try_start(&job_id, Harness::Opencode));
+    assert!(
+        state
+            .jobs
+            .try_start(&job_id, Harness::Opencode, JobKind::Plan)
+    );
     let stalled = open_sse_no_read(addr, &token, &job_id);
     let started = Instant::now();
     while state.jobs.sse_in_use() < 1 {

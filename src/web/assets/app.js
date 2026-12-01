@@ -22,8 +22,10 @@ import {
   fetchUsage,
   fetchWaste,
   hasSessionToken,
+  isConnectionLoss,
   parseExchangeInput,
   postCleanup,
+  probeServer,
   restoreStoredSession,
   runSqlQuery,
   saveConfig,
@@ -166,10 +168,6 @@ function apiDetail(err) {
   return copy ? `${base} — ${copy.action}` : base;
 }
 
-/** A `fetch` that never reached the server (stopped, restarted, offline). */
-function isUnreachable(err) {
-  return err instanceof TypeError && /fetch|network|load failed/i.test(err.message || "");
-}
 
 /// One tail line for the boot banner: what just happened and how long since
 /// boot started. Capped so the banner never sprawls; the newest line wins.
@@ -610,6 +608,21 @@ async function runSql(text) {
   }
 }
 
+/**
+ * Judge a possible connection loss with one `/api/meta` probe and show the
+ * reconnect screen only when the server is really gone (or restarted, which
+ * refuses the token): a single dropped request on a live server must not
+ * wipe the dashboard. Resolves to whether the reconnect screen is shown.
+ */
+async function confirmConnectionLoss() {
+  const verdict = await probeServer();
+  if (verdict === "ok") return false;
+  state.loading = false;
+  state.reconnect = { reason: verdict === "refused" ? "refused" : "unreachable" };
+  rerender();
+  return true;
+}
+
 function handleError(err) {
   state.loading = false;
   if (err instanceof ApiError && err.status === 401) {
@@ -619,11 +632,16 @@ function handleError(err) {
     rerender();
     return;
   }
-  if (isUnreachable(err)) {
-    state.reconnect = { reason: "unreachable" };
-    rerender();
+  if (isConnectionLoss(err)) {
+    confirmConnectionLoss().then((lost) => {
+      if (!lost) showError(err);
+    });
     return;
   }
+  showError(err);
+}
+
+function showError(err) {
   if (err instanceof ApiError && err.status === 409) {
     state.errorMsg = t(state.lang, "error.conflict");
   } else {
@@ -985,6 +1003,10 @@ const actions = {
   onReload() {
     loadAllViews();
   },
+  /** A job stream dropped: resolves to whether the reconnect screen took over. */
+  onConnectionLost() {
+    return confirmConnectionLoss();
+  },
   async onRetryBoot() {
     // The one-time exchange code is already spent: retry only works when the
     // session survived (failure after exchange). Otherwise reload the tab for
@@ -1226,6 +1248,14 @@ const actions = {
       }
       if (err instanceof ApiError && err.status === 401) {
         handleError(err);
+        return;
+      }
+      if (isConnectionLoss(err)) {
+        if (await confirmConnectionLoss()) return;
+        // The server is alive and the run may still be going: offer to
+        // fetch its result rather than declaring it failed.
+        if (isCurrentPlanJob(opt.plan, jobId)) opt.plan.status = "waiting";
+        rerender();
         return;
       }
       if (isCurrentPlanJob(opt.plan, jobId)) {

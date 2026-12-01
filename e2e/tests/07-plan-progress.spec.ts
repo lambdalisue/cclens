@@ -8,8 +8,12 @@ import { gotoWithExchange } from "../helpers/auth.js";
 
 const STUB_ENV = "SANIWALENS_WEB_PLAN_STUB";
 
-test("plan run streams advisor activity into a live tail", async ({ page }) => {
-  const home = await makeTempHome("planlive");
+/**
+ * A temp home with a one-session opencode store and a stub advisor that
+ * reports two tools and then stays silent, so the plan run stays "running".
+ */
+async function planHome(prefix: string) {
+  const home = await makeTempHome(prefix);
   const stub = join(home.dir, "slow-advisor.sh");
   await fs.writeFile(
     stub,
@@ -40,7 +44,10 @@ test("plan run streams advisor activity into a live tail", async ({ page }) => {
       (err) => (err ? reject(err) : resolve()),
     );
   });
+  return { home, stub };
+}
 
+async function startPlanWeb(home: Awaited<ReturnType<typeof makeTempHome>>, stub: string) {
   let srv!: WebServer;
   const prev = process.env[STUB_ENV];
   process.env[STUB_ENV] = stub;
@@ -50,6 +57,12 @@ test("plan run streams advisor activity into a live tail", async ({ page }) => {
     if (prev === undefined) delete process.env[STUB_ENV];
     else process.env[STUB_ENV] = prev;
   }
+  return srv;
+}
+
+test("plan run streams advisor activity into a live tail", async ({ page }) => {
+  const { home, stub } = await planHome("planlive");
+  const srv = await startPlanWeb(home, stub);
   try {
     await gotoWithExchange(page, srv.launchUrl);
     await page.locator("#nav-tab-optimize").click();
@@ -67,4 +80,26 @@ test("plan run streams advisor activity into a live tail", async ({ page }) => {
   } finally {
     await stopWeb(srv);
   }
+});
+
+test("a running plan keeps its digest in the locator and a stopped server reconnects", async ({
+  page,
+}) => {
+  const { home, stub } = await planHome("planstop");
+  const srv = await startPlanWeb(home, stub);
+  try {
+    await gotoWithExchange(page, srv.launchUrl);
+    await page.locator("#nav-tab-optimize").click();
+    await page.getByRole("button", { name: "Generate plan" }).click();
+    const next = page.locator(".workflow-locator .workflow-next");
+    await expect(next).toHaveAttribute("data-next", "wait_plan", { timeout: 30000 });
+    await expect(next.locator(".workflow-next-digest")).toContainText("advisor running", {
+      timeout: 30000,
+    });
+  } finally {
+    await stopWeb(srv);
+  }
+  const screen = page.locator(".reconnect-card");
+  await expect(screen).toBeVisible({ timeout: 15000 });
+  await expect(screen).toContainText("The server is not reachable");
 });

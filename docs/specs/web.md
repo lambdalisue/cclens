@@ -397,8 +397,14 @@ DNS rebinding) and local argv snooping:
      phase. Only when the stored token itself is refused (`401`: the server
      restarted and minted a new token) or the server cannot be reached does
      the page show the **reconnect screen**, which says which of the two
-     happened, drops the dead token, offers a retry, and keeps the
-     launch-URL paste field — a restarted server holds a secret the browser
+     happened. A failed fetch or a job stream (analyze or plan) that ends
+     without its terminal frame only *suggests* the server is gone; one short
+     `/api/meta` probe (`probeServer` in `src/web/assets/api.js`) decides, so
+     a single dropped request on a live server keeps the dashboard (an
+     analyze rejoins its stream, a plan offers to fetch its result) while a
+     stopped server lands here instead of on a generic failure. The screen
+     drops the dead token, offers a retry, and keeps the launch-URL paste
+     field — a restarted server holds a secret the browser
      has never seen, so its new launch URL is the one unavoidable trip to the
      terminal.
    - Token verification compares fixed-length decoded bytes in **constant time**
@@ -523,8 +529,12 @@ DNS rebinding) and local argv snooping:
   frames without inventing progress. The terminal `done` frame's stats stay
   in the module slot and render under "Analyzed" as the run's
   sessions / events / surfaces summary (`workflow.summary`) until the next
-  run starts. The 409 answers (`already_running`, `frozen_mode`,
-  `harness_locked`) render as guidance — they name a state, not a failure —
+  run starts. An `already_running` 409 names the job holding the harness
+  (`job_id`, `job_kind`); when that job is an analyze the page joins its
+  stream, whose replayed history restates the current stage, so a page
+  reloaded mid-run regains its digest at its first click instead of going
+  silent. The remaining 409 answers (`already_running` for a plan,
+  `frozen_mode`, `harness_locked`) render as guidance — they name a state, not a failure —
   404 as a lost-job alert, and an `error` terminal as a `.workflow-failure`
   block: the category's cause, the recommended action, the redacted detail
   (`failureCopy` in `src/web/assets/i18n.js`), and a retry — the page
@@ -534,8 +544,11 @@ DNS rebinding) and local argv snooping:
   analyze is unavailable (`--frozen`). Completion reloads through the existing
   `onReload` route so the screen keeps one data path under the
   async-generation discipline above. The job registry is memory-only on the
-  server: a page reload intentionally drops the job, and step 1 falls back to
-  what `/api/meta` says. Phase changes repaint by swapping the band/locator
+  server and the page keeps no job across a reload: step 1 falls back to
+  what `/api/meta` says until a start request rejoins a run still going.
+  On every other tab the locator's `wait_analyze` / `wait_plan` step carries
+  the same digest (`.workflow-next-digest`, `formatProgressDigest`) on its
+  own 500 ms timer, so the 2-second promise holds wherever the user is. Phase changes repaint by swapping the band/locator
   nodes in place, so the global render loop stays decoupled from the job.
   Dictionary coverage (`workflow.*` in en/ja) and the module's DOM-security
   invariants are pinned in `src/web/assets.rs`; the live run, frozen guard,
@@ -741,8 +754,9 @@ body).
 ### Action Endpoints (Slice 3 ― Landed)
 - `POST /api/analyze` + `GET /api/jobs/:id/events` (Slice 3 Task 1 ― Landed):
   Trigger incremental `analyze` for the selected harness (`202 Accepted` with
-  `{ "job_id" }`; `409 Conflict` with `already_running` / `frozen_mode` /
-  `harness_locked`) and stream `started`, digest `progress` frames
+  `{ "job_id" }`; `409 Conflict` with `already_running` — plus the running
+  job's `job_id` and `job_kind` (`analyze` / `plan`; the per-harness guard
+  is shared by both) — / `frozen_mode` / `harness_locked`) and stream `started`, digest `progress` frames
   (`stage`, `done`/`total`, `elapsed_ms`, `heartbeat`, `folded`, `details`
   when the frame batches tool markers, and a plain
   English `text`), then `done` with the stats as `text/event-stream` frames

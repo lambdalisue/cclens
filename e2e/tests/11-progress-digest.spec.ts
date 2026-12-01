@@ -116,3 +116,119 @@ test("the digest reads in Japanese with the same stage and count shape", async (
     await stopWeb(srv);
   }
 });
+
+/** A temp home whose opencode db holds enough sessions for a multi-second analyze. */
+async function slowAnalyzeHome(prefix: string) {
+  const home = await makeTempHome(prefix);
+  const ocDir = join(home.dir, ".local", "share", "opencode");
+  await fs.mkdir(ocDir, { recursive: true });
+  const dbPath = join(ocDir, "opencode.db");
+  await seedOpencodeDb(dbPath, { sessions: SEEDED_SESSIONS });
+  return { home, dbPath };
+}
+
+test("a reload during an analyze rejoins its stream and keeps the digest moving", async ({
+  page,
+}) => {
+  test.setTimeout(180_000);
+  const { home, dbPath } = await slowAnalyzeHome("progress-digest-rejoin");
+  const srv: WebServer = await startWeb(home, ["--harness", "opencode"]);
+  try {
+    await gotoWithExchange(page, srv.launchUrl);
+    const again = page.locator(".workflow-band .workflow-reanalyze");
+    await expect(again).toBeVisible();
+    await bumpOpencodeSessions(dbPath);
+    await again.click();
+    await expect(page.locator(".workflow-progress")).toContainText(/sessions \d+\/\d+/, {
+      timeout: 30_000,
+    });
+
+    await page.reload();
+    // The reloaded page does not know the run; starting one joins it instead
+    // of stopping at "already running".
+    await page.locator(".workflow-band .workflow-reanalyze").click();
+    const progress = page.locator(".workflow-progress");
+    await expect(progress).toBeVisible({ timeout: 10_000 });
+    await expect(progress).toContainText(/ — \d+s/);
+    await expect(page.locator(".workflow-notice")).toHaveCount(0);
+    await expect(page.locator(".workflow-summary")).toBeVisible({ timeout: 120_000 });
+  } finally {
+    await stopWeb(srv);
+  }
+});
+
+test("the locator on another tab shows the running digest, not a static hint", async ({
+  page,
+}) => {
+  test.setTimeout(180_000);
+  const { home, dbPath } = await slowAnalyzeHome("progress-digest-locator");
+  const srv: WebServer = await startWeb(home, ["--harness", "opencode"]);
+  try {
+    await gotoWithExchange(page, srv.launchUrl);
+    const again = page.locator(".workflow-band .workflow-reanalyze");
+    await expect(again).toBeVisible();
+    await bumpOpencodeSessions(dbPath);
+    await again.click();
+    await expect(page.locator(".workflow-progress")).toBeVisible({ timeout: 10_000 });
+
+    await page.locator("#nav-tab-trend").click();
+    const next = page.locator(".workflow-locator .workflow-next");
+    await expect(next).toHaveAttribute("data-next", "wait_analyze");
+    const digest = next.locator(".workflow-next-digest");
+    await expect(digest).toContainText(/sessions \d+\/\d+ — \d+s/, { timeout: 30_000 });
+    const first = await digest.textContent();
+    await expect
+      .poll(async () => digest.textContent(), { timeout: MAX_SILENCE_MS + 500, intervals: [100] })
+      .not.toBe(first);
+  } finally {
+    await stopWeb(srv);
+  }
+});
+
+test("a server stopped mid-analyze lands on the reconnect screen", async ({ page }) => {
+  test.setTimeout(180_000);
+  const { home, dbPath } = await slowAnalyzeHome("progress-digest-stopped");
+  const srv: WebServer = await startWeb(home, ["--harness", "opencode"]);
+  try {
+    await gotoWithExchange(page, srv.launchUrl);
+    const again = page.locator(".workflow-band .workflow-reanalyze");
+    await expect(again).toBeVisible();
+    await bumpOpencodeSessions(dbPath);
+    await again.click();
+    await expect(page.locator(".workflow-progress")).toContainText(/sessions \d+\/\d+/, {
+      timeout: 30_000,
+    });
+  } finally {
+    await stopWeb(srv);
+  }
+  const screen = page.locator(".reconnect-card");
+  await expect(screen).toBeVisible({ timeout: 15_000 });
+  await expect(screen).toContainText("The server is not reachable");
+  await expect(page.locator(".workflow-failure")).toHaveCount(0);
+});
+
+test("one failed request while the server is up keeps the dashboard", async ({ page }) => {
+  const { home } = await slowAnalyzeHome("progress-digest-blip");
+  const srv: WebServer = await startWeb(home, ["--harness", "opencode"]);
+  try {
+    await gotoWithExchange(page, srv.launchUrl);
+    await expect(page.locator("#nav-tab-overview")).toBeVisible();
+    let aborted = false;
+    await page.route("**/api/views/doctor**", async (route) => {
+      if (!aborted) {
+        aborted = true;
+        await route.abort("connectionreset");
+        return;
+      }
+      await route.continue();
+    });
+    await page.locator("#control-window").selectOption("30d");
+    await expect.poll(() => aborted).toBe(true);
+    // The probe finds the server alive: no reconnect screen for a blip.
+    await page.waitForTimeout(2_000);
+    await expect(page.locator(".reconnect-card")).toHaveCount(0);
+    await expect(page.locator("#nav-tab-overview")).toBeVisible();
+  } finally {
+    await stopWeb(srv);
+  }
+});

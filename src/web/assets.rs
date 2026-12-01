@@ -1352,4 +1352,30 @@ mod tests {
             "a detached node must not be painted into: {guard}"
         );
     }
+
+    /// The locator's waiting digest repaints on its own 500 ms timer, which
+    /// must stop once the locator leaves the page (a tab switch rebuilds it).
+    #[test]
+    fn workflow_locator_digest_timer_stops_once_its_node_is_detached() {
+        let state = state_with_dev_dir(None);
+        let src =
+            String::from_utf8(serve_static(&state, "/assets/workflow.js").unwrap().body).unwrap();
+        let timer = src
+            .split("function startLocatorTimer(")
+            .nth(1)
+            .unwrap_or_default();
+        let timer = timer.split("\n}\n").next().unwrap_or_default();
+        assert!(
+            timer.contains("formatProgressDigest"),
+            "the locator must paint the job digest: {timer}"
+        );
+        assert!(
+            timer.contains("digestNode.isConnected") && timer.contains("stopLocatorTimer()"),
+            "a detached locator must stop its timer: {timer}"
+        );
+        assert!(
+            timer.contains("500"),
+            "the locator ticks every 500 ms: {timer}"
+        );
+    }
 }

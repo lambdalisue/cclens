@@ -973,13 +973,16 @@ pub(crate) fn handle_plan(state: &WebState, req: &RawRequest<'_>) -> Result<RawR
         .map_err(WebError::Internal)?;
 
     let job_id = new_job_id();
-    if !state.jobs.try_start(&job_id, resolved.harness) {
-        return Err(WebError::Conflict {
-            code: "already_running",
+    if !state
+        .jobs
+        .try_start(&job_id, resolved.harness, JobKind::Plan)
+    {
+        return Err(WebError::JobRunning {
             message: format!(
                 "a plan run is already running for '{}'",
                 resolved.harness.label()
             ),
+            running: state.jobs.running_job(resolved.harness),
         });
     }
 

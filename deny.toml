@@ -45,6 +45,10 @@ allow = [
     "Unlicense",
     "BSD-2-Clause",
     "Unicode-3.0",
+    # Zlib arrived with foldhash 0.2 (hashbrown 0.17 <- hashlink 0.12 <-
+    # rusqlite 0.43). OSI-approved and FSF free/libre per the deny audit
+    # output; the PR #43 CI licenses check failed closed without it.
+    "Zlib",
 ]
 exceptions = []
 

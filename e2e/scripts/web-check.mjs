@@ -44,12 +44,15 @@ const testFiles = [
   // Node 23.6 and accepted as a no-op later; on Node 22.6-23.5 it is what
   // makes the .ts import load at all.
   "first-paint.test.mjs",
+  // Health-banner elapsed display (PBI 2026-12-01-04): imports the real
+  // i18n.js asset for the pure elapsed formatter.
+  "elapsed.test.mjs",
 ].map((name) => fileURLToPath(new URL(name, import.meta.url)));
 const tests = spawnSync(process.execPath, ["--experimental-strip-types", "--test", ...testFiles], {
   stdio: "inherit",
 });
 if (tests.status !== 0) {
-  console.error("[web-check] node:test suite (keydiff, i18n parity, junitagg, first-paint) failed");
+  console.error("[web-check] node:test suite (keydiff, i18n parity, junitagg, first-paint, elapsed) failed");
   process.exit(tests.status ?? 1);
 }
-console.log("[web-check] node:test suite (keydiff, i18n parity, junitagg, first-paint) ok");
+console.log("[web-check] node:test suite (keydiff, i18n parity, junitagg, first-paint, elapsed) ok");

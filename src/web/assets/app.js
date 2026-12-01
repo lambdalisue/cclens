@@ -399,6 +399,16 @@ async function followPlan(jobId, startedAt) {
  * reloaded page resumes their digests at boot without a click, counting
  * elapsed time from the server's start time.
  */
+/**
+ * The running-plan state shared by a fresh start and a boot resume: one
+ * constructor keeps a future field from landing in one path and silently
+ * missing the other. A finished or failed plan is a different shape on
+ * purpose (`finishPlanStream`, `onOptimizePlan`).
+ */
+function runningPlanState(jobId, startedAt, elapsedMs) {
+  return { jobId, status: "running", events: 0, liveLog: [], startedAt, elapsedMs, error: null };
+}
+
 function resumeRunningJobs(meta) {
   const jobs = (meta && Array.isArray(meta.running_jobs) && meta.running_jobs) || [];
   for (const job of jobs) {
@@ -409,15 +419,7 @@ function resumeRunningJobs(meta) {
       const opt = state.optimize;
       if (opt.planLoading || (opt.plan && opt.plan.status === "running")) continue;
       const startedAt = Number(job.started_at_ms) || Date.now();
-      opt.plan = {
-        jobId: job.job_id,
-        status: "running",
-        events: 0,
-        liveLog: [],
-        startedAt,
-        elapsedMs: Date.now() - startedAt,
-        error: null,
-      };
+      opt.plan = runningPlanState(job.job_id, startedAt, Date.now() - startedAt);
       opt.result = null;
       opt.selected = [];
       followPlan(job.job_id, startedAt);
@@ -1303,7 +1305,7 @@ const actions = {
     opt.planLoading = false;
     const jobId = accepted && accepted.job_id;
     const startedAt = Date.now();
-    opt.plan = { jobId, status: "running", events: 0, liveLog: [], startedAt, elapsedMs: 0, error: null };
+    opt.plan = runningPlanState(jobId, startedAt, 0);
     opt.result = null;
     opt.selected = [];
     rerender();

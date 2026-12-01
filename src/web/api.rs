@@ -935,7 +935,7 @@ pub(crate) fn handle_sql_with_timeout(
     };
     let harness = resolve_target_harness(state, requested_harness)?;
     let (db_path, store) = open_store_for_harness(state, harness)?;
-    let Some(store) = store else {
+    let Some(mut store) = store else {
         return Err(WebError::ResourceNotFound {
             code: "store_not_found",
             message: format!("no analyzed store found for harness '{}'", harness.label()),

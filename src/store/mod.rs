@@ -572,7 +572,7 @@ impl Store {
     /// statement simply errors at SQLite.
     pub fn query(&self, sql: &str) -> Result<(Vec<String>, Vec<Vec<String>>)> {
         let mut stmt = self.conn.prepare(sql)?;
-        let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+        let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
         let ncol = columns.len();
         let rows = stmt
             .query_map([], |row| {
@@ -595,7 +595,7 @@ impl Store {
         limit: Option<usize>,
     ) -> Result<(Vec<String>, Vec<Vec<String>>, bool)> {
         let mut stmt = self.conn.prepare(sql)?;
-        let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+        let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
         let ncol = columns.len();
         let take = limit.map_or(usize::MAX, |n| n.saturating_add(1));
         let mut rows: Vec<Vec<String>> = Vec::new();
@@ -660,7 +660,7 @@ impl Store {
     /// allowlist, verifies `stmt.readonly()`, and aborts runaway execution via
     /// `progress_handler` once `timeout` elapses.
     pub fn query_json_readonly_bounded(
-        &self,
+        &mut self,
         sql: &str,
         max_rows: usize,
         timeout: std::time::Duration,
@@ -675,17 +675,27 @@ impl Store {
             .execute_batch("PRAGMA query_only = ON;")
             .map_err(map_sqlite_query_error)?;
 
-        let _guard = ReadonlyHookGuard {
-            conn: &self.conn,
+        // rusqlite 0.43 registers authorizer/progress hooks through `&mut self`,
+        // so the guard owns the exclusive borrow and every later access goes
+        // through it; its Drop still restores the hooks on early returns.
+        let guard = ReadonlyHookGuard {
+            conn: &mut self.conn,
             restore_query_only: prev_query_only == 0,
         };
 
-        self.conn.authorizer(Some(readonly_authorizer));
+        // Fail closed: a hook install failure would silently weaken the
+        // read-only chain, so it aborts the query instead.
+        guard
+            .conn
+            .authorizer(Some(readonly_authorizer))
+            .map_err(map_sqlite_query_error)?;
         let deadline = std::time::Instant::now() + timeout;
-        self.conn
-            .progress_handler(10_000, Some(move || std::time::Instant::now() >= deadline));
+        guard
+            .conn
+            .progress_handler(10_000, Some(move || std::time::Instant::now() >= deadline))
+            .map_err(map_sqlite_query_error)?;
 
-        let stmt = self.conn.prepare(sql).map_err(map_sqlite_query_error)?;
+        let stmt = guard.conn.prepare(sql).map_err(map_sqlite_query_error)?;
         if !stmt.readonly() {
             return Err(SqlQueryError::ReadOnlyViolation(
                 "statement is not read-only".to_string(),
@@ -780,7 +790,11 @@ impl Store {
                     &session.source_path,
                     epoch_ms_to_rfc3339(start.timestamp_ms),
                     start.timestamp_ms / 1000,
-                    start.ctx,
+                    // SQLite INTEGER is i64 and rusqlite 0.43 dropped its lossy
+                    // u64 impls; counted magnitudes (tokens, ctx sizes) fit far
+                    // below i64::MAX, so the core's u64 narrows explicitly at
+                    // this boundary.
+                    start.ctx as i64,
                 ),
             )?;
         }
@@ -800,12 +814,12 @@ impl Store {
                     epoch_ms_to_rfc3339(span.started_epoch_ms),
                     span.started_epoch_ms / 1000,
                     span.duration_sec,
-                    span.out_tokens,
-                    span.ctx_growth,
-                    span.ctx_start,
-                    span.ctx_peak,
+                    span.out_tokens as i64,
+                    span.ctx_growth as i64,
+                    span.ctx_start as i64,
+                    span.ctx_peak as i64,
                     &span.model,
-                    span.sub_tokens,
+                    span.sub_tokens as i64,
                     span.sub_agent_count,
                     span.sub_tokens_estimated as i64,
                     span.is_trailing as i64,
@@ -916,7 +930,7 @@ impl Store {
                     run.spawn_depth,
                     &run.model,
                     &run.prompt_id,
-                    run.out_tokens,
+                    run.out_tokens as i64,
                     epoch_ms_to_rfc3339(run.started_epoch_ms),
                     run.started_epoch_ms / 1000,
                 ),
@@ -1316,7 +1330,10 @@ impl Store {
         ))?;
         let rows = stmt
             .query_map(params_from_iter(binds), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                // SUM(out_tokens) is a non-negative i64 in SQLite; the API hands
+                // back u64, so the impls 0.43 dropped surface as an explicit
+                // narrowing here.
+                Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u64))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
@@ -1339,7 +1356,10 @@ impl Store {
         ))?;
         let rows = stmt
             .query_map(params_from_iter(binds), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                // SUM(out_tokens) is a non-negative i64 in SQLite; the API hands
+                // back u64, so the impls 0.43 dropped surface as an explicit
+                // narrowing here.
+                Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? as u64))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
@@ -1687,8 +1707,8 @@ impl Store {
                     surface.scope.label(),
                     surface.scope.project(),
                     &surface.config_path,
-                    surface.static_tokens,
-                    surface.startup_tokens,
+                    surface.static_tokens.map(|t| t as i64),
+                    surface.startup_tokens.map(|t| t as i64),
                     surface.load_mode.label(),
                     attrs,
                     &surface.description,
@@ -1835,7 +1855,7 @@ fn collect_json_rows(
     mut stmt: rusqlite::Statement<'_>,
     limit: Option<usize>,
 ) -> rusqlite::Result<JsonQueryResult> {
-    let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+    let columns: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
     let ncol = columns.len();
     let take = limit.map_or(usize::MAX, |n| n.saturating_add(1));
     let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
@@ -1892,14 +1912,17 @@ fn raw_cell_bytes(value: rusqlite::types::ValueRef<'_>) -> usize {
 }
 
 struct ReadonlyHookGuard<'a> {
-    conn: &'a Connection,
+    conn: &'a mut Connection,
     restore_query_only: bool,
 }
 
 impl Drop for ReadonlyHookGuard<'_> {
     fn drop(&mut self) {
-        self.conn.progress_handler(0, None::<fn() -> bool>);
-        self.conn.authorizer(
+        // Best-effort restore (mirrors the query_only restore below): Drop
+        // cannot propagate, and the next bounded query reinstalls both hooks
+        // before use, so a failed removal self-heals there.
+        let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+        let _ = self.conn.authorizer(
             None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
         );
         if self.restore_query_only {

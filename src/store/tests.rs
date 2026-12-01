@@ -254,7 +254,7 @@ fn query_json_readonly_bounded_enforces_single_readonly_statement_and_timeout() 
             rw.ingest(IngestBatch::new(&session(id), &[], &[])).unwrap();
         }
     }
-    let ro = Store::open(&db, OpenMode::ReadOnly).unwrap();
+    let mut ro = Store::open(&db, OpenMode::ReadOnly).unwrap();
     let timeout = std::time::Duration::from_secs(5);
 
     // Valid SELECT with truncation at max_rows and trailing semicolon tolerance.
@@ -329,7 +329,7 @@ fn query_json_readonly_bounded_enforces_single_readonly_statement_and_timeout() 
 /// turns into a response.
 #[test]
 fn one_wide_cell_or_many_cells_hit_the_cumulative_byte_cap() {
-    let store = Store::in_memory().unwrap();
+    let mut store = Store::in_memory().unwrap();
     let timeout = std::time::Duration::from_secs(5);
     // 4 MiB text cells: two of them per row exactly reach the cap.
     let half_cap = "SELECT printf('%04194304d', 1) AS a, printf('%04194304d', 1) AS b";

@@ -395,11 +395,6 @@ async function followPlan(jobId, startedAt) {
 }
 
 /**
- * Rejoin the runs `/api/meta` reports for this harness (`running_jobs`): a
- * reloaded page resumes their digests at boot without a click, counting
- * elapsed time from the server's start time.
- */
-/**
  * The running-plan state shared by a fresh start and a boot resume: one
  * constructor keeps a future field from landing in one path and silently
  * missing the other. A finished or failed plan is a different shape on
@@ -409,6 +404,11 @@ function runningPlanState(jobId, startedAt, elapsedMs) {
   return { jobId, status: "running", events: 0, liveLog: [], startedAt, elapsedMs, error: null };
 }
 
+/**
+ * Rejoin the runs `/api/meta` reports for this harness (`running_jobs`): a
+ * reloaded page resumes their digests at boot without a click, counting
+ * elapsed time from the server's start time.
+ */
 function resumeRunningJobs(meta) {
   const jobs = (meta && Array.isArray(meta.running_jobs) && meta.running_jobs) || [];
   for (const job of jobs) {

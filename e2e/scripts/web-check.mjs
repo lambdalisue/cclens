@@ -1,0 +1,45 @@
+// Zero-dependency gate for the buildless web assets (PBI 08):
+//   1. syntax-check every src/web/assets/*.js through
+//      `node --input-type=module --check` on stdin (a child process per file,
+//      no package.json is ever added under src/web/assets),
+//   2. run the node:test files (keyDiff unit tests + real i18n en/ja parity).
+// No browser, no npm dependencies: Node standard library only, so `npm run
+// web-check` needs no install and finishes in seconds. The loop lives here
+// instead of in a shell snippet so Windows needs no shell-specific syntax.
+import { spawnSync } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+const assetsDir = join(repoRoot, "src", "web", "assets");
+const assetFiles = readdirSync(assetsDir)
+  .filter((name) => name.endsWith(".js"))
+  .sort();
+
+let failed = false;
+for (const name of assetFiles) {
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "--check"],
+    { input: readFileSync(join(assetsDir, name)), encoding: "utf8" },
+  );
+  if (result.status !== 0) {
+    failed = true;
+    console.error(`[web-check] syntax check failed: ${name}\n${result.stderr}`);
+  }
+}
+if (failed) process.exit(1);
+console.log(`[web-check] syntax ok for ${assetFiles.length} assets`);
+
+const testFiles = ["keydiff.test.mjs", "i18n-parity.test.mjs"].map((name) =>
+  fileURLToPath(new URL(name, import.meta.url)),
+);
+const tests = spawnSync(process.execPath, ["--test", ...testFiles], {
+  stdio: "inherit",
+});
+if (tests.status !== 0) {
+  console.error("[web-check] i18n parity tests failed");
+  process.exit(tests.status ?? 1);
+}
+console.log("[web-check] i18n en/ja key parity ok");

@@ -5,6 +5,7 @@
   "description": "Isolated Playwright e2e for saniwalens web. Excluded from cargo packaging.",
   "type": "module",
   "scripts": {
+    "web-check": "node scripts/web-check.mjs",
     "e2e": "playwright test",
     "e2e-smoke": "playwright test tests/01-smoke.spec.ts",
     "install-browsers": "playwright install --with-deps chromium"

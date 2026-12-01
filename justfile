@@ -23,6 +23,11 @@ fmt:
 build:
     cargo build --release
 
+# zero-dependency JS gate (PBI 08): syntax-check every src/web/assets/*.js and
+# assert i18n en/ja key parity via node:test. No browser, no npm install, seconds.
+web-check:
+    npm --prefix e2e run web-check
+
 # browser e2e (Playwright, Chromium only, optional): full suite
 e2e:
     npm --prefix e2e install

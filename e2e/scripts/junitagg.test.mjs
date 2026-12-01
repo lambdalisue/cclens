@@ -107,6 +107,36 @@ test("malformed XML is rejected, not silently mis-parsed", () => {
   assert.throws(() => parseJUnitXml("<a></b>"));
 });
 
+// Playwright's junit reporter wraps failure character data in CDATA and
+// escapes only "]]>" inside it — attribute values are escaped, but the
+// character data itself holds raw "<" and "&" (shape as emitted for the
+// <failure> element in scripts/fixtures/junit-retry.xml).
+const RAW_MARKUP_FAIL = `<testsuites id="" name="" tests="1" failures="1" skipped="0" errors="0" time="0.2">
+<testsuite name="99-probe.spec.ts" timestamp="2026-12-01T00:00:00.000Z" hostname="chromium" tests="1" failures="1" skipped="0" time="0.2" errors="0">
+<testcase name="probe: raw markup in failure text" classname="99-probe.spec.ts" time="0.2">
+<failure message="expect.toContain probe (synthetic, throwaway spec)" type="expect.toContain">
+<![CDATA[Error: expect(received).toContain(expected) // indexOf
+
+Expected substring: "<div>"
+Received string: "rendered <div> && <span>hi</span> section"
+
+    at e2e/tests/99-probe.spec.ts:9:21]]></failure>
+</testcase>
+</testsuite>
+</testsuites>`;
+
+test("failure CDATA holding raw <div> and & is parsed as character data, not markup", () => {
+  const doc = parseJUnitXml(RAW_MARKUP_FAIL);
+  const c = extractCases(doc)[0];
+  assert.equal(c.name, "probe: raw markup in failure text");
+  assert.equal(c.failure.type, "expect.toContain");
+  // Character data stays raw: CDATA is not entity-decoded.
+  const failureEl = doc.children[0].children[0].children[0].children[0];
+  assert.equal(failureEl.name, "failure");
+  assert.match(failureEl.text, /Expected substring: "<div>"/);
+  assert.match(failureEl.text, /&& <span>hi<\/span>/);
+});
+
 test("percentile interpolates linearly between closest ranks", () => {
   assert.equal(percentile([1, 2, 3], 50), 2);
   assert.equal(percentile([10, 20, 30, 40], 50), 25);

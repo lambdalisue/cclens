@@ -31,16 +31,20 @@ export function parseJUnitXml(xml) {
       const end = xml.indexOf("-->", i + 4);
       if (end === -1) throw new Error("unterminated comment");
       i = end + 3;
+    } else if (xml.startsWith("<![CDATA[", i)) {
+      // Must be tested before the "<?"/"<!..." declaration branch below:
+      // "<![CDATA[" also starts with "<!", and CDATA character data holds
+      // raw "<" and ">" (the reporter escapes only "]]>" inside it), so
+      // skipping to the first ">" would resume parsing inside failure text.
+      const end = xml.indexOf("]]>", i + 9);
+      if (end === -1) throw new Error("unterminated CDATA");
+      stack[stack.length - 1].text += xml.slice(i + 9, end);
+      i = end + 3;
     } else if (xml.startsWith("<?", i) || xml.startsWith("<!", i)) {
       // XML declaration or DOCTYPE: skip to the closing ">"
       const end = xml.indexOf(">", i);
       if (end === -1) throw new Error("unterminated declaration");
       i = end + 1;
-    } else if (xml.startsWith("<![CDATA[", i)) {
-      const end = xml.indexOf("]]>", i + 9);
-      if (end === -1) throw new Error("unterminated CDATA");
-      stack[stack.length - 1].text += xml.slice(i + 9, end);
-      i = end + 3;
     } else if (xml.startsWith("</", i)) {
       const end = xml.indexOf(">", i);
       if (end === -1) throw new Error("unterminated close tag");
@@ -51,6 +55,8 @@ export function parseJUnitXml(xml) {
       }
       i = end + 1;
     } else if (xml[i] === "<") {
+      // Open tag: assumes attribute values hold no raw ">", true for
+      // Playwright 1.65.1 — the reporter escapes & < > " ' in attributes.
       const end = xml.indexOf(">", i);
       if (end === -1) throw new Error("unterminated open tag");
       const raw = xml.slice(i + 1, end);

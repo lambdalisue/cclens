@@ -85,6 +85,15 @@ test.describe("nextStep and friends (pure, table-driven)", () => {
       ["planning", { status: "planning", tab: "optimize" }, { id: "wait_plan", step: "optimize", kind: "wait" }],
       ["planned", { status: "planned", tab: "overview" }, { id: "review_plan", step: "optimize", kind: "action" }],
       ["planned, on optimize", { status: "planned", tab: "optimize" }, { id: "apply_plan", step: "optimize", kind: "inline" }],
+      // `selectedCount` is the number of checked plan changes. An explicit 0
+      // reroutes the CTA to the change list instead of the silently disabled
+      // Apply; an absent count keeps Apply so callers predating the field,
+      // and the dryRun preview modal (checkboxes cannot change behind it),
+      // stay pointed at Apply selected.
+      ["planned, on optimize, everything deselected", { status: "planned", tab: "optimize", selectedCount: 0 }, { id: "select_changes", step: "optimize", kind: "action" }],
+      ["planned, on optimize, one selected", { status: "planned", tab: "optimize", selectedCount: 1 }, { id: "apply_plan", step: "optimize", kind: "inline" }],
+      ["planned, on optimize, preview modal open", { status: "planned", tab: "optimize", selectedCount: 2 }, { id: "apply_plan", step: "optimize", kind: "inline" }],
+      ["planned, off optimize, everything deselected", { status: "planned", tab: "overview", selectedCount: 0 }, { id: "review_plan", step: "optimize", kind: "action" }],
       ["unknown status", { status: "bogus" }, { id: "reload", step: "prepare", kind: "action" }],
       ["no input", undefined, { id: "reload", step: "prepare", kind: "action" }],
     ];
@@ -175,19 +184,20 @@ const UNUSED_SKILL =
   "Synthetic body text.\n";
 
 /**
- * A stub advisor that streams one strict change block for `target` as
- * opencode `--format json` text events, one line per event.
+ * A stub advisor that streams one strict change block per entry as opencode
+ * `--format json` text events, one line per event.
  */
 async function writePlanStub(
   dir: string,
-  target: string,
-  before: string,
+  changes: { target: string; before: string }[],
   delaySeconds = 0,
 ): Promise<string> {
-  const sha = createHash("sha256").update(before).digest("hex");
-  const plan =
-    "Consider slimming the config.\n\n" +
-    `### change ${target}\nsha-before: ${sha}\n--- before\n${before}--- after\nSynthetic guidance, trimmed.\n--- end\n`;
+  let plan = "Consider slimming the config.\n\n";
+  for (const { target, before } of changes) {
+    const sha = createHash("sha256").update(before).digest("hex");
+    plan +=
+      `### change ${target}\nsha-before: ${sha}\n--- before\n${before}--- after\nSynthetic guidance, trimmed.\n--- end\n`;
+  }
   const events = plan
     .replace(/\n$/, "")
     .split("\n")
@@ -222,7 +232,7 @@ test("following only the next-step CTA leads from no store to a displayed plan",
   const target = join(skillDir, "SKILL.md");
   const before = UNUSED_SKILL;
   await fs.writeFile(target, before);
-  const stub = await writePlanStub(home.dir, target, before);
+  const stub = await writePlanStub(home.dir, [{ target, before }]);
 
   let srv!: WebServer;
   const prev = process.env[STUB_ENV];
@@ -274,6 +284,78 @@ test("following only the next-step CTA leads from no store to a displayed plan",
     const change = page.locator(".opt-change");
     await expect(change).toBeVisible({ timeout: 60_000 });
     await expect(change).toContainText("SKILL.md");
+  } finally {
+    await stopWeb(srv);
+  }
+});
+
+test("deselecting every change flips the CTA to selecting changes, and back", async ({
+  page,
+}) => {
+  test.setTimeout(150_000);
+  const home = await opencodeHome("guided-deselect", 3);
+  // Two unused synthetic skills: the plan returns two applicable changes, so
+  // deselecting all of them is a real operation, matching the BDD scenario.
+  const skillDir = join(home.dir, "config", "opencode", "skills");
+  const changes: { target: string; before: string }[] = [];
+  for (const name of ["synthetic-unused-a", "synthetic-unused-b"]) {
+    const dir = join(skillDir, name);
+    await fs.mkdir(dir, { recursive: true });
+    const target = join(dir, "SKILL.md");
+    const before = UNUSED_SKILL.replaceAll("synthetic-unused", name);
+    await fs.writeFile(target, before);
+    changes.push({ target, before });
+  }
+  const stub = await writePlanStub(home.dir, changes);
+
+  let srv!: WebServer;
+  const prev = process.env[STUB_ENV];
+  process.env[STUB_ENV] = stub;
+  try {
+    srv = await startWeb(home, ["--harness", "opencode"]);
+  } finally {
+    if (prev === undefined) delete process.env[STUB_ENV];
+    else process.env[STUB_ENV] = prev;
+  }
+  try {
+    await gotoWithExchange(page, srv.launchUrl);
+    await page.locator("#nav-tab-optimize").click();
+    const next = page.locator(".workflow-locator .workflow-next");
+    await page.getByRole("button", { name: "Generate plan" }).click();
+    // Both applicable changes render once the plan result arrives (the stub
+    // streams two blocks), so the count also signals completion.
+    const change = page.locator(".opt-change");
+    await expect(change).toHaveCount(2, { timeout: 60_000 });
+
+    // The plan auto-selects every applicable change, so Apply is the step.
+    await expect(next).toHaveAttribute("data-next", "apply_plan");
+    const checks = page.locator(".opt-check");
+    await expect(checks).toHaveCount(2);
+
+    // Deselect everything: the disabled Apply stops being the CTA and the
+    // guide asks for a selection instead.
+    await checks.nth(0).click();
+    await checks.nth(1).click();
+    await expect(next).toHaveAttribute("data-next", "select_changes");
+    await expect(page.locator(".workflow-locator .workflow-cta")).toHaveText(
+      "Select changes to apply",
+    );
+    // Exactly one emphasized control on the page: the locator's CTA, not the
+    // dead Apply button.
+    await expect(page.locator(".workflow-cta")).toHaveCount(1);
+
+    // Following it lands on the change list and marks it (plan A: scroll and
+    // highlight), so the checkboxes have a visible target.
+    await page.locator(".workflow-locator .workflow-cta").click();
+    await expect(page.locator(".opt-change.opt-change-here")).toHaveCount(2);
+
+    // Selecting one change flips the CTA back to Apply selected and clears
+    // the mark with the re-render.
+    await checks.nth(0).click();
+    await expect(next).toHaveAttribute("data-next", "apply_plan");
+    await expect(page.locator(".workflow-cta")).toHaveCount(1);
+    await expect(page.locator(".workflow-cta")).toContainText("Apply selected");
+    await expect(page.locator(".opt-change.opt-change-here")).toHaveCount(0);
   } finally {
     await stopWeb(srv);
   }
@@ -368,7 +450,7 @@ test("a plan generated after an unread re-analyze becomes the next step", async 
   const target = join(skillDir, "SKILL.md");
   await fs.writeFile(target, UNUSED_SKILL);
   // The pause keeps the plan run observable as "running".
-  const stub = await writePlanStub(home.dir, target, UNUSED_SKILL, 3);
+  const stub = await writePlanStub(home.dir, [{ target, before: UNUSED_SKILL }], 3);
 
   let srv!: WebServer;
   const prev = process.env[STUB_ENV];

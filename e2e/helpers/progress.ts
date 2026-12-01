@@ -71,6 +71,12 @@ async function fetchRunningAnalyze(origin: string, token: string): Promise<Runni
  * Starts one (as another client: a plain fetch outside the page) when idle,
  * and starts another when a run finishes before aging — a build much faster
  * than today's must not turn "the run was old" into an implicit assumption.
+ *
+ * "Meta stopped listing the job" is the loop's only finished signal, and it
+ * is exact: `running_job()` reads `in_flight` alone and `finish()` drops the
+ * harness from it atomically under the same lock (jobs.rs, unit-tested by
+ * `running_job_names_the_guard_holder_until_it_finishes`), so a terminal
+ * entry can never linger and be mistaken for a still-running job.
  */
 export async function agedRunningAnalyze(
   origin: string,

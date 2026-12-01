@@ -98,6 +98,12 @@ const ASSETS: &[EmbeddedAsset] = &[
         content_type: "application/javascript; charset=utf-8",
         body: include_str!("assets/workflow.js"),
     },
+    EmbeddedAsset {
+        url_path: "/assets/guide.js",
+        file_name: "guide.js",
+        content_type: "application/javascript; charset=utf-8",
+        body: include_str!("assets/guide.js"),
+    },
 ];
 
 /// Decode and validate a static URL path, rejecting path traversal (`..`, `.`),
@@ -635,6 +641,35 @@ mod tests {
                     .map(|s| s.to_string())
                     .collect(),
             ),
+            // guide.js next-step ids (nextStep + emptyStateAction), rendered
+            // by workflow.js as `next.${id}`
+            (
+                "next.",
+                [
+                    "run_analyze",
+                    "reanalyze",
+                    "wait_analyze",
+                    "retry_analyze",
+                    "read_failure",
+                    "open_settings",
+                    "copy_cli",
+                    "switch_harness",
+                    "open_health",
+                    "open_dig",
+                    "open_optimize",
+                    "generate_plan",
+                    "preview_briefing",
+                    "wait_plan",
+                    "review_plan",
+                    "widen_filters",
+                    "clear_filters",
+                    "select_top",
+                    "reload",
+                ]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            ),
         ];
         // prompts.behavior_: every class the server's PromptBehavior can label.
         families.push((
@@ -758,14 +793,9 @@ mod tests {
         }
 
         // -- Dead keys: defined but referenced nowhere. ---------------------
-        // `workflow.status_idle` is the `deriveWorkflowSteps` "idle" state's
-        // copy, pinned by the workflow contract test (five distinct step-1
-        // states) even though the idle band body renders only the run button
-        // today. It is vocabulary, not a leftover; anything else must go.
-        let vocabulary_only: &[&str] = &["workflow.status_idle"];
         let dead: Vec<&String> = en_map
             .keys()
-            .filter(|key| !referenced.contains(*key) && !vocabulary_only.contains(&key.as_str()))
+            .filter(|key| !referenced.contains(*key))
             .collect();
         assert!(
             dead.is_empty(),
@@ -1173,14 +1203,15 @@ mod tests {
             "workflow.status_running",
             "workflow.status_failed",
             "workflow.status_done",
-            "workflow.run_analyze",
+            "next.label",
+            "next.run_analyze",
             "workflow.reanalyze",
             "workflow.frozen_reason",
             "workflow.cli_alt",
             "workflow.already_running",
             "workflow.job_lost",
             "workflow.harness_locked",
-            "workflow.open_health",
+            "next.open_health",
             "workflow.retry",
             "workflow.locator_label",
             "workflow.locator_here",

@@ -106,6 +106,10 @@ test("a locked store names the cause, the next step, and retries to completion",
       await expect(failure.locator(".workflow-failure-cause")).toContainText("store が使用中です");
       await page.locator(".lang-btn", { hasText: "EN" }).click();
 
+      // A retryable failure makes the retry the page's one next step.
+      await expect(page.locator(".workflow-cta")).toHaveCount(1);
+      await expect(band.locator(".workflow-retry")).toHaveClass(/workflow-cta/);
+
       await lock.release();
       released = true;
       await band.locator(".workflow-retry").click();

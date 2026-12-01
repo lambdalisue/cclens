@@ -20,6 +20,7 @@ import {
 import { formatTokens, harnessCopyMeta, localizeFrictionSuggestion, t } from "/assets/i18n.js";
 import { renderOptimizeTab } from "/assets/optimize.js";
 import { createGlossaryBadge } from "/assets/views.js";
+import { currentNextStep, renderEmptyAction } from "/assets/workflow.js";
 
 export const SQL_PRESETS = [
   {
@@ -132,8 +133,14 @@ function dataTable(heads, rows) {
   return scroll;
 }
 
-function emptyNote(text) {
-  return el("p", "section-desc", text);
+/** An empty view's copy plus the direct action that fills it (see guide.js). */
+function emptyNote(text, kind, state, actions) {
+  const box = el("div", "empty-note");
+  box.append(el("p", "section-desc", text));
+  if (kind && actions) {
+    box.append(renderEmptyAction(kind, state, actions, { className: "empty-note-cta" }));
+  }
+  return box;
 }
 
 function chartCard() {
@@ -173,7 +180,7 @@ function toggleGroup(label, options, current, onPick) {
 
 /* ---- Trend ---- */
 
-export function renderTrendTab(state) {
+export function renderTrendTab(state, actions) {
   const { lang, filter } = state;
   const trend = state.tabData.trend;
   const sec = shell(t(lang, "trend.title"), t(lang, "trend.subtitle"), ["trend-direction"], lang);
@@ -184,7 +191,7 @@ export function renderTrendTab(state) {
     return sec;
   }
   if (!trend || trend.empty) {
-    sec.append(emptyNote(t(lang, "tab.empty")));
+    sec.append(emptyNote(t(lang, "tab.empty"), "tab_empty", state, actions));
     return sec;
   }
   const w = trend.window;
@@ -236,7 +243,7 @@ export function renderTrendTab(state) {
 
 /* ---- Friction & Stuck ---- */
 
-export function renderFrictionTab(state) {
+export function renderFrictionTab(state, actions) {
   const { lang, filter } = state;
   const hCopy = harnessCopyMeta(filter && filter.harness);
   const failures = state.tabData.failures;
@@ -245,7 +252,7 @@ export function renderFrictionTab(state) {
 
   sec.append(subHeading(t(lang, "friction.failures_title")));
   if (!failures || (failures.failures || []).length === 0) {
-    sec.append(emptyNote(t(lang, "friction.failures_empty")));
+    sec.append(emptyNote(t(lang, "friction.failures_empty"), "failures", state, actions));
   } else {
     const head = el("div", "filter-row");
     head.append(pill(t(lang, "friction.total", { count: failures.total })), windowPill(failures, lang));
@@ -277,7 +284,7 @@ export function renderFrictionTab(state) {
   sec.append(subHeading(t(lang, "friction.stuck_title")));
   const episodes = (stuck && stuck.episodes) || [];
   if (episodes.length === 0) {
-    sec.append(emptyNote(t(lang, "friction.stuck_empty")));
+    sec.append(emptyNote(t(lang, "friction.stuck_empty"), "stuck", state, actions));
   } else {
     sec.append(
       dataTable(
@@ -333,7 +340,7 @@ export function renderUsageTab(state, actions) {
   sec.append(controls);
 
   if (!usage || usage.empty) {
-    sec.append(emptyNote(t(lang, "usage.empty")));
+    sec.append(emptyNote(t(lang, "usage.empty"), "usage", state, actions));
   } else if (usage.mode === "by_time") {
     const card = chartCard();
     renderUsageTimeChart(card, usage, lang, state.usageMetric);
@@ -361,7 +368,7 @@ export function renderUsageTab(state, actions) {
   // Models
   sec.append(subHeading(t(lang, "models.title")));
   if (!models || models.empty) {
-    sec.append(emptyNote(t(lang, "models.empty")));
+    sec.append(emptyNote(t(lang, "models.empty"), "models", state, actions));
   } else {
     const card = chartCard();
     renderModelsChart(card, models, lang);
@@ -380,7 +387,7 @@ export function renderUsageTab(state, actions) {
     ),
   );
   if (!sessions || (sessions.sessions || []).length === 0) {
-    sec.append(emptyNote(t(lang, "sessions.empty")));
+    sec.append(emptyNote(t(lang, "sessions.empty"), "sessions", state, actions));
   } else {
     sec.append(
       dataTable(
@@ -394,7 +401,7 @@ export function renderUsageTab(state, actions) {
 
 /* ---- Prompts ---- */
 
-export function renderPromptsTab(state) {
+export function renderPromptsTab(state, actions) {
   const { lang, filter } = state;
   const prompts = state.tabData.prompts;
   const caps = state.meta && state.meta.capabilities;
@@ -412,7 +419,7 @@ export function renderPromptsTab(state) {
     return sec;
   }
   if (!prompts || prompts.empty || prompts.total === 0) {
-    sec.append(emptyNote(t(lang, "prompts.empty")));
+    sec.append(emptyNote(t(lang, "prompts.empty"), "prompts", state, actions));
     return sec;
   }
   const head = el("div", "filter-row");
@@ -576,17 +583,17 @@ export function renderSqlTab(state, actions) {
 export function renderExtraTab(tab, state, actions) {
   switch (tab) {
     case "trend":
-      return renderTrendTab(state);
+      return renderTrendTab(state, actions);
     case "friction":
-      return renderFrictionTab(state);
+      return renderFrictionTab(state, actions);
     case "usage":
       return renderUsageTab(state, actions);
     case "prompts":
-      return renderPromptsTab(state);
+      return renderPromptsTab(state, actions);
     case "sql":
       return renderSqlTab(state, actions);
     case "optimize":
-      return renderOptimizeTab(state, actions);
+      return renderOptimizeTab(state, actions, currentNextStep(state));
     default:
       return el("div");
   }

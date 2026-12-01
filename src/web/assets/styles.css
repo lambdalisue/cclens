@@ -1373,6 +1373,43 @@ body {
   cursor: pointer;
 }
 
+.workflow-cta {
+  font-size: 0.82rem;
+  padding: 0.3rem 0.75rem;
+}
+
+.workflow-next {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-left: auto;
+}
+
+.workflow-next-label {
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+}
+
+.workflow-next-hint {
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.empty-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.empty-note .section-desc {
+  margin: 0;
+}
+
+.explain-panel .empty-action {
+  margin-top: 0.5rem;
+}
+
 .workflow-reanalyze:disabled,
 .workflow-link:disabled {
   opacity: 0.5;

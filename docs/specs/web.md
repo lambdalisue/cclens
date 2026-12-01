@@ -539,6 +539,40 @@ DNS rebinding) and local argv snooping:
   locked-store failure and retry, the reload after the launch code expired,
   the reconnect screen, and the collapsed terminal note by
   `e2e/tests/12-terminal-free.spec.ts`.
+- **Guided navigation: one next step (`src/web/assets/guide.js`)**: A
+  first-run user stalls when several buttons compete, so every app state
+  resolves to exactly one emphasized next-step CTA (`.workflow-cta`, the only
+  `btn-primary` it adds); every other action on the band, locator, and empty
+  states is quiet. `guide.js` is import-free and DOM-free: `deriveAppStatus`
+  folds the page's data into one state — `no_store`, `empty`, `running`,
+  `failed`, `done` (fresh results nobody opened), `findings` / `healthy` (the
+  health check was opened, with or without flagged waste), `planning`,
+  `planned`, or `unknown` — and `nextStep` maps the state, the tab, the
+  analyze blocker (`--frozen`, or a `--db` harness lock), and the last
+  structured failure to `{ id, step, kind }`. `step` is the band step that
+  hosts the CTA, so on Overview the band's `aria-current` follows it (fresh
+  results move it to "read the health check"; opening the health check moves
+  it on). `kind` is `action` (the guide renders the button), `inline` (the
+  tab already shows the control, such as Generate plan on Optimize, so the
+  guide marks that control and the locator only names it), or `wait` (a
+  running job or a non-retryable failure, so there is nothing to click). A
+  refused analyze never becomes the CTA: `--frozen` offers to copy the
+  terminal command, and a `--db` lock offers to switch back to the pinned
+  harness. A failure retries unless the structured failure says it cannot
+  (`retryable: false`), or names `fix_config`, which opens Settings. An
+  unknown state reloads, because a reload re-derives every input. The
+  "health opened" fact is per page and resets after every finished analyze,
+  so new results are read before anything else is suggested. Every empty
+  view also gets a direct button for its prerequisite (`emptyStateAction`):
+  no store → analyze, an empty window or scope → widen the filters when
+  narrowed and otherwise re-analyze, filtered-out explorer rows → clear the
+  table filters, and an unselected explain panel → show the top flagged
+  item. Labels live under `next.*` in both dictionaries. The tables are
+  pinned by page-evaluated table tests in
+  `e2e/tests/13-guided-navigation.spec.ts`, because the repo has no JS unit
+  runner. The same spec walks the CTA alone from a removed store to a
+  displayed plan, and covers a Japanese empty tab that runs the analyze
+  directly and the frozen no-store copy CTA.
 - **CLI command quoting (`src/web/assets/views.js`, `src/web/optimize.rs`)**:
   The clipboard is the one route a rendered command takes into the user's
   shell, so every value interpolated into a copyable command must survive a

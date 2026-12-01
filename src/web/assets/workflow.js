@@ -21,8 +21,9 @@
  */
 
 import { ApiError, postAnalyze } from "/assets/api.js";
+import { deriveAppStatus, emptyStateAction, nextStep } from "/assets/guide.js";
 import { failureCopy, formatAnalyzedTime, t } from "/assets/i18n.js";
-import { formatProgressDigest, subscribePlanEvents } from "/assets/optimize.js";
+import { copyText, formatProgressDigest, subscribePlanEvents } from "/assets/optimize.js";
 
 const STEP_NUMERALS = ["①", "②", "③", "④"];
 const DEEP_DIVE_TABS = ["trend", "friction", "usage", "prompts", "sql"];
@@ -47,9 +48,10 @@ function el(tag, className = "", text = null) {
  * `"running"`, `"failed"`, or `"done"`. `here`/`blocked` mark the current
  * position (`aria-current="step"`); at most one step can hold it because the
  * blocked branch only applies to step 1 while every later branch requires
- * step 1 to be done.
+ * step 1 to be done. On Overview the position follows the step hosting the
+ * next-step CTA (`hereStep`), so reading the results moves it forward.
  */
-export function deriveWorkflowSteps({ meta, tab, analyzeJob }) {
+export function deriveWorkflowSteps({ meta, tab, analyzeJob, hereStep = "read" }) {
   const phase = (analyzeJob && analyzeJob.phase) || null;
   const analyzed = Boolean(meta && meta.analyzed_at);
   const sessions = meta ? Number(meta.session_count ?? 0) : 0;
@@ -80,10 +82,144 @@ export function deriveWorkflowSteps({ meta, tab, analyzeJob }) {
               ? "here"
               : "idle",
     },
-    { id: "read", state: onOverview && status === "done" ? "here" : "idle" },
-    { id: "dig", state: DEEP_DIVE_TABS.includes(tab) ? "here" : "idle" },
-    { id: "optimize", state: tab === "optimize" ? "here" : "idle" },
+    { id: "read", state: overviewHere("read") ? "here" : "idle" },
+    { id: "dig", state: DEEP_DIVE_TABS.includes(tab) || overviewHere("dig") ? "here" : "idle" },
+    { id: "optimize", state: tab === "optimize" || overviewHere("optimize") ? "here" : "idle" },
   ];
+
+  function overviewHere(id) {
+    return onOverview && status === "done" && hereStep === id;
+  }
+}
+
+/* ---- Next step (one CTA per app state) ---- */
+
+let healthVisited = false; // reset by every finished analyze: fresh results are unread
+
+function analyzeBlocker(state) {
+  const meta = state.meta;
+  if (!meta) return null;
+  if (meta.frozen) return "frozen";
+  const harness = state.filter && state.filter.harness;
+  if (meta.harness_switchable === false && harness && meta.harness && harness !== meta.harness) {
+    return "harness_locked";
+  }
+  return null;
+}
+
+function filtersNarrowed(state) {
+  const f = state.filter || {};
+  if (f.scope) return true;
+  if (f.windowPreset === "custom") return Boolean(f.since || f.until);
+  return Boolean(f.windowPreset) && f.windowPreset !== "all";
+}
+
+/** The page's single next step: `{ id, step, kind, status }` (see guide.js). */
+export function currentNextStep(state) {
+  const opt = state.optimize || {};
+  const waste = state.waste;
+  const status = deriveAppStatus({
+    meta: state.meta,
+    analyzePhase: analyzeJob && analyzeJob.phase,
+    healthVisited,
+    findings: waste && Array.isArray(waste.wedges) ? waste.wedges.length : 0,
+    planStatus: opt.plan && opt.plan.status,
+    hasPlanResult: Boolean(opt.result),
+  });
+  const step = nextStep({
+    status,
+    blocked: analyzeBlocker(state),
+    failure: analyzeJob && analyzeJob.failure,
+    tab: state.tab || "overview",
+  });
+  return { ...step, status };
+}
+
+function openHealth(actions) {
+  healthVisited = true;
+  actions.onNavChange("overview");
+  // The re-render runs synchronously, so the section exists by the next frame.
+  requestAnimationFrame(() => {
+    const target = document.getElementById("health-section");
+    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+}
+
+/**
+ * Run one guide action. `local` supplies the view-owned ones (table filter
+ * reset, explain selection) that only the rendering view can perform.
+ */
+function performNext(id, state, actions, local = {}) {
+  if (typeof local[id] === "function") {
+    local[id]();
+    return;
+  }
+  const f = state.filter || {};
+  switch (id) {
+    case "run_analyze":
+    case "reanalyze":
+    case "retry_analyze":
+      runAnalyze(state, actions);
+      return;
+    case "open_settings":
+      actions.onSettingsToggle();
+      return;
+    case "copy_cli":
+      copyText(cliAnalyzeCommand(state));
+      return;
+    case "switch_harness":
+      actions.onHarnessChange(state.meta.harness);
+      return;
+    case "open_health":
+      openHealth(actions);
+      return;
+    case "open_dig":
+      actions.onNavChange("trend");
+      return;
+    case "open_optimize":
+    case "review_plan":
+      actions.onNavChange("optimize");
+      return;
+    case "generate_plan":
+      actions.onOptimizePlan();
+      return;
+    case "preview_briefing":
+      actions.onOptimizeBriefing();
+      return;
+    case "widen_filters":
+      if (f.scope) actions.onScopeChange("");
+      if (f.windowPreset && f.windowPreset !== "all") actions.onWindowPresetChange("all");
+      return;
+    default:
+      actions.onReload();
+  }
+}
+
+/** The emphasized button for the page's one next step. */
+function ctaButton(next, state, actions) {
+  const btn = el("button", "btn-primary workflow-cta", t(state.lang, `next.${next.id}`));
+  btn.type = "button";
+  btn.addEventListener("click", () => performNext(next.id, state, actions));
+  return btn;
+}
+
+const ANALYZE_ACTIONS = new Set(["run_analyze", "reanalyze"]);
+
+/**
+ * The direct way out of an empty view: a quiet button for the action that
+ * satisfies its prerequisite. Quiet on purpose, so the page keeps exactly
+ * one emphasized next step (the band or locator CTA).
+ */
+export function renderEmptyAction(kind, state, actions, { className = "empty-action", local } = {}) {
+  const id = emptyStateAction(kind, {
+    narrowed: filtersNarrowed(state),
+    blocked: analyzeBlocker(state),
+  });
+  const btn = el("button", `btn-secondary ${className}`, t(state.lang, `next.${id}`));
+  btn.type = "button";
+  btn.disabled = Boolean(analyzeJob && analyzeJob.phase === "running" && ANALYZE_ACTIONS.has(id));
+  btn.addEventListener("click", () => performNext(id, state, actions, local));
+  return btn;
 }
 
 /* ---- Analyze job slot (one per page) + repaint ---- */
@@ -194,6 +330,7 @@ async function runAnalyze(state, actions) {
     const stats = terminal && terminal.data && terminal.data.stats;
     lastSummary = terminal && terminal.data && terminal.data.kind === "analyze" && stats ? stats : null;
     analyzeJob = null;
+    healthVisited = false;
     bandNotice = null;
     stopElapsedTimer();
     actions.onReload();
@@ -261,8 +398,14 @@ function appendCliAlternative(body, state, { open = false } = {}) {
   body.append(aside);
 }
 
-/** Cause, next step, and redacted detail of a failed run, then the retry. */
-function buildFailure(lang, failure, onRetry) {
+/**
+ * Cause, next step, and redacted detail of a failed run, then the retry —
+ * emphasized only when retrying is the page's next step (a non-retryable
+ * failure points at its own fix instead).
+ */
+function buildFailure(state, actions, next) {
+  const { lang } = state;
+  const failure = analyzeJob && analyzeJob.failure;
   const box = el("div", "workflow-failure");
   box.setAttribute("role", "alert");
   box.append(el("p", "workflow-status workflow-status-failed", t(lang, "workflow.status_failed")));
@@ -276,14 +419,20 @@ function buildFailure(lang, failure, onRetry) {
       );
     }
   }
-  const retry = el("button", "btn-secondary workflow-retry", t(lang, "workflow.retry"));
+  const emphasized = next.id === "retry_analyze";
+  const retry = el(
+    "button",
+    emphasized ? "btn-primary workflow-retry workflow-cta" : "btn-secondary workflow-retry",
+    t(lang, "workflow.retry"),
+  );
   retry.type = "button";
-  retry.addEventListener("click", onRetry);
+  retry.addEventListener("click", () => runAnalyze(state, actions));
   box.append(retry);
+  if (next.id === "open_settings") box.append(ctaButton(next, state, actions));
   return box;
 }
 
-function buildPrepareBody(body, step, state, actions) {
+function buildPrepareBody(body, step, state, actions, next) {
   const { lang } = state;
   const frozen = Boolean(state.meta && state.meta.frozen);
   if (bandNotice) {
@@ -308,14 +457,7 @@ function buildPrepareBody(body, step, state, actions) {
     return;
   }
   if (step.status === "failed") {
-    body.append(
-      buildFailure(lang, analyzeJob && analyzeJob.failure, () => runAnalyze(state, actions)),
-    );
-    return;
-  }
-  if (step.status === "empty") {
-    body.append(el("p", "workflow-status", t(lang, "workflow.status_empty")));
-    appendCliAlternative(body, state);
+    body.append(buildFailure(state, actions, next));
     return;
   }
   if (step.status === "done") {
@@ -353,49 +495,67 @@ function buildPrepareBody(body, step, state, actions) {
     }
     return;
   }
-  // Never analyzed: the band's primary entry point.
-  const run = el("button", "btn-primary workflow-run", t(lang, "workflow.run_analyze"));
-  run.type = "button";
-  run.disabled = frozen;
-  run.addEventListener("click", () => runAnalyze(state, actions));
-  body.append(run);
+  // Never analyzed, or analyzed into an empty store: the band's entry point
+  // is the next step itself (analyze, or its detour when the server refuses).
+  body.append(
+    el(
+      "p",
+      "workflow-status",
+      t(lang, step.status === "empty" ? "workflow.status_empty" : "workflow.status_idle"),
+    ),
+  );
+  if (next.step === "prepare" && next.kind === "action") {
+    const cta = ctaButton(next, state, actions);
+    if (next.id === "run_analyze") cta.classList.add("workflow-run");
+    body.append(cta);
+  }
   if (frozen) {
     body.append(el("p", "workflow-frozen-note", t(lang, "workflow.frozen_reason")));
-    appendCliAlternative(body, state, { open: true });
   }
+  appendCliAlternative(body, state, { open: frozen });
 }
 
-function buildReadBody(body, state, actions) {
-  const link = el("button", "workflow-link", t(state.lang, "workflow.open_health"));
+/** A step link, or the page's CTA when the next step lives on this card. */
+function stepLink(label, isNext, next, state, actions, onClick) {
+  if (isNext) return ctaButton(next, state, actions);
+  const link = el("button", "workflow-link", label);
   link.type = "button";
-  link.addEventListener("click", () => {
-    actions.onNavChange("overview");
-    const target = document.getElementById("health-section");
-    if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
-  });
-  body.append(link);
+  link.addEventListener("click", onClick);
+  return link;
 }
 
-function buildDigBody(body, state, actions) {
+function buildReadBody(body, state, actions, next) {
+  body.append(
+    stepLink(t(state.lang, "next.open_health"), next.id === "open_health", next, state, actions, () =>
+      openHealth(actions),
+    ),
+  );
+}
+
+function buildDigBody(body, state, actions, next) {
   const row = el("div", "workflow-dig-links");
   for (const tab of DEEP_DIVE_TABS) {
-    const link = el("button", "workflow-link", t(state.lang, `nav.${tab}`));
-    link.type = "button";
-    link.addEventListener("click", () => actions.onNavChange(tab));
-    row.append(link);
+    const isNext = tab === "trend" && next.id === "open_dig";
+    row.append(
+      stepLink(t(state.lang, `nav.${tab}`), isNext, next, state, actions, () =>
+        actions.onNavChange(tab),
+      ),
+    );
   }
   body.append(row);
 }
 
-function buildOptimizeBody(body, state, actions) {
-  const link = el("button", "workflow-link", t(state.lang, "nav.optimize"));
-  link.type = "button";
-  link.addEventListener("click", () => actions.onNavChange("optimize"));
-  body.append(link);
+function buildOptimizeBody(body, state, actions, next) {
+  const isNext = next.step === "optimize" && next.kind === "action";
+  body.append(
+    stepLink(t(state.lang, "nav.optimize"), isNext, next, state, actions, () =>
+      actions.onNavChange("optimize"),
+    ),
+  );
   body.append(el("p", "workflow-note", t(state.lang, "workflow.step_optimize_note")));
 }
 
-function buildStepCard(step, idx, state, actions) {
+function buildStepCard(step, idx, state, actions, next) {
   const card = el("article", `workflow-step workflow-${step.state}`);
   if (step.state === "here" || step.state === "blocked") {
     card.setAttribute("aria-current", "step");
@@ -406,12 +566,21 @@ function buildStepCard(step, idx, state, actions) {
   head.append(num, el("span", "workflow-step-name", t(state.lang, `workflow.step_${step.id}`)));
   card.append(head);
   const body = el("div", "workflow-step-body");
-  if (step.id === "prepare") buildPrepareBody(body, step, state, actions);
-  else if (step.id === "read") buildReadBody(body, state, actions);
-  else if (step.id === "dig") buildDigBody(body, state, actions);
-  else buildOptimizeBody(body, state, actions);
+  if (step.id === "prepare") buildPrepareBody(body, step, state, actions, next);
+  else if (step.id === "read") buildReadBody(body, state, actions, next);
+  else if (step.id === "dig") buildDigBody(body, state, actions, next);
+  else buildOptimizeBody(body, state, actions, next);
   card.append(body);
   return card;
+}
+
+function stepsFor(state, next) {
+  return deriveWorkflowSteps({
+    meta: state.meta,
+    tab: state.tab,
+    analyzeJob,
+    hereStep: next.step,
+  });
 }
 
 function buildBand(state, actions) {
@@ -419,13 +588,9 @@ function buildBand(state, actions) {
   progressNode = null;
   const nav = el("nav", "workflow-band");
   nav.setAttribute("aria-label", t(state.lang, "workflow.band_label"));
-  const steps = deriveWorkflowSteps({
-    meta: state.meta,
-    tab: state.tab,
-    analyzeJob,
-  });
-  steps.forEach((step, idx) => {
-    nav.append(buildStepCard(step, idx, state, actions));
+  const next = currentNextStep(state);
+  stepsFor(state, next).forEach((step, idx) => {
+    nav.append(buildStepCard(step, idx, state, actions, next));
   });
   return nav;
 }
@@ -439,16 +604,27 @@ export function renderWorkflowBand(state, actions) {
 
 /* ---- Locator line DOM (other tabs) ---- */
 
+/**
+ * "Next step: …" at the end of the locator. An `inline` step names the
+ * control the tab already shows instead of adding a second button for it.
+ */
+function buildLocatorNext(state, actions, next) {
+  const box = el("span", "workflow-next");
+  box.append(el("span", "workflow-next-label", `${t(state.lang, "next.label")}: `));
+  if (next.kind === "action") {
+    box.append(ctaButton(next, state, actions));
+  } else {
+    box.append(el("span", "workflow-next-hint", t(state.lang, `next.${next.id}`)));
+  }
+  return box;
+}
+
 function buildLocator(state, actions) {
   const { lang } = state;
   const nav = el("nav", "workflow-locator");
   nav.setAttribute("aria-label", t(lang, "workflow.locator_label"));
-  const steps = deriveWorkflowSteps({
-    meta: state.meta,
-    tab: state.tab,
-    analyzeJob,
-  });
-  steps.forEach((step, idx) => {
+  const next = currentNextStep(state);
+  stepsFor(state, next).forEach((step, idx) => {
     if (idx > 0) {
       const arrow = el("span", "workflow-locator-arrow", "→");
       arrow.setAttribute("aria-hidden", "true");
@@ -473,7 +649,7 @@ function buildLocator(state, actions) {
   const back = el("button", "workflow-link workflow-locator-back", t(lang, "workflow.locator_back"));
   back.type = "button";
   back.addEventListener("click", () => actions.onNavChange("overview"));
-  nav.append(back);
+  nav.append(back, buildLocatorNext(state, actions, next));
   return nav;
 }
 

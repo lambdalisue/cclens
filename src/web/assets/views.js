@@ -7,7 +7,7 @@
 
 import { renderConfigUsageMap, renderOverheadChart } from "/assets/charts.js";
 import { renderExtraTab } from "/assets/views_extra.js";
-import { renderWorkflowBand, renderWorkflowLocator } from "/assets/workflow.js";
+import { renderEmptyAction, renderWorkflowBand, renderWorkflowLocator } from "/assets/workflow.js";
 import {
   failureCopy,
   formatAnalyzedTime,
@@ -972,13 +972,16 @@ export function renderDashboard(root, state, actions) {
     const reloadRow = el("div", "empty-state-actions");
     const reloadBtn = el(
       "button",
-      "btn-primary",
+      "btn-secondary",
       loading ? t(lang, "controls.reloading") : t(lang, "empty.reload_action"),
     );
     reloadBtn.type = "button";
     reloadBtn.disabled = Boolean(loading);
     reloadBtn.addEventListener("click", () => actions.onReload());
-    reloadRow.append(reloadBtn);
+    reloadRow.append(
+      renderEmptyAction("no_store", state, actions, { className: "empty-state-cta" }),
+      reloadBtn,
+    );
     box.append(
       el("h2", "empty-state-title", t(lang, "empty.no_store_title", { harness: state.filter.harness })),
       el("p", "empty-state-body", t(lang, "empty.no_store_body")),
@@ -1032,13 +1035,16 @@ function renderHealthSection({ doctor, overhead, waste, state, actions }) {
     const reloadRow = el("div", "empty-state-actions");
     const reloadBtn = el(
       "button",
-      "btn-primary",
+      "btn-secondary",
       loading ? t(lang, "controls.reloading") : t(lang, "empty.reload_action"),
     );
     reloadBtn.type = "button";
     reloadBtn.disabled = Boolean(loading);
     reloadBtn.addEventListener("click", () => actions.onReload());
-    reloadRow.append(reloadBtn);
+    reloadRow.append(
+      renderEmptyAction("no_sessions", state, actions, { className: "empty-state-cta" }),
+      reloadBtn,
+    );
     box.append(
       el("h3", "empty-state-title", t(lang, "empty.no_sessions_title")),
       el("p", "empty-state-body", t(lang, "empty.no_sessions_body")),
@@ -1581,6 +1587,16 @@ function renderConfigUsageSection({ waste, inventory, state, actions }) {
 
   let tbodyRef = null;
 
+  // The heaviest flagged item is the most useful first look; any item beats
+  // an empty panel when nothing is flagged.
+  const topItem = items.find((i) => i.wedges && i.wedges.length > 0) || items[0] || null;
+  function explainEmptyAction() {
+    if (!topItem) return null;
+    return renderEmptyAction("explain_unselected", state, actions, {
+      local: { select_top: () => updateSelectionInPlace(topItem.key) },
+    });
+  }
+
   const updateSelectionInPlace = (nextKey) => {
     state.selectedKey = nextKey;
     const focusIdx = Array.from(chartHost.querySelectorAll(".map-node")).findIndex(
@@ -1600,7 +1616,7 @@ function renderConfigUsageSection({ waste, inventory, state, actions }) {
       chip.classList.toggle("is-active", chip.dataset.key === nextKey);
     }
     const selectedItem = items.find((i) => i.key === nextKey) || null;
-    renderExplainPanel(explainHost, selectedItem, state);
+    renderExplainPanel(explainHost, selectedItem, state, explainEmptyAction);
     if (tbodyRef) {
       for (const tr of tbodyRef.querySelectorAll("tr[data-key]")) {
         tr.classList.toggle("is-selected", tr.dataset.key === nextKey);
@@ -1636,7 +1652,7 @@ function renderConfigUsageSection({ waste, inventory, state, actions }) {
   }
 
   const selectedItem = items.find((i) => i.key === selectedKey) || null;
-  renderExplainPanel(explainHost, selectedItem, state);
+  renderExplainPanel(explainHost, selectedItem, state, explainEmptyAction);
 
   workspace.append(mapCol, explainHost);
   sec.append(workspace);
@@ -1657,12 +1673,14 @@ function renderConfigUsageSection({ waste, inventory, state, actions }) {
   return sec;
 }
 
-function renderExplainPanel(panel, item, state) {
+function renderExplainPanel(panel, item, state, emptyAction) {
   const { lang, filter } = state;
   panel.replaceChildren();
 
   if (!item) {
     panel.append(el("p", "explain-empty", t(lang, "explain.empty")));
+    const action = emptyAction && emptyAction();
+    if (action) panel.append(action);
     return;
   }
 
@@ -1811,6 +1829,17 @@ function renderExplorerBlock({ items, waste, state, explorerTab, tableFilter, la
   const thead = el("thead");
   const tbody = el("tbody");
 
+  const clearFilters = () => {
+    tableFilter.search = "";
+    tableFilter.kind = "";
+    tableFilter.status = "";
+    actions.onTabChange(explorerTab);
+  };
+  const emptyAction = () =>
+    tableFilter.search || tableFilter.kind || tableFilter.status
+      ? renderEmptyAction("explorer_filtered", state, actions, { local: { clear_filters: clearFilters } })
+      : null;
+
   const renderBody = () => {
     renderExplorerRows(tbody, {
       items,
@@ -1820,6 +1849,7 @@ function renderExplorerBlock({ items, waste, state, explorerTab, tableFilter, la
       tableFilter,
       lang,
       onSelectRow,
+      emptyAction,
     });
   };
 
@@ -1934,7 +1964,10 @@ function renderExplorerBlock({ items, waste, state, explorerTab, tableFilter, la
   return { block, tbody };
 }
 
-function renderExplorerRows(tbody, { items, wedges, selectedKey, explorerTab, tableFilter, lang, onSelectRow }) {
+function renderExplorerRows(
+  tbody,
+  { items, wedges, selectedKey, explorerTab, tableFilter, lang, onSelectRow, emptyAction },
+) {
   tbody.replaceChildren();
   const q = tableFilter.search.trim().toLowerCase();
 
@@ -1991,6 +2024,8 @@ function renderExplorerRows(tbody, { items, wedges, selectedKey, explorerTab, ta
   if (rows.length === 0) {
     const tr = el("tr");
     const td = el("td", "", t(lang, "explorer.empty"));
+    const action = emptyAction && emptyAction();
+    if (action) td.append(" ", action);
     td.colSpan = 7;
     tr.append(td);
     tbody.append(tr);

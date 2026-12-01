@@ -420,7 +420,7 @@ function renderDirectivesEditor(state, actions) {
   return box;
 }
 
-function renderBriefingCard(state, actions) {
+function renderBriefingCard(state, actions, next) {
   const { lang } = state;
   const opt = state.optimize;
   const sec = el("section", "panel-section");
@@ -436,14 +436,16 @@ function renderBriefingCard(state, actions) {
 
   sec.append(renderDirectivesEditor(state, actions));
 
+  // Quiet unless it is the next step: the plan run is this tab's main action.
   const run = el(
     "button",
-    "btn-primary",
+    next && next.id === "preview_briefing" ? "btn-primary" : "btn-secondary",
     opt.briefingLoading ? t(lang, "optimize.briefing_running") : t(lang, "optimize.briefing_run"),
   );
   run.type = "button";
   run.disabled = Boolean(opt.briefingLoading);
   run.addEventListener("click", () => actions.onOptimizeBriefing());
+  markNextStep(run, next, "preview_briefing");
   sec.append(run);
 
   if (opt.briefingError) {
@@ -495,7 +497,12 @@ function diffLineRow(line, lang) {
   return row;
 }
 
-function renderPlanCard(state, actions) {
+/** Mark the in-page control that is the page's next step (guide.js `inline`). */
+function markNextStep(button, next, id) {
+  if (next && next.kind === "inline" && next.id === id) button.classList.add("workflow-cta");
+}
+
+function renderPlanCard(state, actions, next) {
   const { lang } = state;
   const opt = state.optimize;
   const frozen = Boolean(state.meta && state.meta.frozen);
@@ -514,6 +521,7 @@ function renderPlanCard(state, actions) {
   run.type = "button";
   run.disabled = Boolean(opt.planLoading || running || frozen);
   run.addEventListener("click", () => actions.onOptimizePlan());
+  markNextStep(run, next, "generate_plan");
   row.append(run);
 
   if (running) {
@@ -640,6 +648,7 @@ function renderPlanCard(state, actions) {
   applyBtn.type = "button";
   applyBtn.disabled = Boolean(opt.applying || frozen || (opt.selected || []).length === 0);
   applyBtn.addEventListener("click", () => actions.onOptimizeApplyPreview());
+  markNextStep(applyBtn, next, "review_plan");
   applyRow.append(applyBtn);
   if ((opt.selected || []).length === 0) {
     applyRow.append(el("span", "section-desc", t(lang, "optimize.apply_none")));
@@ -773,7 +782,7 @@ function renderHistoryCard(state, actions) {
   return sec;
 }
 
-export function renderOptimizeTab(state, actions) {
+export function renderOptimizeTab(state, actions, next = null) {
   const { lang } = state;
   const opt = state.optimize;
   const sec = el("section", "panel-section");
@@ -819,8 +828,8 @@ export function renderOptimizeTab(state, actions) {
     ),
   );
 
-  sec.append(renderBriefingCard(state, actions));
-  sec.append(renderPlanCard(state, actions));
+  sec.append(renderBriefingCard(state, actions, next));
+  sec.append(renderPlanCard(state, actions, next));
   sec.append(renderHistoryCard(state, actions));
   return sec;
 }

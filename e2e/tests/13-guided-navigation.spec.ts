@@ -1,0 +1,296 @@
+import { test, expect, type Page } from "@playwright/test";
+import { promises as fs } from "node:fs";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { makeTempHome, type TempHome } from "../helpers/seed.js";
+import { seedOpencodeDb } from "../helpers/opencode-seed.js";
+import { startWeb, stopWeb, repoBinary, type WebServer } from "../helpers/server.js";
+import { execFile } from "node:child_process";
+import { gotoWithExchange } from "../helpers/auth.js";
+
+/**
+ * Guided navigation: every app state resolves to exactly one next-step CTA,
+ * and following that CTA alone walks a first-run user from "no store" to a
+ * displayed optimize plan. Every fixture is synthetic, and every server runs
+ * the opencode harness inside a temp home: the claude default would follow
+ * the real transcript directory of the machine running the suite.
+ */
+
+const STUB_ENV = "SANIWALENS_WEB_PLAN_STUB";
+
+async function opencodeHome(prefix: string, sessions: number): Promise<TempHome> {
+  const home = await makeTempHome(prefix);
+  const ocDir = join(home.dir, ".local", "share", "opencode");
+  await fs.mkdir(ocDir, { recursive: true });
+  await seedOpencodeDb(join(ocDir, "opencode.db"), { sessions });
+  return home;
+}
+
+/**
+ * The startup refresh always builds the store, so the first-run state is
+ * reproduced by removing it afterwards: request handlers open the store per
+ * request and report `store_exists: false` once the file is gone.
+ */
+async function dropStore(home: TempHome): Promise<void> {
+  const base = join(home.dir, "state", "saniwalens", "saniwalens-opencode.db");
+  for (const suffix of ["", "-wal", "-shm"]) {
+    await fs.rm(`${base}${suffix}`, { force: true });
+  }
+}
+
+/** Pure-module table tests run in the page: the repo has no JS unit runner. */
+async function importGuide(page: Page, srv: WebServer) {
+  await page.goto(`http://127.0.0.1:${srv.port}/`, { waitUntil: "domcontentloaded" });
+}
+
+test.describe("nextStep and friends (pure, table-driven)", () => {
+  let srv!: WebServer;
+  test.beforeAll(async () => {
+    srv = await startWeb(await opencodeHome("guide-pure", 1), ["--harness", "opencode"]);
+  });
+  test.afterAll(async () => {
+    await stopWeb(srv);
+  });
+
+  test("nextStep resolves one CTA per state, with a safe default for unknown input", async ({
+    page,
+  }) => {
+    await importGuide(page, srv);
+    const rows: [string, Record<string, unknown> | undefined, { id: string; step: string; kind: string }][] = [
+      ["no store", { status: "no_store", tab: "overview" }, { id: "run_analyze", step: "prepare", kind: "action" }],
+      ["no store, frozen", { status: "no_store", blocked: "frozen" }, { id: "copy_cli", step: "prepare", kind: "action" }],
+      ["no store, --db locked", { status: "no_store", blocked: "harness_locked" }, { id: "switch_harness", step: "prepare", kind: "action" }],
+      ["empty store", { status: "empty", tab: "trend" }, { id: "run_analyze", step: "prepare", kind: "action" }],
+      ["running", { status: "running", tab: "overview" }, { id: "wait_analyze", step: "prepare", kind: "wait" }],
+      ["failed, retryable", { status: "failed", failure: { retryable: true, action: "wait_and_retry" } }, { id: "retry_analyze", step: "prepare", kind: "action" }],
+      ["failed, no structured failure", { status: "failed", failure: null }, { id: "retry_analyze", step: "prepare", kind: "action" }],
+      ["failed, not retryable", { status: "failed", failure: { retryable: false, action: "restart_server" } }, { id: "read_failure", step: "prepare", kind: "wait" }],
+      ["failed, broken config", { status: "failed", failure: { retryable: false, action: "fix_config" } }, { id: "open_settings", step: "prepare", kind: "action" }],
+      ["done", { status: "done", tab: "overview" }, { id: "open_health", step: "read", kind: "action" }],
+      ["done, elsewhere", { status: "done", tab: "sql" }, { id: "open_health", step: "read", kind: "action" }],
+      ["findings", { status: "findings", tab: "overview" }, { id: "open_optimize", step: "optimize", kind: "action" }],
+      ["findings, on optimize", { status: "findings", tab: "optimize" }, { id: "generate_plan", step: "optimize", kind: "inline" }],
+      ["findings, on optimize, frozen", { status: "findings", tab: "optimize", blocked: "frozen" }, { id: "preview_briefing", step: "optimize", kind: "inline" }],
+      ["healthy", { status: "healthy", tab: "overview" }, { id: "open_dig", step: "dig", kind: "action" }],
+      ["healthy, already digging", { status: "healthy", tab: "trend" }, { id: "open_optimize", step: "optimize", kind: "action" }],
+      ["planning", { status: "planning", tab: "optimize" }, { id: "wait_plan", step: "optimize", kind: "wait" }],
+      ["planned", { status: "planned", tab: "overview" }, { id: "review_plan", step: "optimize", kind: "action" }],
+      ["planned, on optimize", { status: "planned", tab: "optimize" }, { id: "review_plan", step: "optimize", kind: "inline" }],
+      ["unknown status", { status: "bogus" }, { id: "reload", step: "prepare", kind: "action" }],
+      ["no input", undefined, { id: "reload", step: "prepare", kind: "action" }],
+    ];
+    const got = await page.evaluate(async (inputs) => {
+      const mod = await import("/assets/guide.js");
+      return inputs.map((input) => mod.nextStep(input));
+    }, rows.map((r) => r[1]));
+    rows.forEach(([name, , want], i) => {
+      expect(got[i], name).toEqual(want);
+    });
+  });
+
+  test("deriveAppStatus folds page data into one app state", async ({ page }) => {
+    await importGuide(page, srv);
+    const ready = { store_exists: true, session_count: 4 };
+    const rows: [string, Record<string, unknown>, string][] = [
+      ["no meta yet", {}, "unknown"],
+      ["no store", { meta: { store_exists: false, session_count: 0 } }, "no_store"],
+      ["empty store", { meta: { store_exists: true, session_count: 0 } }, "empty"],
+      ["running wins over data", { meta: ready, analyzePhase: "running" }, "running"],
+      ["failed wins over data", { meta: ready, analyzePhase: "failed" }, "failed"],
+      ["fresh results", { meta: ready, findings: 3 }, "done"],
+      ["read, with findings", { meta: ready, healthVisited: true, findings: 3 }, "findings"],
+      ["read, nothing flagged", { meta: ready, healthVisited: true, findings: 0 }, "healthy"],
+      ["plan running", { meta: ready, healthVisited: true, planStatus: "running" }, "planning"],
+      ["plan shown", { meta: ready, hasPlanResult: true }, "planned"],
+    ];
+    const got = await page.evaluate(async (inputs) => {
+      const mod = await import("/assets/guide.js");
+      return inputs.map((input) => mod.deriveAppStatus(input));
+    }, rows.map((r) => r[1]));
+    rows.forEach(([name, , want], i) => {
+      expect(got[i], name).toBe(want);
+    });
+  });
+
+  test("every empty state maps to the action that satisfies its prerequisite", async ({
+    page,
+  }) => {
+    await importGuide(page, srv);
+    const rows: [string, string, Record<string, unknown>, string][] = [
+      ["no store", "no_store", {}, "run_analyze"],
+      ["no store, frozen", "no_store", { blocked: "frozen" }, "copy_cli"],
+      ["no store, --db locked", "no_store", { blocked: "harness_locked" }, "switch_harness"],
+      ["no sessions, all time", "no_sessions", { narrowed: false }, "reanalyze"],
+      ["no sessions, narrowed", "no_sessions", { narrowed: true }, "widen_filters"],
+      ["trend empty, narrowed", "tab_empty", { narrowed: true }, "widen_filters"],
+      ["usage empty, frozen", "usage", { narrowed: false, blocked: "frozen" }, "copy_cli"],
+      ["failures empty", "failures", { narrowed: false }, "reanalyze"],
+      ["stuck empty", "stuck", { narrowed: true }, "widen_filters"],
+      ["models empty", "models", { narrowed: false }, "reanalyze"],
+      ["sessions empty", "sessions", { narrowed: false }, "reanalyze"],
+      ["prompts empty", "prompts", { narrowed: false }, "reanalyze"],
+      ["explorer filtered out", "explorer_filtered", {}, "clear_filters"],
+      ["nothing selected", "explain_unselected", {}, "select_top"],
+      ["unknown empty state", "bogus", {}, "reload"],
+    ];
+    const got = await page.evaluate(async (inputs) => {
+      const mod = await import("/assets/guide.js");
+      return inputs.map(([kind, ctx]) => mod.emptyStateAction(kind, ctx));
+    }, rows.map((r) => [r[1], r[2]] as [string, Record<string, unknown>]));
+    rows.forEach(([name, , , want], i) => {
+      expect(got[i], name).toBe(want);
+    });
+  });
+});
+
+/** A synthetic global skill no seeded session invokes: an UNUSED finding. */
+const UNUSED_SKILL =
+  "---\nname: synthetic-unused\ndescription: Synthetic skill for the guided navigation fixture.\n---\n" +
+  "Synthetic body text.\n";
+
+/**
+ * A stub advisor that streams one strict change block for `target` as
+ * opencode `--format json` text events, one line per event.
+ */
+async function writePlanStub(dir: string, target: string, before: string): Promise<string> {
+  const sha = createHash("sha256").update(before).digest("hex");
+  const plan =
+    "Consider slimming the config.\n\n" +
+    `### change ${target}\nsha-before: ${sha}\n--- before\n${before}--- after\nSynthetic guidance, trimmed.\n--- end\n`;
+  const events = plan
+    .replace(/\n$/, "")
+    .split("\n")
+    .map((line) =>
+      JSON.stringify({
+        type: "text",
+        timestamp: 1,
+        sessionID: "stub",
+        part: { id: "p", type: "text", text: line },
+      }),
+    );
+  for (const ev of events) {
+    if (ev.includes("'")) throw new Error("stub events must avoid single quotes");
+  }
+  const stub = join(dir, "plan-advisor.sh");
+  await fs.writeFile(stub, `#!/bin/sh\n${events.map((ev) => `printf '%s\\n' '${ev}'`).join("\n")}\n`);
+  await fs.chmod(stub, 0o755);
+  return stub;
+}
+
+test("following only the next-step CTA leads from no store to a displayed plan", async ({
+  page,
+}) => {
+  test.setTimeout(150_000);
+  const home = await opencodeHome("guided-flow", 3);
+  const skillDir = join(home.dir, "config", "opencode", "skills", "synthetic-unused");
+  await fs.mkdir(skillDir, { recursive: true });
+  const target = join(skillDir, "SKILL.md");
+  const before = UNUSED_SKILL;
+  await fs.writeFile(target, before);
+  const stub = await writePlanStub(home.dir, target, before);
+
+  let srv!: WebServer;
+  const prev = process.env[STUB_ENV];
+  process.env[STUB_ENV] = stub;
+  try {
+    srv = await startWeb(home, ["--harness", "opencode"]);
+  } finally {
+    if (prev === undefined) delete process.env[STUB_ENV];
+    else process.env[STUB_ENV] = prev;
+  }
+  try {
+    await dropStore(home);
+    await gotoWithExchange(page, srv.launchUrl);
+
+    const band = page.locator(".workflow-band");
+    const cta = page.locator(".workflow-cta");
+    await expect(band).toBeVisible();
+    await expect(page.locator(".empty-state")).toBeVisible();
+
+    // First run: the only emphasized button on the page is the analyze CTA.
+    await expect(cta).toHaveCount(1);
+    await expect(cta).toHaveText("Run Analyze");
+    await expect(page.locator(".btn-primary:visible")).toHaveCount(1);
+    await expect(page.locator(".btn-primary:visible")).toHaveText("Run Analyze");
+
+    await cta.click();
+    await expect(band.locator(".workflow-status-done")).toBeVisible({ timeout: 60_000 });
+
+    // Fresh results: read them next, and the band's position moves there.
+    await expect(cta).toHaveCount(1);
+    await expect(cta).toHaveText("Open Health Check");
+    const current = band.locator('[aria-current="step"]');
+    await expect(current).toHaveCount(1);
+    await expect(current).toContainText("Read the health check");
+
+    await cta.click();
+    await expect(cta).toHaveText("Open Optimize");
+    await expect(band.locator('[aria-current="step"]')).toContainText("Optimize and apply");
+
+    await cta.click();
+    await expect(page.locator("#nav-tab-optimize")).toHaveAttribute("aria-selected", "true");
+    // On Optimize the in-page Generate plan button is the CTA itself; the
+    // locator names it without adding a second button.
+    await expect(cta).toHaveCount(1);
+    await expect(cta).toHaveText("Generate plan");
+    await expect(page.locator(".workflow-locator")).toContainText("Next step: Generate plan");
+
+    await cta.click();
+    const change = page.locator(".opt-change");
+    await expect(change).toBeVisible({ timeout: 60_000 });
+    await expect(change).toContainText("SKILL.md");
+  } finally {
+    await stopWeb(srv);
+  }
+});
+
+test("an empty view off Overview runs the analyze straight from its own button, in Japanese", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const home = await opencodeHome("guided-empty-tab", 2);
+  const srv = await startWeb(home, ["--harness", "opencode"]);
+  try {
+    await dropStore(home);
+    await gotoWithExchange(page, srv.launchUrl);
+    await page.locator(".lang-btn", { hasText: "JA" }).click();
+    await page.locator("#nav-tab-friction").click();
+
+    const empty = page.locator(".empty-state");
+    await expect(empty).toBeVisible();
+    const run = empty.locator(".empty-state-cta");
+    await expect(run).toHaveText("Analyze を実行");
+    // The locator line still says where this tab sits and what comes next.
+    await expect(page.locator(".workflow-locator")).toContainText("次の一手");
+
+    await run.click();
+    await expect(page.locator(".empty-state")).toHaveCount(0, { timeout: 60_000 });
+    await expect(page.locator(".workflow-cta")).toHaveText("Health Check を開く");
+  } finally {
+    await stopWeb(srv);
+  }
+});
+
+test("a frozen server without a store offers the terminal command as its one next step", async ({
+  page,
+}) => {
+  const home = await opencodeHome("guided-frozen", 1);
+  // --frozen cannot create a store: one CLI analyze must run first.
+  await new Promise<void>((resolve, reject) => {
+    execFile(repoBinary, ["--harness", "opencode", "analyze"], { env: { ...process.env, ...home.env } }, (err) =>
+      err ? reject(err) : resolve(),
+    );
+  });
+  const srv = await startWeb(home, ["--harness", "opencode", "--frozen"]);
+  try {
+    await dropStore(home);
+    await gotoWithExchange(page, srv.launchUrl);
+    const cta = page.locator(".workflow-cta");
+    await expect(cta).toHaveCount(1);
+    await expect(cta).toHaveText("Copy the analyze command");
+    await expect(page.locator(".workflow-run")).toHaveCount(0);
+    await expect(page.locator(".empty-state .empty-state-cta")).toHaveText("Copy the analyze command");
+  } finally {
+    await stopWeb(srv);
+  }
+});

@@ -33,6 +33,17 @@ jobs:
       - run: npm --prefix e2e ci
       - run: npm --prefix e2e run install-browsers
       - run: npm --prefix e2e run e2e
+      # Machine-readable results (PBI 06): junit.xml must also survive green
+      # runs, so flaky retries and durations stay aggregatable for the ledger.
+      # Cancelled runs (workflow concurrency) never flush junit.xml — the
+      # missing file is a warning, not an error.
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: junit-results
+          path: e2e/test-results/junit.xml
+          if-no-files-found: warn
+      # Failure artifacts (trace/video/screenshots/report) stay failure-only.
       - uses: actions/upload-artifact@v7
         if: failure()
         with:

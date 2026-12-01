@@ -38,6 +38,12 @@ e2e-smoke:
     npm --prefix e2e install
     npm --prefix e2e run e2e-smoke
 
+# aggregate junit e2e results (PBI 06): per-test retry counts and duration
+# p50/p95 from test-results/junit.xml (or paths given as args). Zero-dependency
+# Node stdlib. p95 is only comparable within the same environment.
+e2e-summary *args:
+    npm --prefix e2e run junit-summary -- {{args}}
+
 # print a CHANGELOG section draft for a git range (PBI 26):
 # `just release-notes v0.5.4..HEAD`. Draft only — the maintainer pastes,
 # edits, and commits by hand (CHANGELOG.md stays hand-written).

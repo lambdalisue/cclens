@@ -8,6 +8,7 @@
     "web-check": "node scripts/web-check.mjs",
     "e2e": "playwright test",
     "e2e-smoke": "playwright test tests/01-smoke.spec.ts",
+    "junit-summary": "node scripts/junit-summary.mjs",
     "install-browsers": "playwright install --with-deps chromium"
   },
   "devDependencies": {

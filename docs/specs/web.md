@@ -590,8 +590,9 @@ DNS rebinding) and local argv snooping:
   analyze just replaced; starting a plan run clears that mark
   (`clearFreshResults`), because the new plan is built on the replaced data
   and is the latest work again. `nextStep` maps the state, the tab, the
-  analyze blocker (`--frozen`, or a `--db` harness lock), and whether
-  `/api/meta` reported a `config_error` to `{ id, step, kind }`. `step` is the band step that
+  analyze blocker (`--frozen`, or a `--db` harness lock), whether
+  `/api/meta` reported a `config_error`, and the number of checked plan
+  changes (`selectedCount`) to `{ id, step, kind }`. `step` is the band step that
   hosts the CTA, so on Overview the band's `aria-current` follows it (fresh
   results move it to "read the health check"; opening the health check moves
   it on). `kind` is `action` (the guide renders the button), `inline` (the
@@ -610,7 +611,17 @@ DNS rebinding) and local argv snooping:
   carries the problem and the CTA follows the results. An
   unknown state reloads, because a reload re-derives every input. Nothing
   flagged leads to the dig tabs and then to Optimize, and on Optimize the
-  plan run is the step, never a jump back. The
+  plan run is the step, never a jump back. On a displayed plan, unchecking
+  every change is a normal operation, not a return to the plan run: an
+  explicit zero checked count reroutes the CTA from the silently disabled
+  Apply to `select_changes`, an action that lands on the Optimize change
+  list, scrolls to it, and marks the change cards (`opt-change-here`, the
+  band's current-step emphasis) until the next interaction rerenders the
+  section; selecting any change flips the CTA back to Apply selected, and
+  off Optimize the review CTA keeps priority. While the dryRun preview
+  modal is open the step stays Apply selected, because the checkboxes
+  cannot change behind it, and an absent `selectedCount` keeps Apply for
+  callers predating the field. The
   "health opened" fact is per page and resets after every finished analyze,
   so new results are read before anything else is suggested. Every empty
   view also gets a direct button for its prerequisite (`emptyStateAction`):
@@ -623,7 +634,8 @@ DNS rebinding) and local argv snooping:
   `e2e/tests/13-guided-navigation.spec.ts`, because the repo has no JS unit
   runner. The same spec walks the CTA alone from a removed store to a
   displayed plan, and covers a Japanese empty tab that runs the analyze
-  directly and the frozen no-store copy CTA.
+  directly, the frozen no-store copy CTA, and the deselect-all round trip
+  that flips the CTA between selecting changes and Apply selected.
 - **CLI command quoting (`src/web/assets/views.js`, `src/web/optimize.rs`)**:
   The clipboard is the one route a rendered command takes into the user's
   shell, so every value interpolated into a copyable command must survive a

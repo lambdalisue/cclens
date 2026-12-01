@@ -649,17 +649,21 @@ function renderPlanCard(state, actions, next) {
   }
 
   const applyRow = el("div", "filter-row");
+  const selectedCount = (opt.selected || []).length;
   const applyBtn = el(
     "button",
     "btn-primary",
-    opt.applying ? t(lang, "optimize.apply_running") : t(lang, "optimize.apply", { count: (opt.selected || []).length }),
+    opt.applying ? t(lang, "optimize.apply_running") : t(lang, "optimize.apply", { count: selectedCount }),
   );
   applyBtn.type = "button";
-  applyBtn.disabled = Boolean(opt.applying || frozen || (opt.selected || []).length === 0);
+  applyBtn.disabled = Boolean(opt.applying || frozen || selectedCount === 0);
   applyBtn.addEventListener("click", () => actions.onOptimizeApplyPreview());
-  markNextStep(applyBtn, next, "apply_plan");
+  // A disabled Apply is never the CTA: with nothing selected the guide's next
+  // step is `select_changes`, so marking this button would add a second
+  // emphasized control next to the one the guide renders.
+  if (selectedCount > 0) markNextStep(applyBtn, next, "apply_plan");
   applyRow.append(applyBtn);
-  if ((opt.selected || []).length === 0) {
+  if (selectedCount === 0) {
     applyRow.append(el("span", "section-desc", t(lang, "optimize.apply_none")));
   }
   sec.append(applyRow);

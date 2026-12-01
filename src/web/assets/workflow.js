@@ -133,6 +133,7 @@ export function currentNextStep(state) {
     blocked: analyzeBlocker(state),
     configError: Boolean(state.meta && state.meta.config_error),
     tab: state.tab || "overview",
+    selectedCount: (opt.selected || []).length,
   });
   return { ...step, status };
 }
@@ -153,6 +154,27 @@ function openHealth(actions) {
   requestAnimationFrame(() => {
     const target = document.getElementById("health-section");
     if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+}
+
+/**
+ * Destination of the `select_changes` CTA: the plan's change list, scrolled
+ * into view and marked so its checkboxes have a visible target. The mark is
+ * deliberately transient — every interaction rerenders the section, which
+ * rebuilds it unmarked — because it only needs to answer "where do I select?".
+ */
+function selectChanges(state, actions) {
+  if (state.tab !== "optimize") actions.onNavChange("optimize");
+  // The re-render runs synchronously when the tab data is cached, so the
+  // section exists by the next frame; while a fetch is still in flight there
+  // is simply no list to mark yet.
+  requestAnimationFrame(() => {
+    const first = document.querySelector(".opt-change");
+    if (!first) return;
+    for (const card of document.querySelectorAll(".opt-change")) {
+      card.classList.add("opt-change-here");
+    }
+    first.scrollIntoView({ behavior: "smooth", block: "start" });
   });
 }
 
@@ -189,6 +211,9 @@ function performNext(id, state, actions, local = {}) {
     case "open_optimize":
     case "review_plan":
       actions.onNavChange("optimize");
+      return;
+    case "select_changes":
+      selectChanges(state, actions);
       return;
     case "apply_plan":
       actions.onOptimizeApplyPreview();

@@ -1192,6 +1192,13 @@ body {
   background: var(--bg-elevated);
 }
 
+/* Where the guide just sent the user (`select_changes`): the same emphasis
+   the band uses for the current step, cleared by the next re-render. */
+.opt-change.opt-change-here {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .opt-change-head {
   display: flex;
   flex-wrap: wrap;

@@ -31,6 +31,7 @@ const STEP_OF = {
   wait_plan: "optimize",
   review_plan: "optimize",
   apply_plan: "optimize",
+  select_changes: "optimize",
 };
 
 const WAIT_IDS = new Set(["wait_analyze", "wait_plan"]);
@@ -92,7 +93,7 @@ function planOnOptimize(blocked) {
   return blocked === "frozen" ? "preview_briefing" : "generate_plan";
 }
 
-function nextId({ status, blocked, configError, tab }) {
+function nextId({ status, blocked, configError, tab, selectedCount }) {
   switch (status) {
     case "no_store":
     case "empty":
@@ -113,7 +114,13 @@ function nextId({ status, blocked, configError, tab }) {
     case "planning":
       return "wait_plan";
     case "planned":
-      return tab === "optimize" ? "apply_plan" : "review_plan";
+      // Auto-selecting every applicable change is a default, not a lock:
+      // unchecking them all is a normal operation, so an explicit zero points
+      // at the change list instead of the silently disabled Apply. An absent
+      // count keeps Apply for callers predating the field and for the dryRun
+      // preview modal, whose checkboxes cannot change while it is open.
+      if (tab === "optimize") return selectedCount === 0 ? "select_changes" : "apply_plan";
+      return "review_plan";
     default:
       // Reloading re-derives every input, so it is safe from any state.
       return "reload";
@@ -121,11 +128,13 @@ function nextId({ status, blocked, configError, tab }) {
 }
 
 /**
- * The single next step for `{ status, blocked, configError, tab }`, where
- * `blocked` is `"frozen" | "harness_locked" | null` and `configError` says
- * `/api/meta` reported an unreadable `config.toml`. Every analyze failure
- * is retryable (its classified categories all are), so a failed run retries
- * unless the config needs fixing first.
+ * The single next step for `{ status, blocked, configError, tab,
+ * selectedCount }`, where `blocked` is `"frozen" | "harness_locked" | null`,
+ * `configError` says `/api/meta` reported an unreadable `config.toml`, and
+ * `selectedCount` is the number of checked plan changes (an explicit 0 on a
+ * displayed plan asks for a selection via `select_changes`). Every analyze
+ * failure is retryable (its classified categories all are), so a failed run
+ * retries unless the config needs fixing first.
  */
 export function nextStep(input) {
   const ctx = input || {};

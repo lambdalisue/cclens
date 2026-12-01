@@ -22,8 +22,7 @@ test("plan run streams advisor activity into a live tail", async ({ page }) => {
   await fs.chmod(stub, 0o755);
 
   // A one-session opencode source db (same 3-table shape the adapter reads),
-  // so the opencode-harness web can start inside the temp home. The claude
-  // default would follow CLAUDE_CONFIG_DIR to the real transcripts.
+  // so the opencode-harness web has a source to analyze inside the temp home.
   const ocDir = join(home.dir, ".local", "share", "opencode");
   await fs.mkdir(ocDir, { recursive: true });
   await new Promise<void>((resolve, reject) => {

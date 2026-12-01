@@ -26,7 +26,7 @@ just e2e
 ## Notes
 
 - Chromium only. Retries: 1. Screenshots/video/traces: failures only.
-- Each spec spawns `saniwalens web --no-open --port 0` with an isolated temp `HOME` (synthetic empty state).
+- Each spec spawns `saniwalens web --no-open --port 0` with an isolated temp home (synthetic empty state). `childEnv` in `helpers/seed.ts` pins every root the binary resolves (`HOME`, `USERPROFILE`, `CLAUDE_CONFIG_DIR`, `XDG_STATE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`) inside that home, so a developer shell that exports them never points a spec at real transcripts or config. Spawn every saniwalens child with `childEnv(home)`, never `{ ...process.env }`.
 - Session tokens and exchange codes never land in test attachments or logs.
 - `e2e/` is excluded from `cargo publish` via `Cargo.toml` `exclude` and is not referenced by `flake.nix` `proseSources`, so `nix build` and `cargo build` never need Node.
 

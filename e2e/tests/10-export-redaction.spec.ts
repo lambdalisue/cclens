@@ -80,8 +80,7 @@ test("exported snapshot carries no home hierarchy, folded slug, or credentials",
   await fs.mkdir(ocDir, { recursive: true });
   await seedRedactDb(join(ocDir, "opencode.db"), home.dir);
 
-  // The opencode harness keeps the web start inside the temp home; the claude
-  // default would follow the real transcript directory.
+  // The redaction fixture is an opencode db, so the web runs that harness.
   const srv: WebServer = await startWeb(home, ["--harness", "opencode"]);
   try {
     await gotoWithExchange(page, srv.launchUrl);

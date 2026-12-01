@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
-import type { TempHome } from "./seed.js";
+import { childEnv, type TempHome } from "./seed.js";
 
 export interface WebServer {
   proc: ChildProcess;
@@ -17,7 +17,7 @@ export const repoBinary = `${new URL("../../", import.meta.url).pathname}target/
 export async function startWeb(home: TempHome, extraArgs: string[] = []): Promise<WebServer> {
   const bin = repoBinary;
   const proc = spawn(bin, ["web", "--no-open", "--port", "0", ...extraArgs], {
-    env: { ...process.env, ...home.env },
+    env: childEnv(home),
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stderr = "";

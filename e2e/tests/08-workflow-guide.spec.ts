@@ -2,7 +2,7 @@ import { test, expect } from "@playwright/test";
 import { promises as fs } from "node:fs";
 import { execFile } from "node:child_process";
 import { join } from "node:path";
-import { makeTempHome } from "../helpers/seed.js";
+import { makeTempHome, childEnv } from "../helpers/seed.js";
 import { seedOpencodeDb, bumpOpencodeSessions } from "../helpers/opencode-seed.js";
 import { startWeb, stopWeb, repoBinary, type WebServer } from "../helpers/server.js";
 import { gotoWithExchange } from "../helpers/auth.js";
@@ -98,7 +98,7 @@ test("frozen mode disables the in-page analyze and points at the CLI, in both la
     execFile(
       repoBinary,
       ["--harness", "opencode", "analyze"],
-      { env: { ...process.env, ...home.env } },
+      { env: childEnv(home) },
       (err) => (err ? reject(err) : resolve()),
     );
   });

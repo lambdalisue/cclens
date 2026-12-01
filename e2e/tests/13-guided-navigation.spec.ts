@@ -2,7 +2,7 @@ import { test, expect, type Page } from "@playwright/test";
 import { promises as fs } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { makeTempHome, type TempHome } from "../helpers/seed.js";
+import { makeTempHome, childEnv, type TempHome } from "../helpers/seed.js";
 import { seedOpencodeDb } from "../helpers/opencode-seed.js";
 import { startWeb, stopWeb, repoBinary, type WebServer } from "../helpers/server.js";
 import { execFile } from "node:child_process";
@@ -12,8 +12,7 @@ import { gotoWithExchange } from "../helpers/auth.js";
  * Guided navigation: every app state resolves to exactly one next-step CTA,
  * and following that CTA alone walks a first-run user from "no store" to a
  * displayed optimize plan. Every fixture is synthetic, and every server runs
- * the opencode harness inside a temp home: the claude default would follow
- * the real transcript directory of the machine running the suite.
+ * the opencode harness inside a temp home whose roots `childEnv` pins.
  */
 
 const STUB_ENV = "SANIWALENS_WEB_PLAN_STUB";
@@ -286,7 +285,7 @@ test("a frozen server without a store offers the terminal command as its one nex
   const home = await opencodeHome("guided-frozen", 1);
   // --frozen cannot create a store: one CLI analyze must run first.
   await new Promise<void>((resolve, reject) => {
-    execFile(repoBinary, ["--harness", "opencode", "analyze"], { env: { ...process.env, ...home.env } }, (err) =>
+    execFile(repoBinary, ["--harness", "opencode", "analyze"], { env: childEnv(home) }, (err) =>
       err ? reject(err) : resolve(),
     );
   });

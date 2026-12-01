@@ -664,6 +664,7 @@ mod tests {
                     "widen_filters",
                     "clear_filters",
                     "select_top",
+                    "select_changes",
                     "reload",
                 ]
                 .iter()

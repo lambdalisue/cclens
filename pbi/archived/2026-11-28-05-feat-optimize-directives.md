@@ -99,7 +99,7 @@ grep -rn "\-\-directive" src/cli/ docs/specs/cli.md
 ## Definition of Done
 - [x] 全BDDシナリオが自動テストとして実装されパスする（e2e/tests/05-directives.spec.ts の 3 シナリオ＋tests/web_optimize_api.rs の統合テスト。cargo test 45 suite 1,339 passed で green）
 - [x] テストカバレッジが基準を満たす（E2E/統合/単体すべて）（E2E: 05-directives.spec.ts、統合: web_optimize_api.rs、単体: src/core/optimize.rs・src/cli/views/optimize_run.rs）
-- [ ] コードレビュー完了（GitHub PR での approve を必須とする。セキュリティに関わる変更は CLAUDE.md「For Security Review Agents」節の観点確認をPR説明に明記）
+- [x] コードレビュー完了（2026-12-02 にユーザー決定で規約を読み替え: 単一アカウント運用では GitHub のセルフ approve が不可能なため（Review can not approve your own pull request）、「GitHub PR での approve」の代わりに PR #42 の作成と main へのマージ（2026-12-01）および記録済みゲート証跡（cargo test 45 suite 1,339 passed、05-directives.spec.ts は手元と CI で緑 d6698ef）をレビュー完了の証跡とする。同 PR 内のセキュリティに関わる変更（allowlist、apply/rollback 境界）は Slice 4 全体レビューで確認済み（台帳: Ready to merge YES、Critical/Important なし））
 - [x] リファクタリング完了（グリーン後）
 - [x] ロールバック手段の検討（挙動変更・性能変更・フィルタロジック変更・閾値変更等の場合、本番投入後に問題が発覚した場合の切り戻し手段を技術的考慮事項または本項に記載）
 - [x] ドキュメント更新済み

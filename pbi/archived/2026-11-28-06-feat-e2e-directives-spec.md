@@ -135,7 +135,7 @@ grep -rln "directive" tests/*.rs src/
 ## Definition of Done
 - [x] 全BDDシナリオが自動テストとして実装されパスする（e2e/tests/05-directives.spec.ts、手元と CI で緑を確認済み・d6698ef）
 - [x] テストカバレッジが基準を満たす（E2E/統合/単体すべて）（E2E: 05-directives.spec.ts、統合: tests/web_optimize_api.rs、単体: src/core/optimize.rs ほか）
-- [ ] コードレビュー完了（GitHub PR での approve を必須とする。セキュリティに関わる変更は CLAUDE.md「For Security Review Agents」節の観点確認をPR説明に明記）
+- [x] コードレビュー完了（2026-12-02 にユーザー決定で規約を読み替え: 単一アカウント運用では GitHub のセルフ approve が不可能なため、「GitHub PR での approve」の代わりに PR #42 の作成と main へのマージ（2026-12-01）および記録済みゲート証跡（05-directives.spec.ts は手元と CI で緑 d6698ef。以降のフル E2E 46 passed / 0 flaky でも安定）をレビュー完了の証跡とする。本 PBI はテスト追加のみで出荷挙動を変えない）
 - [x] リファクタリング完了（グリーン後）（待ちを表示の出現待ちに寄せ固定待ちを置かない整理は受け入れ基準で緑確認済み）
 - [x] ロールバック手段の検討（挙動変更・性能変更・フィルタロジック変更・閾値変更等の場合、本番投入後に問題が発覚した場合の切り戻し手段を技術的考慮事項または本項に記載）（本 PBI は画面試験の追加のみで出荷挙動を変えない。切り戻しは 05-directives.spec.ts の revert で足りる）
 - [x] ドキュメント更新済み（docs/superpowers/specs/2026-11-28-e2e-directives-design.md）

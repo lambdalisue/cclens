@@ -479,4 +479,45 @@ mod tests {
         assert!(!last.cause.contains(home), "{}", last.cause);
         assert_eq!(last.category, FailureCategory::ServerFault);
     }
+
+    /// The health banner shows how long ago the latest fault happened, so a
+    /// recorded fault must carry its record time on the wire, while failures
+    /// outside the health log (job failures, config errors) keep today's
+    /// shape: only the health log records, so only it stamps.
+    #[test]
+    fn a_recorded_fault_serializes_its_record_time_and_a_plain_failure_omits_it() {
+        record_server_fault("synthetic-stamp-shape");
+        let recorded = server_faults()
+            .last()
+            .cloned()
+            .expect("the fault just recorded is the newest");
+        let json = serde_json::to_value(&recorded).unwrap();
+        assert!(
+            json["recorded_at_ms"].is_u64(),
+            "a health record stamps its record time: {json}"
+        );
+        let stamp = json["recorded_at_ms"].as_u64().unwrap();
+        let now_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        assert!(
+            stamp <= now_ms,
+            "the stamp is never from the future: {stamp} > {now_ms}"
+        );
+        assert!(
+            now_ms - stamp < 5_000,
+            "the stamp is the record moment, not some past epoch: {stamp} vs {now_ms}"
+        );
+
+        let plain = Failure::new(FailureCategory::StoreBusy, "database is locked", None, None);
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(
+            plain_json.get("recorded_at_ms").is_none(),
+            "a failure outside the health log carries no record time: {plain_json}"
+        );
+    }
 }

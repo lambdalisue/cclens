@@ -165,7 +165,7 @@ export function isCurrentPlanJob(plan, jobId) {
 function apiDetail(err) {
   const base = err && err.message ? err.message : String(err);
   const copy = err instanceof ApiError ? failureCopy(state.lang, err.failure) : null;
-  return copy ? `${base} — ${copy.action}` : base;
+  return copy ? `${base}: ${copy.action}` : base;
 }
 
 

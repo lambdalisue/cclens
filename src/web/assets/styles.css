@@ -630,6 +630,12 @@ body {
   font-weight: 700;
 }
 
+/* Scope metadata rides as plain muted text; pills stay reserved for status. */
+.card-scope {
+  font-size: var(--text-xs);
+  color: var(--ink-muted);
+}
+
 .story-beats {
   display: flex;
   flex-direction: column;

@@ -129,7 +129,7 @@ test("a reload mid-plan resumes its digest without a click", async ({ page }, te
     await page.locator("#nav-tab-optimize").click();
     await installTextSampler(page, ".plan-digest");
     const digest = page.locator(".plan-digest");
-    await expect(digest).toContainText(/advisor running.* — \d+s/, { timeout: 15_000 });
+    await expect(digest).toContainText(/advisor running.* · \d+s/, { timeout: 15_000 });
     await expect
       .poll(async () => (await collectTextSamples(page)).length, { timeout: 5_000, intervals: [100] })
       .toBeGreaterThan(1);

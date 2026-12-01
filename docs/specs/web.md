@@ -526,6 +526,10 @@ DNS rebinding) and local argv snooping:
     desktop — the sessions/projects counts share one pill, and the scope
     select is width-capped (`#control-scope`) so long transcript-derived
     project paths clip inside the control instead of stretching the bar.
+  - **Copy separators**: UI copy carries no em-dashes; a label joins its
+    explanation with `:` (en) / `：` (ja), peer items separate with `·`, and
+    independent clauses split with a period or semicolon. Pills are reserved
+    for genuine status; scope and metadata ride as plain muted text.
 - **Async response discipline (`src/web/assets/app.js`)**: The screen must
   only ever be a response to the *current* conditions, because a late reply
   for an older harness/condition that repaints a newer screen destroys trust

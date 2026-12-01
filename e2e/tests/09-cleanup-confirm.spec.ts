@@ -78,7 +78,7 @@ test("cleanup confirm flow: keep change retires the preview and the banner count
     await expect(panel.locator(".banner-warn")).toHaveCount(0);
     await expect(panel.locator(".cleanup-preview")).toHaveCount(0);
     await expect(panel.locator(".banner-danger")).toContainText(
-      "Keep changed — preview again under the new condition",
+      "Keep changed, then preview again under the new condition",
     );
     await expect(keep).toBeFocused();
 

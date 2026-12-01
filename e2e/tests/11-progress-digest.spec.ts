@@ -128,7 +128,7 @@ test("starting an analyze another client already runs joins it with the real ela
 
     await again.click();
     const progress = page.locator(".workflow-progress");
-    await expect(progress).toContainText(/ — \d+s/, { timeout: 10_000 });
+    await expect(progress).toContainText(/ · \d+s/, { timeout: 10_000 });
     await expect(page.locator(".workflow-notice")).toHaveCount(0);
     const status = page.locator(".workflow-status-running");
     const seconds = Number(/\((\d+)s\)/.exec((await status.textContent()) ?? "")?.[1] ?? -1);
@@ -160,7 +160,7 @@ test("the locator on another tab shows the running digest, not a static hint", a
     const next = page.locator(".workflow-locator .workflow-next");
     await expect(next).toHaveAttribute("data-next", "wait_analyze");
     const digest = next.locator(".workflow-next-digest");
-    await expect(digest).toContainText(/sessions \d+\/\d+ — \d+s/, { timeout: 30_000 });
+    await expect(digest).toContainText(/sessions \d+\/\d+ · \d+s/, { timeout: 30_000 });
     const first = await digest.textContent();
     await expect
       .poll(async () => digest.textContent(), { timeout: MAX_SILENCE_MS + 500, intervals: [100] })
@@ -252,7 +252,7 @@ test("a reload mid-analyze resumes the digest within 2s without a click", async 
     // capped by the shared sampler.
     await installTextSampler(page, ".workflow-progress");
     const progress = page.locator(".workflow-progress");
-    await expect(progress).toContainText(/ — \d+s/, { timeout: 15_000 });
+    await expect(progress).toContainText(/ · \d+s/, { timeout: 15_000 });
     await expect
       .poll(async () => (await collectTextSamples(page)).length, { timeout: 5_000, intervals: [100] })
       .toBeGreaterThan(1);

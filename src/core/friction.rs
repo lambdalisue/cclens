@@ -118,7 +118,7 @@ impl ErrorCategory {
                 "re-read before editing; a stale or fuzzy match keeps failing".to_string()
             }
             ErrorCategory::BlockedByHook => {
-                "a habit keeps hitting a rule/hook — the rule blocks but doesn't prevent it"
+                "a habit keeps hitting a rule/hook; the rule blocks but doesn't prevent it"
                     .to_string()
             }
             ErrorCategory::CommandNotFound => {
@@ -126,7 +126,7 @@ impl ErrorCategory {
             }
             ErrorCategory::PathNotFound => {
                 format!(
-                    "paths are being guessed wrong — a file map in {instruction_file} would help"
+                    "paths are being guessed wrong: a file map in {instruction_file} would help"
                 )
             }
             ErrorCategory::CompileError => {
@@ -137,15 +137,15 @@ impl ErrorCategory {
             }
             ErrorCategory::Timeout => "slow commands; raise timeout or split the work".to_string(),
             ErrorCategory::ToolNotAvailable => {
-                "a tool was called by a name that doesn't exist — wrong/deferred tool".to_string()
+                "a tool was called by a name that doesn't exist: wrong/deferred tool".to_string()
             }
             ErrorCategory::InputValidation => "tool called with invalid arguments".to_string(),
             ErrorCategory::WebError => {
-                "a fetched URL returned an HTTP error — a dead or moved link; update or drop it"
+                "a fetched URL returned an HTTP error: a dead or moved link; update or drop it"
                     .to_string()
             }
             ErrorCategory::BinaryFile => {
-                "a file the reader refuses as binary — usually an encoding mismatch; convert it \
+                "a file the reader refuses as binary: usually an encoding mismatch; convert it \
                  or stop pointing at it"
                     .to_string()
             }
@@ -158,12 +158,12 @@ impl ErrorCategory {
                     .to_string()
             }
             ErrorCategory::Transient => {
-                "transient infra (e.g. model unavailable) — not yours to fix".to_string()
+                "transient infra (e.g. model unavailable): not yours to fix".to_string()
             }
             ErrorCategory::CommandFailed => {
                 "a command exited non-zero; cause unclassified".to_string()
             }
-            ErrorCategory::Other => "uncategorised — inspect the raw errors".to_string(),
+            ErrorCategory::Other => "uncategorised: inspect the raw errors".to_string(),
         }
     }
 }

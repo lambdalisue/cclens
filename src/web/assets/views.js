@@ -569,7 +569,7 @@ function renderSettingsPanel(state, actions) {
       const item = el("li", "settings-profile");
       item.append(
         el("span", "mono", p.name),
-        el("span", "", " — "),
+        el("span", "", " · "),
         el("span", "", p.harness),
       );
       list.append(item);
@@ -1425,7 +1425,7 @@ function renderStoryCard(card, lang, actions, state) {
   }
   const sevTone = card.severity === "high" ? "danger" : card.severity === "med" ? "warn" : "accent";
   const badgeRow = el("div", "meta-badges");
-  badgeRow.append(makePill(card.badge, "neutral"), makePill(t(lang, `health.sev_${card.severity}`), sevTone));
+  badgeRow.append(el("span", "card-scope", card.badge), makePill(t(lang, `health.sev_${card.severity}`), sevTone));
   head.append(titleWrap, badgeRow);
 
   const beats = el("div", "story-beats");
@@ -1485,8 +1485,9 @@ function renderOverheadSection({ overhead, state }) {
   titleWrap.append(
     titleRow,
     el("p", "section-desc", t(lang, "overhead.subtitle", { harness: hCopy.displayName })),
+    el("p", "section-desc", t(lang, "overhead.scope_note")),
   );
-  header.append(titleWrap, makePill(t(lang, "overhead.scope_note"), "neutral"));
+  header.append(titleWrap);
   sec.append(header);
 
   const layout = el("div", "overhead-layout");
@@ -1754,7 +1755,7 @@ function renderExplainPanel(panel, item, state, emptyAction) {
   let nextText = t(lang, "explain.next_healthy");
 
   if (w) {
-    factText = `${localizeWedge(lang, w.wedge)} — ${w.suggestion}`;
+    factText = `${localizeWedge(lang, w.wedge)}: ${w.suggestion}`;
     if (w.wedge === "ALWAYS-ON HEAVY") {
       whyText = t(lang, "explain.why_always_on_heavy", {
         tokens: formatTokens(w.startup_tokens ?? item.weight),

@@ -2259,7 +2259,13 @@ mod tests {
 
         let body = serde_json::to_vec(&serde_json::json!({
             "items": [{
-                "path": "/tmp/synthetic-missing-root/.opencode/AGENTS.md",
+                // temp_dir: a bare "/tmp/..." path is not absolute on Windows
+                // (no drive letter), so the request would die with a 400
+                // invalid_path before the poisoned-roots 409 under test.
+                "path": std::env::temp_dir()
+                    .join("synthetic-missing-root/.opencode/AGENTS.md")
+                    .display()
+                    .to_string(),
                 "expected_sha256": sha256_hex(b"before\n"),
                 "new_body": "after\n",
             }],

@@ -626,6 +626,62 @@ fn integration_concurrent_reads_succeed_across_parallel_threads() {
     handle.shutdown();
 }
 
+/// The health banner needs to say how long ago the latest fault happened, so
+/// every health record carries its record time. The health log is process-wide
+/// and this test binary owns it, so recording here is the same log the spawned
+/// server serves at `/api/meta`.
+#[test]
+fn integration_meta_health_keeps_oldest_first_order_with_record_times() {
+    let dir = ScratchDir::new("saniwalens-web-int", "health-time");
+    let db = dir.join("store.db");
+    seed_synthetic_store(&db);
+
+    let handle = ServerHandle::spawn(synthetic_config(&dir, Some(db), true), 0).unwrap();
+    let addr = handle.addr();
+    let token = exchange_token(addr, &handle.issue_launch_url().unwrap());
+
+    saniwalens::web::failure::record_server_fault("synthetic-health-time-first");
+    saniwalens::web::failure::record_server_fault("synthetic-health-time-second");
+
+    let meta = send_http(
+        addr,
+        "GET",
+        "/api/meta",
+        &[("X-Saniwalens-Token", &token)],
+        &[],
+    )
+    .json();
+    let health = meta["health"]
+        .as_array()
+        .expect("/api/meta must carry a health array after a recorded fault");
+
+    let first = health
+        .iter()
+        .position(|f| f["cause"] == "synthetic-health-time-first")
+        .unwrap_or_else(|| panic!("the first synthetic fault is in health: {health:?}"));
+    let second = health
+        .iter()
+        .position(|f| f["cause"] == "synthetic-health-time-second")
+        .unwrap_or_else(|| panic!("the second synthetic fault is in health: {health:?}"));
+    assert!(first < second, "health stays oldest first: {health:?}");
+
+    let missing = |value: &serde_json::Value| {
+        format!("each health record carries its record time, got: {value}")
+    };
+    let first_ms = health[first]["recorded_at_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{}", missing(&health[first])));
+    let second_ms = health[second]["recorded_at_ms"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{}", missing(&health[second])));
+    assert!(
+        first_ms <= second_ms,
+        "record times never run backwards: {first_ms} > {second_ms}"
+    );
+
+    handle.shutdown();
+}
+
 #[test]
 fn integration_explicit_db_lock_and_security_guards_over_tcp() {
     let dir = ScratchDir::new("saniwalens-web-int", "security");

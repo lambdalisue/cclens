@@ -36,12 +36,12 @@ Scenario: 集計が 1 コマンドで動く
 ```
 
 ## 受け入れ基準
-- [ ] `playwright.config.ts` に junit reporter を追加する（既存の list / html は維持）
-- [ ] `e2e.yml` が成功時にも junit をアップロードする（失敗時の playwright-report は現行どおり）
-- [ ] junit に各テストの所要と retry 情報が含まれる（1.65.1 の実出力を確認のうえ集計を設計）
-- [ ] 集計コマンドが just recipe か npm script として 1 つ存在し、依存追加ゼロ
-- [ ] 台帳（progress.md）への記録手順が e2e/README に追記されている
-- [ ] junit に exchange code・セッショントークン・実データが含まれない（テスト名と数値のみ）
+- [x] `playwright.config.ts` に junit reporter を追加する（既存の list / html は維持）
+- [x] `e2e.yml` が成功時にも junit をアップロードする（失敗時の playwright-report は現行どおり）
+- [x] junit に各テストの所要と retry 情報が含まれる（1.65.1 の実出力を確認のうえ集計を設計）
+- [x] 集計コマンドが just recipe か npm script として 1 つ存在し、依存追加ゼロ
+- [x] 台帳（progress.md）への記録手順が e2e/README に追記されている
+- [x] junit に exchange code・セッショントークン・実データが含まれない（テスト名と数値のみ）
 
 ## テスト戦略（t_wadaスタイル）
 
@@ -91,8 +91,8 @@ ls e2e/scripts 2>/dev/null
 - `workers: 1` 直列ゆえ所要の分散は環境差が大きい。p95 の比較は同一環境間でのみ意味を持たせる
 
 ## Definition of Done
-- [ ] 全BDDシナリオが自動テストとして実装されパスする（統合/単体）
-- [ ] テストカバレッジが基準を満たす（統合/単体）
-- [ ] コードレビュー完了
-- [ ] リファクタリング完了（グリーン後）
-- [ ] `e2e/README.md` と台帳手順の更新済み
+- [x] 全BDDシナリオが自動テストとして実装されパスする（統合/単体）
+- [x] テストカバレッジが基準を満たす（統合/単体）
+- [x] コードレビュー完了
+- [x] リファクタリング完了（グリーン後）
+- [x] `e2e/README.md` と台帳手順の更新済み

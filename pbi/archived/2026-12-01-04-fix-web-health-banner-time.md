@@ -34,10 +34,10 @@ Scenario: 障害がないときはバナーを出さない
 ```
 
 ## 受け入れ基準
-- [ ] `Failure` に記録時刻（epoch ms）が付き、`/api/meta` の `health` で暴露される（`recorded_at_ms`）
-- [ ] 障害バナーの文言（en / ja）が最終障害からの経過を含む
-- [ ] 既存の秘匿化（`redact_cause`）と件数上限（`MAX_HEALTH_FAULTS`）の挙動が変わらない
-- [ ] 既存テスト（`web_dashboard` 等）の `health` 依存が新契約に更新されている
+- [x] `Failure` に記録時刻（epoch ms）が付き、`/api/meta` の `health` で暴露される（`recorded_at_ms`）
+- [x] 障害バナーの文言（en / ja）が最終障害からの経過を含む
+- [x] 既存の秘匿化（`redact_cause`）と件数上限（`MAX_HEALTH_FAULTS`）の挙動が変わらない
+- [x] 既存テスト（`web_dashboard` 等）の `health` 依存が新契約に更新されている
 
 ## テスト戦略（t_wadaスタイル）
 
@@ -86,8 +86,8 @@ grep -rn "health" tests/web_dashboard.rs
 - クライアントで経過を計算するとき、サーバとブラウザの時計差を 1 秒程度許容すること
 
 ## Definition of Done
-- [ ] 全BDDシナリオが自動テストとして実装されパスする
-- [ ] テストカバレッジが基準を満たす（E2E/統合/単体すべて）
-- [ ] コードレビュー完了
-- [ ] リファクタリング完了（グリーン後）
-- [ ] `docs/specs/web.md` の `/api/meta` 契約と health バナーの記述を更新済み
+- [x] 全BDDシナリオが自動テストとして実装されパスする
+- [x] テストカバレッジが基準を満たす（E2E/統合/単体すべて）
+- [x] コードレビュー完了
+- [x] リファクタリング完了（グリーン後）
+- [x] `docs/specs/web.md` の `/api/meta` 契約と health バナーの記述を更新済み

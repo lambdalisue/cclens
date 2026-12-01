@@ -34,11 +34,11 @@ Scenario: 正常時は数秒で通る
 ```
 
 ## 受け入れ基準
-- [ ] `node --input-type=module --check` による構文検査が 12 ファイルすべてに走る（依存追加ゼロ）
-- [ ] `node:test` で `i18n.js` を import し、en/ja のキー集合が一致することを検査する（数だけでなく名前の差分を出す）
-- [ ] `justfile` に web-check recipe があり、e2e/README に書かれている
-- [ ] CI で動く（ci.yml に組むか e2e.yml に置くかの配置判断を実装時に記録）
-- [ ] `views.js` 等 DOM 参照モジュールは import せず構文検査のみ
+- [x] `node --input-type=module --check` による構文検査が 12 ファイルすべてに走る（依存追加ゼロ）
+- [x] `node:test` で `i18n.js` を import し、en/ja のキー集合が一致することを検査する（数だけでなく名前の差分を出す）
+- [x] `justfile` に web-check recipe があり、e2e/README に書かれている
+- [x] CI で動く（ci.yml に組むか e2e.yml に置くかの配置判断を実装時に記録）
+- [x] `views.js` 等 DOM 参照モジュールは import せず構文検査のみ
 
 ## テスト戦略（t_wadaスタイル）
 
@@ -89,8 +89,8 @@ node --input-type=module --check < src/web/assets/i18n.js && echo OK
 - Windows の just/node 環境差: ループは shell 依存になるため、node 側（1 ファイルのスクリプト）で回す方が持ち運びが良い
 
 ## Definition of Done
-- [ ] 全BDDシナリオが自動テストとして実装されパスする
-- [ ] テストカバレッジが基準を満たす（単体）
-- [ ] コードレビュー完了
-- [ ] リファクタリング完了（グリーン後）
-- [ ] `justfile` と `e2e/README.md` の更新済み
+- [x] 全BDDシナリオが自動テストとして実装されパスする
+- [x] テストカバレッジが基準を満たす（単体）
+- [x] コードレビュー完了
+- [x] リファクタリング完了（グリーン後）
+- [x] `justfile` と `e2e/README.md` の更新済み

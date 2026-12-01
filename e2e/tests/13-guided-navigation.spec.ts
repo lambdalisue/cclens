@@ -67,6 +67,7 @@ test.describe("nextStep and friends (pure, table-driven)", () => {
       ["running", { status: "running", tab: "overview" }, { id: "wait_analyze", step: "prepare", kind: "wait" }],
       ["failed, retryable", { status: "failed", failure: { retryable: true, action: "wait_and_retry" } }, { id: "retry_analyze", step: "prepare", kind: "action" }],
       ["failed, no structured failure", { status: "failed", failure: null }, { id: "retry_analyze", step: "prepare", kind: "action" }],
+      ["failed, --db locked", { status: "failed", blocked: "harness_locked" }, { id: "switch_harness", step: "prepare", kind: "action" }],
       ["failed, broken config.toml", { status: "failed", configError: true }, { id: "open_settings", step: "prepare", kind: "action" }],
       ["no store, broken config.toml", { status: "no_store", configError: true }, { id: "open_settings", step: "prepare", kind: "action" }],
       ["empty store, broken config.toml", { status: "empty", configError: true }, { id: "open_settings", step: "prepare", kind: "action" }],

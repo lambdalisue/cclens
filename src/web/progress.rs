@@ -3,9 +3,10 @@
 //! small companion thread ticks the digest so a stage that reports nothing
 //! for a while still produces a heartbeat.
 //!
-//! The pump owns its thread: dropping it stops and joins the thread, so a
-//! worker that drops the pump before recording its terminal event can never
-//! have a heartbeat follow the end of the stream.
+//! The pump owns its thread: dropping it stops and joins the thread, then
+//! flushes whatever the folding window still holds, so a worker that drops
+//! the pump before recording its terminal event neither loses its last tool
+//! markers nor has a heartbeat follow the end of the stream.
 
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -132,6 +133,9 @@ impl Drop for ProgressPump {
         if let Some(ticker) = self.ticker.take() {
             let _ = ticker.join();
         }
+        // After the join, so the flush is the stream's last progress frame
+        // and nothing can race it before the worker records the terminal.
+        self.shared.step(|digest, now| digest.flush(now));
     }
 }
 
@@ -189,5 +193,21 @@ mod tests {
         assert_eq!(flushed.update.done, Some(2));
         assert!(!flushed.heartbeat);
         assert_eq!(flushed.folded, 2);
+    }
+
+    #[test]
+    fn dropping_the_pump_flushes_markers_still_inside_the_window() {
+        let (pump, rx) = recording_pump(Duration::from_secs(60), Duration::from_secs(60));
+        pump.report(ProgressUpdate::tally(Stage::Advisor, 0));
+        let entry = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("entry frame");
+        assert!(entry.details.is_empty());
+        pump.report(ProgressUpdate::tally(Stage::Advisor, 1).with_detail("→ shell"));
+        drop(pump);
+        let flushed = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the folded marker must leave before the pump is gone");
+        assert_eq!(flushed.details, vec!["→ shell"]);
     }
 }

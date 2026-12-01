@@ -157,16 +157,20 @@ server would serialize concurrent reads and block during `analyze`.
   stream; firing exactly at 2 s made every quiet gap land just over it. The web shell (`ProgressPump`,
   `src/web/progress.rs`) owns the clock and a ticker thread that sleeps to the
   digest's next due time; the worker drops the pump before recording the
-  terminal, which stops and joins the ticker, and the registry also drops any
-  frame pushed after the terminal, so no heartbeat trails the end of a stream.
+  terminal, which stops and joins the ticker and then flushes the frame the
+  folding window still holds (so the last 250 ms of tool markers reach the
+  stream before the terminal), and the registry also drops any frame pushed
+  after the terminal, so no heartbeat trails the end of a stream.
   Frames carry only the stage, counts, elapsed time, and the fixed-vocabulary
   tool marker — never a path or a prompt body. The replay history is shaped
   for late subscribers rather than as a log: heartbeats are live-only, and
-  each stage keeps its entry frame plus its latest count-only update, so a
-  long analyze can neither push `started` out of the capped history nor
-  replay a flood of beats; a frame carrying tool markers is always kept
-  (capped like the rest of the history), because those markers are the plan
-  tail a reconnecting reader rebuilds. Apply and rollback are synchronous requests answered in one
+  each stage keeps its entry frame plus its latest count-only update, so an
+  analyze (which reports no tool markers) stays far below the 32-event cap
+  and replays from `started` without a flood of beats. A frame carrying tool
+  markers is always kept, because those markers are the plan tail a
+  reconnecting reader rebuilds; a plan run with more than about 30 such
+  frames therefore drops its oldest history, `started` included, and a late
+  subscriber replays only the newest 32 events. Apply and rollback are synchronous requests answered in one
   response, not jobs, so they have no stream to digest.
 - **Job terminal guarantee**: A started job always reaches a true terminal
   event (`done` or `error`) no matter how it fails, because a stuck spinner

@@ -237,6 +237,16 @@ impl Digest {
         None
     }
 
+    /// The job is ending: send whatever the folding window still holds (the
+    /// newest update and its batched markers), or nothing when every update
+    /// already left in a frame.
+    pub fn flush(&mut self, now: Duration) -> Option<DigestFrame> {
+        if self.unsent == 0 {
+            return None;
+        }
+        self.emit(now, false)
+    }
+
     /// When the next [`Digest::tick`] can send something: the end of the
     /// folding window while updates wait, else the heartbeat deadline.
     /// `None` before the first update (there is nothing to restate).
@@ -443,6 +453,20 @@ mod tests {
             .tick(DIGEST_WINDOW + HEARTBEAT_AFTER)
             .expect("heartbeat");
         assert!(beat.details.is_empty(), "a heartbeat carries no markers");
+    }
+
+    #[test]
+    fn flush_sends_folded_markers_the_window_has_not_released_yet() {
+        let mut digest = Digest::default();
+        digest.update(ms(0), ProgressUpdate::tally(Stage::Advisor, 0));
+        digest.update(
+            ms(10),
+            ProgressUpdate::tally(Stage::Advisor, 1).with_detail("→ read"),
+        );
+        let frame = digest.flush(ms(20)).expect("pending marker flushed");
+        assert_eq!(frame.details, vec!["→ read"]);
+        assert!(!frame.heartbeat);
+        assert!(digest.flush(ms(30)).is_none(), "nothing left to flush");
     }
 
     #[test]

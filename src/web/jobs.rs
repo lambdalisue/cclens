@@ -323,11 +323,12 @@ struct JobState {
 
 impl JobState {
     /// Store `event` for replay. Heartbeats are live-only, and a stage keeps
-    /// at most its entry frame plus its latest count-only update, so a long
-    /// run cannot push `started` out of the capped history or replay a flood
-    /// of beats. A frame carrying tool markers is always appended: the
-    /// markers are the plan tail a reconnecting reader rebuilds, and the
-    /// digest already caps how often such frames arrive.
+    /// at most its entry frame plus its latest count-only update, so a run
+    /// without tool markers (every analyze) keeps `started` and replays no
+    /// flood of beats. A frame carrying tool markers is always appended: the
+    /// markers are the plan tail a reconnecting reader rebuilds. Those frames
+    /// count against [`MAX_JOB_EVENTS`] like any other, so a plan run with
+    /// more of them than the cap drops its oldest events, `started` included.
     fn remember(&mut self, event: &JobEvent) {
         if let JobEvent::Progress {
             stage,
@@ -542,7 +543,7 @@ impl JobManager {
                     job_id,
                     harness,
                     "plan_failed",
-                    "the plan run failed; see the server stderr log for details".to_string(),
+                    "the plan run stopped unexpectedly; try generating the plan again".to_string(),
                     None,
                 ),
             };
@@ -1131,7 +1132,17 @@ mod tests {
         });
         let (history, _) = jobs.subscribe("job-1").expect("record kept");
         match history.last() {
-            Some(JobEvent::Error { kind, .. }) => assert_eq!(*kind, JobKind::Plan),
+            Some(JobEvent::Error { kind, message, .. }) => {
+                assert_eq!(*kind, JobKind::Plan);
+                // The page renders this text; it must not send the user to
+                // a terminal they may not have open.
+                for word in ["stderr", "terminal", "log"] {
+                    assert!(
+                        !message.contains(word),
+                        "the plan panic copy names `{word}`: {message}"
+                    );
+                }
+            }
             other => panic!("panic must deliver the safe error terminal: {other:?}"),
         }
     }

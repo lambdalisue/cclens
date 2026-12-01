@@ -6,7 +6,7 @@ paths:
 
 # Embedded JS Assets Are Build Inputs — Run cargo test After Every Change
 
-The JS under `src/web/assets/` is not inert data: `assets.rs` embeds it with
+The JS under `src/web/assets/` is not inert data: `src/web/assets.rs` embeds it with
 `include_str!`, and Rust-side tests assert on the embedded bytes — the i18n
 dead-key gate (`dynamic_i18n_keys_resolve_and_no_dictionary_key_is_dead`) and
 the template family coverage checks read the assets' current content at Rust

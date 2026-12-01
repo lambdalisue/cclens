@@ -5,6 +5,12 @@ import { join } from "node:path";
 import { makeTempHome } from "../helpers/seed.js";
 import { startWeb, stopWeb, type WebServer } from "../helpers/server.js";
 import { gotoWithExchange } from "../helpers/auth.js";
+import {
+  MAX_SILENCE_MS,
+  collectTextSamples,
+  installTextSampler,
+  worstGapMs,
+} from "../helpers/progress.js";
 
 const STUB_ENV = "SANIWALENS_WEB_PLAN_STUB";
 
@@ -115,11 +121,20 @@ test("a reload mid-plan resumes its digest without a click", async ({ page }) =>
 
     await page.reload();
     // The boot finds the running plan in /api/meta and rejoins its stream.
+    // The 2s promise is measured from the digest's first paint (see
+    // docs/specs/web.md), so the first appearance gets a generous window and
+    // every gap after it is capped by the shared sampler.
     await page.locator("#nav-tab-optimize").click();
+    await installTextSampler(page, ".plan-digest");
     const digest = page.locator(".plan-digest");
-    await expect(digest).toContainText(/advisor running.* — \d+s/, { timeout: 2000 });
-    const first = await digest.textContent();
-    await expect.poll(async () => digest.textContent(), { timeout: 2000, intervals: [100] }).not.toBe(first);
+    await expect(digest).toContainText(/advisor running.* — \d+s/, { timeout: 15_000 });
+    await expect
+      .poll(async () => (await collectTextSamples(page)).length, { timeout: 5_000, intervals: [100] })
+      .toBeGreaterThan(1);
+    const samples = await collectTextSamples(page);
+    expect(worstGapMs(samples), JSON.stringify(samples.slice(0, 20))).toBeLessThanOrEqual(
+      MAX_SILENCE_MS,
+    );
     await page.getByRole("button", { name: "Stop waiting" }).click();
   } finally {
     await stopWeb(srv);

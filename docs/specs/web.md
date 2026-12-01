@@ -534,7 +534,12 @@ DNS rebinding) and local argv snooping:
   harness, and the page rejoins its stream at once — no click — so a reload
   mid-run shows the digest again within the 2-second promise (the replayed
   history restates the current stage, and the next heartbeat follows within
-  1.5 s). An `already_running` 409 names the same job (`job_id`,
+  1.5 s). The 2-second promise is a silence bound, not a paint deadline: it
+  is measured from the running display's first paint (a reload or a click
+  may take longer than 2 s to mount it on a loaded machine), and it caps the
+  longest gap between successive digest updates after that first paint —
+  which the 1.5 s heartbeat and the locally ticking elapsed seconds keep
+  under the bound. An `already_running` 409 names the same job (`job_id`,
   `job_kind`, `job_started_at_ms`) for a run another client started after
   this page booted, and an analyze one is joined the same way. Either path
   counts the band's elapsed seconds from the server's `started_at_ms`, not

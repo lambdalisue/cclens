@@ -14,8 +14,14 @@ const LAUNCH_RE = /http:\/\/127\.0\.0\.1:(\d+)\/#exchange=([0-9a-fA-F]+)/;
 /** The repo's debug binary: the web helper launches it, tests may pre-step it. */
 export const repoBinary = `${new URL("../../", import.meta.url).pathname}target/debug/saniwalens`;
 
-export async function startWeb(home: TempHome, extraArgs: string[] = []): Promise<WebServer> {
-  const bin = repoBinary;
+export async function startWeb(
+  home: TempHome,
+  extraArgs: string[] = [],
+  opts: { binary?: string } = {},
+): Promise<WebServer> {
+  // `binary` is the opt-in seam for red-evidence runs: point a current test
+  // at a build of an older commit to prove the test fails without the fix.
+  const bin = opts.binary ?? repoBinary;
   const proc = spawn(bin, ["web", "--no-open", "--port", "0", ...extraArgs], {
     env: childEnv(home),
     stdio: ["ignore", "pipe", "pipe"],

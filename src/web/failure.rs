@@ -82,6 +82,13 @@ pub struct Failure {
     retryable: bool,
     /// Redacted, single-line, capped (see [`redact_cause`]).
     cause: String,
+    /// When the fault was recorded (epoch ms), stamped only by
+    /// [`record_server_fault`]: the health banner shows how long ago the
+    /// latest fault happened. Failures outside the health log (job failures,
+    /// config errors) are point-in-time reports, not records, and keep the
+    /// wire shape they always had.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recorded_at_ms: Option<u64>,
 }
 
 /// Upper bound on a cause's length: a frame stays small, and a cause is a
@@ -175,6 +182,7 @@ impl Failure {
             action,
             retryable,
             cause: redact_cause(raw_cause, store_path, home),
+            recorded_at_ms: None,
         }
     }
 
@@ -277,13 +285,16 @@ fn health_log() -> &'static Mutex<VecDeque<Failure>> {
 }
 
 /// Record a server-internal fault for the page; redacted before it is kept.
+/// The clock is read exactly here: recording is what makes a fault a record,
+/// and the health banner's elapsed time is only as honest as this stamp.
 pub fn record_server_fault(raw_cause: &str) {
-    let failure = Failure::new(
+    let mut failure = Failure::new(
         FailureCategory::ServerFault,
         raw_cause,
         None,
         crate::session_env::home_dir(),
     );
+    failure.recorded_at_ms = Some(crate::time::now_epoch_ms());
     let mut log = health_log()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

@@ -39,6 +39,12 @@ pub fn now_epoch_secs() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 
+/// The current instant as UTC epoch milliseconds (the clock read), so a
+/// recorded fact can later be compared against a client's clock.
+pub fn now_epoch_ms() -> u64 {
+    u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or(u64::MAX)
+}
+
 /// The current instant as total nanoseconds since the Unix epoch, sampled
 /// once (splitting the read in two can straddle a second boundary).
 pub fn now_nanos() -> i128 {

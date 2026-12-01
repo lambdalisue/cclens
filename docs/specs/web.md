@@ -224,8 +224,16 @@ server would serialize concurrent reads and block during `analyze`.
   server-internal faults (accept errors and listener rebuilds, thread spawn
   failures, apply temp-file cleanup failures; bounded to 8, redacted on
   record) — so a degraded server shows a banner rather than only a stderr
-  line. An `Internal` HTTP error keeps its generic message and adds a
-  `failure` with the typed category only (Error Handling below).
+  line. Each `health` record also carries `recorded_at_ms` (epoch
+  milliseconds, stamped only at the record moment in `record_server_fault`):
+  the banner states how long ago the latest fault happened, so a fault that
+  has already recovered reads as old instead of asking for a restart. Only
+  the health log records, so only its entries carry the field; failures
+  outside it (job failures, config errors, HTTP error envelopes) keep the
+  wire shape they always had, and the page falls back to the count-and-cause
+  banner when the field is absent. An `Internal` HTTP error keeps its generic
+  message and adds a `failure` with the typed category only (Error Handling
+  below).
 
 ### Error Handling & Response Hygiene
 `src/web/http.rs` defines a dedicated `WebError` enum (implementing `Display` +
@@ -716,7 +724,12 @@ body).
   after being recorded on stderr and in `config_error` (a `failure`, omitted
   when the file is fine) — the dashboard page must load without a config
   file, but never silently. `health` lists recent server-internal faults
-  (omitted when there are none); the dashboard shows both as banners.
+  (omitted when there are none), each stamped with `recorded_at_ms` (epoch
+  ms at the record moment); the dashboard shows both as banners, the health
+  banner naming how long ago the latest fault was recorded (just now, then
+  seconds, minutes, and a "10m+ ago" ceiling computed client-side, so a
+  long-recovered transient fault reads as old instead of pressing for a
+  restart).
 
 ### Read Endpoints (Slices 1-2 ― Landed)
 - `GET /api/views/doctor?harness=&scope=&last=&since=&until=` (Slice 1):

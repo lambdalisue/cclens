@@ -23,6 +23,51 @@ npm --prefix e2e run e2e-smoke
 just e2e
 ```
 
+## JUnit results and the flaky ledger
+
+Every run (local or CI) writes `e2e/test-results/junit.xml` (gitignored) via
+the junit reporter with `includeRetries: true`, so retries stay
+distinguishable: a test that passed after retry gets a `<flakyFailure>` child
+and no `<failure>` element; a test that failed every attempt gets
+`<rerunFailure>` children plus `<failure>`. Without `includeRetries` 1.65.1
+collapses retries into an unmarked testcase, making flaky runs invisible. The
+file holds test names, durations and failure messages only — never session
+tokens, exchange codes or real user data.
+
+### Aggregate in one command
+
+```sh
+just e2e-summary
+# or: npm --prefix e2e run junit-summary [extra junit.xml ...]
+```
+
+Prints per-test `runs / retries / p50(ms) / p95(ms) / status` (status: `pass`,
+`flaky` = passed after retry, `fail`), failing and flaky tests first. Pass
+several files (e2e-relative or absolute paths) to aggregate across runs — the
+two-weeks view. A run cancelled by workflow concurrency never flushes
+junit.xml; such files are listed as excluded and the command continues.
+
+### Recording the flaky ledger (maintainer)
+
+The ledger is `.superpowers/sdd/progress.md` (gitignored). After each e2e run
+worth recording (the standing harness, or any full-suite run):
+
+1. Run `just e2e-summary`; to include a CI run, download its `junit-results`
+   artifact and pass its `junit.xml` path as an extra argument.
+2. Paste the summary block under the current period's PBI section, with the
+   date and the machine it ran on — `workers: 1` makes the spread
+   environment-bound, so p50/p95 are only comparable within the same
+   environment.
+3. Name every `flaky`/`fail` row explicitly with its retry count. A test that
+   went green only via retry is exactly the signal this ledger exists for.
+4. Never commit `junit.xml` itself (gitignored under `e2e/test-results/`);
+   the ledger copy is the record.
+
+The committed `scripts/fixtures/junit-*.xml` are real 1.65.1 output kept as
+the shape contract behind `junit-shape.test.mjs`. If a Playwright upgrade
+turns that test red, re-capture both fixtures from real targeted runs before
+trusting new numbers (probe recipe in the fixture header comment).
+
 ## JS gate (web-check)
 
 `just web-check` (or `npm --prefix e2e run web-check` directly) is the
@@ -32,9 +77,12 @@ browser, no `npm install`, seconds to run:
 1. Syntax-checks every `src/web/assets/*.js` (12 today) through
    `node --input-type=module --check` on stdin.
 2. Runs the `node:test` files in `e2e/scripts/`: `keydiff.test.mjs` (pure
-   `keyDiff(en, ja)` unit tests) and `i18n-parity.test.mjs`, which imports the
+   `keyDiff(en, ja)` unit tests), `i18n-parity.test.mjs`, which imports the
    real `src/web/assets/i18n.js` and asserts en/ja parity **by key name, not
-   count**.
+   count**, and the junit aggregation tests from PBI 06 (`junitagg.test.mjs`
+   for the pure core, `junit-shape.test.mjs` for the pinned real-output
+   fixtures) — fixture-based, so they need no live junit.xml and are safe to
+   run before `npm ci`.
 
 Only `i18n.js` is imported; every other asset is syntax-checked only, because
 they touch the DOM or run side effects and cannot load under plain Node. No
@@ -78,4 +126,4 @@ Never commit the broken fixture; revert with git afterwards.
 
 ## CI
 
-Separate workflow `.github/workflows/e2e.yml` (Chromium only, `ubuntu-latest`). The `web-check` JS gate runs there as the first step after Node setup — before the cargo build, `npm ci`, and browser install — so a broken asset or i18n key mismatch fails in seconds; it needs no `npm ci` because it uses the Node standard library only. It is not in `ci.yml`, which is deliberately Nix/Rust-only. Failure artifacts: `e2e/playwright-report`, `e2e/test-results`. Never gates `cargo test` or `cargo deny`; Node 22 and browser install happen only in this job.
+Separate workflow `.github/workflows/e2e.yml` (Chromium only, `ubuntu-latest`). The `web-check` JS gate runs there as the first step after Node setup — before the cargo build, `npm ci`, and browser install — so a broken asset or i18n key mismatch fails in seconds; it needs no `npm ci` because it uses the Node standard library only. It is not in `ci.yml`, which is deliberately Nix/Rust-only. Artifacts: `junit-results` (always, success included — the flaky-ledger input) and, on failure only, `playwright-report` with `e2e/playwright-report` and `e2e/test-results` (trace/video/screenshots). Never gates `cargo test` or `cargo deny`; Node 22 and browser install happen only in this job.

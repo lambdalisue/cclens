@@ -22,6 +22,13 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: e2e/package-lock.json
+      # Zero-dependency JS gate (PBI 08): syntax-check every src/web/assets/*.js
+      # and assert i18n en/ja key parity. Wired here rather than in ci.yml
+      # because this workflow already provides Node 22 while ci.yml is
+      # deliberately Nix/Rust-only, and running it first fails a broken asset
+      # in seconds — before the cargo build, npm ci, and browser install.
+      # No `npm ci` needed: the gate uses the Node standard library only.
+      - run: npm --prefix e2e run web-check
       - run: cargo build --bin saniwalens
       - run: npm --prefix e2e ci
       - run: npm --prefix e2e run install-browsers

@@ -51,9 +51,11 @@ it — `--db ./cclens.db`.
 
 ### `--machine` — one store per machine
 
-Also shared by every command: `--machine <name>` selects the store of a machine
-mirrored with `collect` (below), `<state>/cclens/machines/<name>/cclens.db`.
-`--db` still wins when both are given. The name is one path component
+Also shared by every command but `collect` (which names its machine with
+`--name`): `--machine <name>` selects the store of a machine mirrored with
+`collect` (below), `<state>/cclens/machines/<name>/cclens.db`. `--db` still wins
+when both are given. A follow-up command a report suggests carries the same
+`--machine` (or `--db`), so following it reads the store the report read. The name is one path component
 (`[A-Za-z0-9._-]`, not starting with `.`), so it can never climb out of
 `machines/`.
 
@@ -71,11 +73,15 @@ cclens collect <ssh-host> [--name <machine>] [--full] [--format table|json]
 ```
 
 Copies another machine's Claude Code input into a local **mirror**,
-`<state>/cclens/machines/<name>/` (name defaults to the host), then analyzes the
-mirror into that machine's store. Reports then read it with `--machine <name>`.
+`<state>/cclens/machines/<name>/`, then analyzes the mirror into that machine's
+store. The name defaults to the host only when the host is itself a valid name
+(above): `cclens collect me@box --name box`. A name is bound to the host it was
+first collected from; collecting another host under it is refused, since the
+two machines' transcripts and config would mix. Reports then read it with `--machine <name>`.
 Transport is `ssh <host>` running `tar` on the remote — the one archiver that
 ships with Linux, macOS and Windows 10+ alike — so the remote needs nothing
-installed, cclens included. The ssh config's own `RemoteCommand` and forced tty
+installed, cclens included, beyond accepting ssh connections (Windows ships its
+OpenSSH Server off). The ssh config's own `RemoteCommand` and forced tty
 are overridden for the call, since a host set up for an interactive shell would
 otherwise eat the archive.
 
@@ -86,17 +92,28 @@ releases, and a denylist leaks whatever a release adds. The list is exactly what
 for each session root seen in those transcripts its project config files.
 Symlinks are followed, because config is routinely a symlink into a dotfiles
 checkout and the link alone carries no content. Windows `tar` archives a link
-as a link even when told to follow it, so every unpacked link whose target is
-an absolute remote path is fetched in a further round and its content put where
-the link was (a few rounds, for links to links); a target absent on the remote
-is dropped, as the link dangled there too. Absent paths are normal (most
-roots have no project config); every other complaint the remote `tar` prints is
-passed through on stderr.
+as a link even when told to follow it, so every unpacked link — in the config
+and the transcript tree alike — is fetched in a further round and a copy of its
+target put where the link was (a few rounds, for links to links). A relative
+target is read from the link's directory on the remote, not in the mirror; a
+target absent on the remote is dropped, as the link dangled there too; a link to
+a network share is dropped and named on stderr. No link is left in the mirror,
+so nothing read from it can lead out of it onto this machine. Absent paths are
+normal (most roots have no project config). Any other complaint of the remote
+`tar` is passed through on stderr and **fails the collect** before anything is
+installed or the transfer recorded: a `tar` that could not read a file still
+sends the rest, and installing that would drop the file as if it were removed.
+The one exception is a file that changed while it was read — a live transcript,
+which the next collect sends again.
+
+Directory entries (`skills/`, `rules/`, `agents/`) are copied whole, including
+files `analyze` does not open; they are only ever as private as the rest of the
+mirror.
 
 Config is **replaced** on each collect, so a file removed on the remote stops
 being catalogued as installed; it is unpacked beside the mirror and swapped in
-only once the copy succeeded, so a failed collect leaves the previous config
-rather than none. Transcripts are **added to**, never pruned — the store keeps
+only once the copy succeeded, the old copy set aside until the new one is in
+place, so a failed collect leaves the previous config rather than none. Transcripts are **added to**, never pruned — the store keeps
 history the remote has rotated away, as it does locally.
 
 Transcripts are also the bulk (gigabytes on a busy machine), so after the first
@@ -112,10 +129,20 @@ copies everything again.
 
 The mirror is raw input — transcripts and config, as sensitive as `~/.claude`
 itself — so it lives in the owner-only state directory beside the store, never
-in a working tree (`.claude/rules/session-data-privacy.md`).
+in a working tree (`.claude/rules/session-data-privacy.md`). Owner-only is
+enforced on Unix; on Windows the mirror, like the store, takes the access its
+parent directory grants.
 
-A mirror store records its mirror in `meta`, so the automatic refresh (below)
-re-reads the **mirror**, never this machine's `~/.claude`; a refresh therefore
+`collect` reads the remote's `~/.claude`. A remote whose Claude Code runs under
+`CLAUDE_CONFIG_DIR` is not supported yet: the probe cannot read that variable
+the same way from every remote shell, so the limitation is stated rather than
+guessed around.
+
+A mirror store records its mirror in `meta`, and the mirror records its host in
+`machine.json`, so the automatic refresh (below) re-reads the **mirror**, never
+this machine's `~/.claude` — also when the store is missing or was never
+finished, as after a first collect cut short. `optimize` refuses a mirror's
+store: the session it starts proposes edits to this machine's config. a refresh therefore
 cannot see past the last collect, and the freshness header says when that was.
 
 ## Views — read the store

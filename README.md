@@ -148,13 +148,17 @@ cclens failures --machine devbox --scope global
 cclens collect devbox                 # again to update; config is replaced, transcripts added
 ```
 
-The remote needs only `ssh` and `tar` (Linux, macOS and Windows 10+ all ship
-both); nothing is installed there. What is copied is exactly what `analyze`
+The remote must already accept ssh connections (an ssh server is not on by
+default everywhere — Windows needs its OpenSSH Server enabled) and have `tar`
+(Linux, macOS and Windows 10+ ship it); cclens itself is not installed there. What is copied is exactly what `analyze`
 reads — never credentials or caches — into
 `${XDG_STATE_HOME:-~/.local/state}/cclens/machines/<name>/`, owner-only. Each
 machine gets its own store because config is per machine: a skill installed on
 one host and used only on another is unused where it is installed. Use
-`--name` to pick the machine name when the host alias is not what you want.
+`--name` to pick the machine name when the host alias is not what you want, and
+whenever the host is not a valid name (`cclens collect me@box --name box`).
+`collect` reads the remote's `~/.claude`; a remote whose Claude Code runs under
+`CLAUDE_CONFIG_DIR` is not supported yet.
 
 ### Views
 

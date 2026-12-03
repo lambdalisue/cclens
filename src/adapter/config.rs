@@ -424,7 +424,27 @@ pub fn read_claude_md_surfaces(
     scope: &Scope,
     home: Option<&Path>,
 ) -> Vec<Surface> {
-    walk_claude_md(files, scope, home, &HashSet::new())
+    read_claude_md_surfaces_within(files, scope, home, None)
+}
+
+/// `read_claude_md_surfaces` for config that must not reach outside
+/// `boundary` — a machine mirror: a file there that names an absolute or a
+/// `../` path would otherwise read this machine's file of that name. A file
+/// that resolves outside is skipped like an unreadable one.
+pub fn read_claude_md_surfaces_within(
+    files: &[(&Path, &str)],
+    scope: &Scope,
+    home: Option<&Path>,
+    boundary: Option<&Path>,
+) -> Vec<Surface> {
+    walk_claude_md(files, scope, home, &HashSet::new(), boundary)
+}
+
+/// Whether `resolved` (canonical) lies inside `boundary`, when there is one.
+fn within(resolved: &Path, boundary: Option<&Path>) -> bool {
+    boundary.is_none_or(|boundary| {
+        fs::canonicalize(boundary).is_ok_and(|boundary| resolved.starts_with(boundary))
+    })
 }
 
 /// `read_claude_md_surfaces`, except that a file whose resolved path is in
@@ -437,13 +457,14 @@ fn walk_claude_md(
     scope: &Scope,
     home: Option<&Path>,
     weighed_elsewhere: &HashSet<PathBuf>,
+    boundary: Option<&Path>,
 ) -> Vec<Surface> {
     let mut seen = HashSet::new();
     let mut surfaces = Vec::new();
     let mut pending = Vec::new();
     for &(path, id) in files {
         let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if !seen.insert(resolved.clone()) {
+        if !within(&resolved, boundary) || !seen.insert(resolved.clone()) {
             continue;
         }
         let Ok(content) = fs::read_to_string(path) else {
@@ -476,7 +497,8 @@ fn walk_claude_md(
             let Ok(resolved) = fs::canonicalize(&target) else {
                 continue;
             };
-            if !resolved.is_file() || !seen.insert(resolved.clone()) {
+            if !resolved.is_file() || !within(&resolved, boundary) || !seen.insert(resolved.clone())
+            {
                 continue;
             }
             let Ok(imported) = fs::read_to_string(&target) else {
@@ -514,6 +536,18 @@ pub fn read_project_surfaces(
     home: Option<&Path>,
     config_root: Option<&Path>,
 ) -> Vec<Surface> {
+    read_project_surfaces_within(root, project, home, config_root, None)
+}
+
+/// `read_project_surfaces` for a root whose `CLAUDE.md` imports must stay
+/// inside `boundary` (`read_claude_md_surfaces_within`).
+pub fn read_project_surfaces_within(
+    root: &Path,
+    project: &str,
+    home: Option<&Path>,
+    config_root: Option<&Path>,
+    boundary: Option<&Path>,
+) -> Vec<Surface> {
     let scope = Scope::Project(project.to_string());
     let claude = root.join(".claude");
     let mut surfaces = Vec::new();
@@ -538,21 +572,27 @@ pub fn read_project_surfaces(
         &[(&claude_md, "CLAUDE.md"), (&agents_md, "AGENTS.md")],
         &scope,
         home,
-        &global_claude_md_files(config_root, home),
+        &global_claude_md_files(config_root, home, boundary),
+        boundary,
     ));
     surfaces
 }
 
 /// The resolved paths of every file the global `CLAUDE.md` puts in context —
 /// itself and its imports — which the global scope already weighs.
-fn global_claude_md_files(config_root: Option<&Path>, home: Option<&Path>) -> HashSet<PathBuf> {
+fn global_claude_md_files(
+    config_root: Option<&Path>,
+    home: Option<&Path>,
+    boundary: Option<&Path>,
+) -> HashSet<PathBuf> {
     let Some(config_root) = config_root else {
         return HashSet::new();
     };
-    read_claude_md_surfaces(
+    read_claude_md_surfaces_within(
         &[(&config_root.join("CLAUDE.md"), "global")],
         &Scope::Global,
         home,
+        boundary,
     )
     .iter()
     .filter_map(|surface| fs::canonicalize(&surface.config_path).ok())
@@ -1010,6 +1050,34 @@ mod tests {
         );
         // Already-clean names are unchanged.
         assert_eq!(sanitize_mcp_server_id("playwright"), "playwright");
+    }
+
+    #[test]
+    fn an_import_that_leaves_the_boundary_is_skipped() {
+        let tmp = scratch_dir("import-boundary");
+        let mirror = tmp.join("mirror");
+        let outside = tmp.join("outside.md");
+        fs::create_dir_all(&mirror).unwrap();
+        fs::write(&outside, "local secret").unwrap();
+        fs::write(mirror.join("inside.md"), "inside").unwrap();
+        fs::write(
+            mirror.join("CLAUDE.md"),
+            format!("@{}\n@../outside.md\n@inside.md\n", outside.display()),
+        )
+        .unwrap();
+        let top = mirror.join("CLAUDE.md");
+        let ids = |boundary: Option<&Path>| -> Vec<String> {
+            read_claude_md_surfaces_within(&[(&top, "global")], &Scope::Global, None, boundary)
+                .into_iter()
+                .map(|surface| surface.id)
+                .collect()
+        };
+        assert_eq!(ids(Some(&mirror)), ["global", "@inside.md"]);
+        assert_eq!(
+            ids(None).len(),
+            3,
+            "outside a mirror the import is followed"
+        );
     }
 
     #[test]

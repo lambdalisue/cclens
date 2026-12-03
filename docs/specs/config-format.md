@@ -28,14 +28,20 @@ A **machine mirror** (`cli.md` `collect`) is read through the same rules with
 three roots swapped (`adapter::mirror`): `~` is the mirror's `home/`, so
 `~/.claude` is `home/.claude` and a `~/` import resolves inside the mirror; and a
 session root — a path on the *remote* — is looked up under the mirror's
-`roots/`, at the root with any drive letter dropped and separators made `/`
-(`C:\src\app` and `/src/app` both land at `roots/src/app`, which is where the
-remote `tar` puts them). The remote home is the exception: it maps to `home/`
+`roots/`, at the root with separators made `/`, `..` folded (never above
+`roots/`), and a drive letter kept as the first directory (`C:\src\app` at
+`roots/C/src/app`, `D:\src\app` apart from it at `roots/D/src/app`; `collect`
+pulls each drive into its own directory, since the remote `tar` drops the
+drive). The remote home is the exception: it maps to `home/`
 itself, so the global/project dedup below sees one directory, as it does
 locally. A root is never looked up on *this* machine — a macOS remote's
 `/Users/me/app` may well exist here too, holding a different checkout's config.
+A file a remote session *loaded* is recorded at its remote path; the join maps
+it the same way (`mirror::local_path`) before matching it against the catalog,
+so a mirrored rule's loads count, and a path is never looked up here.
 What the mirror cannot reproduce is reported by its absence, not guessed: an
-import pointing outside the copied files is skipped like any unreadable import,
+import that resolves outside the mirror — absolute, or `../` past its top — is
+skipped like any unreadable import, rather than read from this machine,
 and change dates fall back to the mtime (`tar` keeps it), because the mirror has
 no git history (see Change dates).
 

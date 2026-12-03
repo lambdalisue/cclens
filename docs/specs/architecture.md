@@ -40,8 +40,9 @@ flowchart LR
   query the store and render. See `cli.md`.
 
 Another machine's input enters through the same two stages, not a third one:
-`collect` only copies it into a local mirror, and `analyze` reads the mirror
-in place of `~/.claude` into that machine's own store (`cli.md` `collect`).
+`collect` copies it into a local mirror and then runs the `analyze` stage on
+it, which reads the mirror in place of `~/.claude` into that machine's own
+store (`cli.md` `collect`).
 
 The stages are decoupled *only* by the store. The read commands' **rendering**
 never reads raw input; `analyze` never renders. But the stages **compose**: a

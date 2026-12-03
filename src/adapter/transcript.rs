@@ -1150,6 +1150,37 @@ fn line_denial_kind(line: &str) -> Option<String> {
         .and_then(|raw| raw.denial_kind)
 }
 
+/// A transcript's text, and whether it held bytes that are not UTF-8.
+///
+/// Claude Code appends records as it goes, and a write torn by a crash leaves
+/// a record cut mid-character with the next one glued on. Refusing the file
+/// would drop every other record in it — and, as one error, abort the whole
+/// analyze — so a line holding bytes that are not UTF-8 is dropped whole, its
+/// newline kept so later line numbers still match the file. Replacing only the
+/// bad bytes would not do: a byte inside a JSON string leaves valid JSON, and
+/// the record would be counted while the caller reports it skipped
+/// (`docs/specs/session-format.md`). The flag lets the caller say so.
+pub fn decode_transcript(bytes: Vec<u8>) -> (String, bool) {
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) => return (text, false),
+        Err(err) => err.into_bytes(),
+    };
+    let mut text = String::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        match std::str::from_utf8(line) {
+            Ok(clean) => text.push_str(clean),
+            Err(_) if line.ends_with(b"\n") => text.push('\n'),
+            Err(_) => {}
+        }
+    }
+    (text, true)
+}
+
+/// Read a transcript with `decode_transcript`.
+pub fn read_transcript(path: &Path) -> std::io::Result<(String, bool)> {
+    Ok(decode_transcript(std::fs::read(path)?))
+}
+
 /// The working directory a session started in — the project root. Records carry
 /// a `cwd` field; a session that changes directory mid-way stamps later records
 /// with the child path, so the **first** recorded cwd is the root (it is the
@@ -1299,6 +1330,47 @@ fn extract_command_name(content: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::core::span::extract_spans;
+
+    #[test]
+    fn a_torn_record_spoils_only_its_own_line() {
+        let mut bytes = br#"{"type":"user","cwd":"/tmp/example","text":"#.to_vec();
+        bytes.extend_from_slice(&[0xe4, 0xbd]);
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"cwd\":\"/tmp/next\"}\n");
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"cwd\":\"/tmp/last\"}\n");
+        let (text, torn) = super::decode_transcript(bytes);
+        assert!(torn);
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            ["", r#"{"type":"user","cwd":"/tmp/last"}"#]
+        );
+    }
+
+    #[test]
+    fn a_bad_byte_inside_a_string_drops_the_whole_line() {
+        // Replacing the byte alone would leave valid JSON, and the record would
+        // be counted while the warning says it was skipped.
+        let mut bytes = br#"{"type":"assistant","text":"a"#.to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(b"b\"}\n{\"type\":\"user\"}\n");
+        let (text, torn) = super::decode_transcript(bytes);
+        assert!(torn);
+        assert_eq!(text, "\n{\"type\":\"user\"}\n");
+    }
+
+    #[test]
+    fn a_replacement_character_written_on_purpose_is_kept() {
+        let (text, torn) =
+            super::decode_transcript("{\"text\":\"\u{fffd}\"}\n".as_bytes().to_vec());
+        assert!(!torn);
+        assert_eq!(text, "{\"text\":\"\u{fffd}\"}\n");
+    }
+
+    #[test]
+    fn a_clean_transcript_is_not_flagged() {
+        let (text, torn) = super::decode_transcript(b"{}\n".to_vec());
+        assert!(!torn);
+        assert_eq!(text, "{}\n");
+    }
 
     #[test]
     fn parses_a_slash_invocation_with_its_assistant_cost() {

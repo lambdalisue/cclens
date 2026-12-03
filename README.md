@@ -125,6 +125,7 @@ on stderr; pass `--frozen` to read the store exactly as it is. Running
 | --- | --- |
 | `cclens doctor` | The health check, split global / per-project — **start here**. |
 | `cclens analyze` | Extract transcripts + config into the store (incremental). Reads run it automatically. |
+| `cclens collect <ssh-host>` | Mirror another machine over ssh and analyze it (see below). |
 | `cclens sql '<query>'` | Run an arbitrary read-only SQL query against the store (see below). |
 | `cclens optimize` | Hand the findings to an interactive `claude` session to act on. |
 
@@ -133,6 +134,27 @@ on stderr; pass `--frozen` to read the store exactly as it is. Running
 optimized: an unused/heavy config finding routes by where that file is
 installed, and a recurring failure belongs to the project that owns a strict
 majority of it — otherwise it is a cross-project habit and shows up as global.
+
+### Other machines
+
+Claude Code on another machine keeps its own transcripts and config, so cclens
+analyzes it on its own: `collect` copies them over ssh into a local mirror, and
+`--machine` (on every command) reads that machine's store.
+
+```sh
+cclens collect devbox                 # an ssh host / ~/.ssh/config alias
+cclens doctor --machine devbox
+cclens failures --machine devbox --scope global
+cclens collect devbox                 # again to update; config is replaced, transcripts added
+```
+
+The remote needs only `ssh` and `tar` (Linux, macOS and Windows 10+ all ship
+both); nothing is installed there. What is copied is exactly what `analyze`
+reads — never credentials or caches — into
+`${XDG_STATE_HOME:-~/.local/state}/cclens/machines/<name>/`, owner-only. Each
+machine gets its own store because config is per machine: a skill installed on
+one host and used only on another is unused where it is installed. Use
+`--name` to pick the machine name when the host alias is not what you want.
 
 ### Views
 

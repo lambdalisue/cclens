@@ -49,6 +49,75 @@ migrates in place rather than being discarded on a schema change is the same
 premise applied to upgrades. A project-local store stays available by asking for
 it — `--db ./cclens.db`.
 
+### `--machine` — one store per machine
+
+Also shared by every command: `--machine <name>` selects the store of a machine
+mirrored with `collect` (below), `<state>/cclens/machines/<name>/cclens.db`.
+`--db` still wins when both are given. The name is one path component
+(`[A-Za-z0-9._-]`, not starting with `.`), so it can never climb out of
+`machines/`.
+
+Machines get **separate stores, not one merged store with a machine column**.
+Everything cclens reports is a join of usage against *installed* config, and
+config is per machine: a skill installed on one host and invoked only on another
+is unused where it is installed. A merged store would have to carry the machine
+through every surface key and every join to keep that true; separate stores get
+it for free, and every view works on a machine unchanged.
+
+## `collect` — mirror another machine over ssh
+
+```
+cclens collect <ssh-host> [--name <machine>] [--full] [--format table|json]
+```
+
+Copies another machine's Claude Code input into a local **mirror**,
+`<state>/cclens/machines/<name>/` (name defaults to the host), then analyzes the
+mirror into that machine's store. Reports then read it with `--machine <name>`.
+Transport is `ssh <host>` running `tar` on the remote — the one archiver that
+ships with Linux, macOS and Windows 10+ alike — so the remote needs nothing
+installed, cclens included. The ssh config's own `RemoteCommand` and forced tty
+are overridden for the call, since a host set up for an interactive shell would
+otherwise eat the archive.
+
+What is copied is an **allowlist**, never "`~/.claude` minus some names": the
+remote tree also holds credentials and caches whose names change between
+releases, and a denylist leaks whatever a release adds. The list is exactly what
+`analyze` reads (`config-format.md`): transcripts, the global config files, and
+for each session root seen in those transcripts its project config files.
+Symlinks are followed, because config is routinely a symlink into a dotfiles
+checkout and the link alone carries no content. Windows `tar` archives a link
+as a link even when told to follow it, so every unpacked link whose target is
+an absolute remote path is fetched in a further round and its content put where
+the link was (a few rounds, for links to links); a target absent on the remote
+is dropped, as the link dangled there too. Absent paths are normal (most
+roots have no project config); every other complaint the remote `tar` prints is
+passed through on stderr.
+
+Config is **replaced** on each collect, so a file removed on the remote stops
+being catalogued as installed; it is unpacked beside the mirror and swapped in
+only once the copy succeeded, so a failed collect leaves the previous config
+rather than none. Transcripts are **added to**, never pruned — the store keeps
+history the remote has rotated away, as it does locally.
+
+Transcripts are also the bulk (gigabytes on a busy machine), so after the first
+collect only files **changed since the previous transfer started** are sent
+(`tar --newer-mtime`, the one filter GNU `tar` and bsdtar share; config stays a
+full copy, being small and replaced anyway). The cutoff is that start, not its
+end, and not the newest mtime in the mirror: a transcript appended to *while* it
+was being read reached the mirror cut short, and only its mtime — later than the
+start — guarantees it is sent again. The start is this machine's clock and the
+mtimes the remote's, so the cutoff reaches back an hour of slack for clocks that
+disagree; re-sending a few files is harmless, missing one is not. `--full`
+copies everything again.
+
+The mirror is raw input — transcripts and config, as sensitive as `~/.claude`
+itself — so it lives in the owner-only state directory beside the store, never
+in a working tree (`.claude/rules/session-data-privacy.md`).
+
+A mirror store records its mirror in `meta`, so the automatic refresh (below)
+re-reads the **mirror**, never this machine's `~/.claude`; a refresh therefore
+cannot see past the last collect, and the freshness header says when that was.
+
 ## Views — read the store
 
 ```
@@ -68,8 +137,9 @@ A stale store the user cannot notice was a real failure mode, so a read command
 **runs the incremental `analyze` stage first by default** — the same composition
 `optimize` always had (`architecture.md`). With `ingested_files` skipping
 unchanged transcripts (`storage.md`), an up-to-date store costs one stat per
-transcript. The refresh reuses the roots recorded in `meta` (`projects_dir`),
-and a missing db is simply created — "absent db" is an error only for `sql`.
+transcript. The refresh reuses the roots recorded in `meta` (`projects_dir`, or
+`mirror_dir` for a machine mirrored by `collect`), and a missing db is simply
+created — "absent db" is an error only for `sql`.
 `--frozen` suppresses the refresh and reads the store as-is.
 
 Every read prints a **one-line freshness header on stderr** (stdout stays clean

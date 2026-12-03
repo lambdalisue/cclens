@@ -13,6 +13,7 @@ use crate::adapter::config::{
     read_mcp_server_surfaces, read_project_surfaces, read_rule_surfaces, read_skill_surfaces,
 };
 use crate::adapter::history::config_changes;
+use crate::adapter::mirror;
 use crate::adapter::prompt_cache::extract_prompt_cache;
 use crate::adapter::request_shape::extract_tool_context;
 use crate::adapter::transcript::{
@@ -73,6 +74,10 @@ mod cache_view;
 pub struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// Use the store of a machine mirrored with `cclens collect` (its
+    /// `--name`, the ssh host by default) instead of this machine's.
+    #[arg(long, global = true)]
+    machine: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -91,6 +96,22 @@ enum Command {
         /// Store path (default: $XDG_STATE_HOME/cclens/cclens.db).
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+    /// Copy another machine's transcripts and config over ssh into a local
+    /// mirror and analyze it; read it afterwards with `--machine <name>`.
+    Collect {
+        /// The ssh host to copy from (an alias from ~/.ssh/config works).
+        host: String,
+        /// Machine name for the mirror and `--machine` (default: the host).
+        #[arg(long)]
+        name: Option<String>,
+        /// Output format: table | json (the run's counters).
+        #[arg(long)]
+        format: Option<String>,
+        /// Copy every transcript again, not only those changed since the
+        /// previous collect.
+        #[arg(long)]
+        full: bool,
     },
     /// How often each skill ran and what it cost — per skill, or over time
     /// with --by.
@@ -329,12 +350,35 @@ enum Command {
 }
 
 pub fn run() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    let machine = cli.machine.as_deref();
+    match cli.command {
+        Command::Collect {
+            host,
+            name,
+            format,
+            full,
+        } => {
+            anyhow::ensure!(
+                machine.is_none(),
+                "collect names its machine with --name, not --machine"
+            );
+            collect(
+                &host,
+                name.as_deref(),
+                full,
+                parse_format(format.as_deref())?,
+            )
+        }
         Command::Analyze {
             projects,
             format,
             db,
-        } => analyze(projects, parse_format(format.as_deref())?, &resolve_db(db)?),
+        } => analyze(
+            projects,
+            parse_format(format.as_deref())?,
+            &resolve_db(db, machine)?,
+        ),
         Command::Usage {
             by,
             format,
@@ -344,7 +388,7 @@ pub fn run() -> Result<()> {
             by.as_deref(),
             parse_format(format.as_deref())?,
             frozen,
-            &resolve_db(db)?,
+            &resolve_db(db, machine)?,
         ),
         Command::Inventory {
             scope,
@@ -355,7 +399,7 @@ pub fn run() -> Result<()> {
             &parse_scope(scope.as_deref())?,
             parse_format(format.as_deref())?,
             frozen,
-            &resolve_db(db)?,
+            &resolve_db(db, machine)?,
         ),
         Command::Waste {
             scope,
@@ -366,7 +410,7 @@ pub fn run() -> Result<()> {
             &parse_scope(scope.as_deref())?,
             parse_format(format.as_deref())?,
             frozen,
-            &resolve_db(db)?,
+            &resolve_db(db, machine)?,
         ),
         Command::Rules {
             scope,
@@ -377,14 +421,18 @@ pub fn run() -> Result<()> {
             &parse_scope(scope.as_deref())?,
             parse_format(format.as_deref())?,
             frozen,
-            &resolve_db(db)?,
+            &resolve_db(db, machine)?,
         ),
-        Command::Overhead { format, frozen, db } => {
-            overhead(parse_format(format.as_deref())?, frozen, &resolve_db(db)?)
-        }
-        Command::Prompts { format, frozen, db } => {
-            prompts(parse_format(format.as_deref())?, frozen, &resolve_db(db)?)
-        }
+        Command::Overhead { format, frozen, db } => overhead(
+            parse_format(format.as_deref())?,
+            frozen,
+            &resolve_db(db, machine)?,
+        ),
+        Command::Prompts { format, frozen, db } => prompts(
+            parse_format(format.as_deref())?,
+            frozen,
+            &resolve_db(db, machine)?,
+        ),
         Command::Failures {
             scope,
             format,
@@ -394,7 +442,7 @@ pub fn run() -> Result<()> {
             &parse_scope(scope.as_deref())?,
             parse_format(format.as_deref())?,
             frozen,
-            &resolve_db(db)?,
+            &resolve_db(db, machine)?,
         ),
         Command::Hooks {
             scope,
@@ -405,7 +453,7 @@ pub fn run() -> Result<()> {
             &parse_scope(scope.as_deref())?,
             parse_format(format.as_deref())?,
             frozen,
-            &resolve_db(db)?,
+            &resolve_db(db, machine)?,
         ),
         Command::Cache {
             by,
@@ -416,11 +464,13 @@ pub fn run() -> Result<()> {
             by.as_deref(),
             parse_format(format.as_deref())?,
             frozen,
-            &resolve_db(db)?,
+            &resolve_db(db, machine)?,
         ),
-        Command::Stuck { format, frozen, db } => {
-            stuck(parse_format(format.as_deref())?, frozen, &resolve_db(db)?)
-        }
+        Command::Stuck { format, frozen, db } => stuck(
+            parse_format(format.as_deref())?,
+            frozen,
+            &resolve_db(db, machine)?,
+        ),
         Command::Effect {
             kind,
             window,
@@ -432,7 +482,7 @@ pub fn run() -> Result<()> {
             window,
             parse_format(format.as_deref())?,
             frozen,
-            &resolve_db(db)?,
+            &resolve_db(db, machine)?,
         ),
         Command::Doctor {
             scope,
@@ -443,12 +493,12 @@ pub fn run() -> Result<()> {
             &parse_scope(scope.as_deref())?,
             parse_format(format.as_deref())?,
             frozen,
-            &resolve_db(db)?,
+            &resolve_db(db, machine)?,
         ),
         Command::Sql { query, format, db } => sql(
             query.as_deref(),
             parse_format(format.as_deref())?,
-            &resolve_db(db)?,
+            &resolve_db(db, machine)?,
         ),
         Command::Optimize {
             projects,
@@ -458,7 +508,7 @@ pub fn run() -> Result<()> {
             print,
         } => optimize(
             projects,
-            &resolve_db(db)?,
+            &resolve_db(db, machine)?,
             &parse_scope(scope.as_deref())?,
             frozen,
             print,
@@ -492,7 +542,9 @@ fn optimize(
     print: bool,
 ) -> Result<()> {
     if !frozen {
-        let stats = run_analyze(projects, db)?;
+        let inputs = Inputs::for_analyze(projects, db)?;
+        let stats = run_analyze(&inputs, db)?;
+        eprint_mirror_age(&inputs);
         eprintln!(
             "{}",
             Style::stderr().dim(&format!(
@@ -2723,7 +2775,7 @@ fn warn_torn(path: &Path) {
 }
 
 fn analyze(projects: Option<PathBuf>, format: Format, db: &Path) -> Result<()> {
-    let stats = run_analyze(projects, db)?;
+    let stats = run_analyze(&Inputs::for_analyze(projects, db)?, db)?;
     let store = Store::open(db).context("open store")?;
     let (sub_tokens, sub_agents) = store.subagent_totals()?;
     if format == Format::Json {
@@ -2753,8 +2805,8 @@ fn analyze(projects: Option<PathBuf>, format: Format, db: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
-    let projects = projects.map(Ok).unwrap_or_else(default_projects_dir)?;
+fn run_analyze(inputs: &Inputs, db: &Path) -> Result<AnalyzeStats> {
+    let projects = &inputs.projects;
     let mut store = Store::open(db).context("open store")?;
 
     // Rows produced by older analysis semantics are rebuilt once: the
@@ -2766,7 +2818,7 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
     let mut skipped = 0;
     let mut spans_total = 0;
     let mut denials = 0;
-    for transcript in main_transcripts(&projects)? {
+    for transcript in main_transcripts(projects)? {
         let path_str = transcript.display().to_string();
         // Incremental skip: an unchanged (mtime, size) was already ingested.
         // The stat is taken before the read so a file that grows concurrently
@@ -2906,16 +2958,18 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
     }
 
     // Catalog the installed config — global scope plus every known project root
-    // that still exists on disk — so usage joins against what is installed.
-    let config_dir = claude_home()?;
-    let mut surfaces = read_global_surfaces()?;
+    // that still exists on disk (in the mirror, for a mirrored machine) — so
+    // usage joins against what is installed.
+    let config_dir = &inputs.config_dir;
+    let mut surfaces = read_global_surfaces(inputs);
     for (root, project) in store.session_roots()? {
-        if Path::new(&root).is_dir() {
+        let dir = inputs.root_dir(&root);
+        if dir.is_dir() {
             surfaces.extend(read_project_surfaces(
-                Path::new(&root),
+                &dir,
                 &project,
-                home_dir().map(Path::new),
-                Some(&config_dir),
+                inputs.home.as_deref(),
+                Some(config_dir),
             ));
         }
     }
@@ -2927,6 +2981,10 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
     store.set_meta("analyzed_at", &chrono::Utc::now().to_rfc3339())?;
     store.set_meta("projects_dir", &projects.display().to_string())?;
     store.set_meta("config_dir", &config_dir.display().to_string())?;
+    if let Some((dir, remote_home)) = &inputs.mirror {
+        store.set_meta("mirror_dir", &dir.display().to_string())?;
+        store.set_meta("mirror_home", remote_home)?;
+    }
 
     Ok(AnalyzeStats {
         sessions,
@@ -2946,14 +3004,9 @@ fn open_for_read(db: &Path, frozen: bool) -> Result<Store> {
     if !frozen {
         // Re-analyze against the roots the store was built from (recorded in
         // meta); a fresh db falls back to the defaults.
-        let projects = match db.exists() {
-            true => Store::open(db)
-                .context("open store")?
-                .meta("projects_dir")?
-                .map(PathBuf::from),
-            false => None,
-        };
-        let stats = run_analyze(projects, db)?;
+        let inputs = Inputs::recorded(db)?;
+        let stats = run_analyze(&inputs, db)?;
+        eprint_mirror_age(&inputs);
         eprintln!(
             "{}",
             Style::stderr().dim(&format!(
@@ -3517,8 +3570,8 @@ fn usage_by_time(store: &Store, bucket: Bucket, format: Format) -> Result<()> {
 }
 
 /// Read all installed config (global scope) into one surface list.
-fn read_global_surfaces() -> Result<Vec<Surface>> {
-    let config_dir = claude_home()?;
+fn read_global_surfaces(inputs: &Inputs) -> Vec<Surface> {
+    let config_dir = &inputs.config_dir;
     let scope = Scope::Global;
     let mut surfaces = read_skill_surfaces(&config_dir.join("skills"), &scope);
     surfaces.extend(read_rule_surfaces(&config_dir.join("rules"), &scope));
@@ -3534,9 +3587,9 @@ fn read_global_surfaces() -> Result<Vec<Surface>> {
     surfaces.extend(read_claude_md_surfaces(
         &[(&config_dir.join("CLAUDE.md"), "global")],
         &scope,
-        home_dir().map(Path::new),
+        inputs.home.as_deref(),
     ));
-    Ok(surfaces)
+    surfaces
 }
 
 /// Join the catalogued surfaces against usage: each installed surface with its
@@ -4136,6 +4189,429 @@ fn normalize_project(slug: &str) -> String {
     }
 }
 
+/// What `collect` records beside a mirror: where it came from, and when.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MachineRecord {
+    host: String,
+    remote_home: String,
+    /// RFC3339 UTC.
+    collected_at: String,
+    /// When the last transcript transfer started, by this machine's clock
+    /// (RFC3339 UTC): the next one asks only for files changed since. Absent
+    /// in a record that predates incremental transfer, which means "full".
+    #[serde(default)]
+    transcripts_started_at: Option<String>,
+}
+
+const MACHINE_RECORD: &str = "machine.json";
+
+fn read_machine_record(dir: &Path) -> Option<MachineRecord> {
+    let text = fs::read_to_string(dir.join(MACHINE_RECORD)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Mirror `host` into the machine's state dir and analyze the mirror
+/// (`docs/specs/cli.md` `collect`). Transcripts are unpacked in place, since
+/// they are only ever added to; config is unpacked beside the mirror and
+/// swapped in once the copy succeeded, so a failed collect leaves the previous
+/// config rather than none.
+fn collect(host: &str, name: Option<&str>, full: bool, format: Format) -> Result<()> {
+    let name = name.unwrap_or(host);
+    let dir = machine_dir(&live_state_dir()?, name)?;
+    crate::store::create_private_dir_all(&dir)
+        .with_context(|| format!("create {}", dir.display()))?;
+    let remote_home = probe_remote_home(host)?;
+    eprintln!("collect: {host} (home {remote_home}) -> {}", dir.display());
+
+    let home = mirror::home(&dir);
+    // Transcripts are only appended to, so a later collect asks for what
+    // changed since the previous transfer started (`cli.md` `collect`).
+    let previous_start = (!full)
+        .then(|| read_machine_record(&dir))
+        .flatten()
+        .and_then(|record| record.transcripts_started_at)
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+        .map(|at| at.timestamp());
+    let newer = mirror::newer_than(previous_start);
+    let transcripts_started_at = chrono::Utc::now().to_rfc3339();
+    match &newer {
+        Some(_) => eprintln!("collect: copying transcripts changed since the last collect …"),
+        None => eprintln!("collect: copying all transcripts …"),
+    }
+    pull_with(
+        host,
+        newer.as_deref(),
+        &[mirror::TRANSCRIPTS.to_string()],
+        &home,
+    )?;
+
+    let staging = dir.join(".incoming");
+    reset_dir(&staging)?;
+    let config: Vec<String> = mirror::HOME_CONFIG.iter().map(|p| p.to_string()).collect();
+    pull(host, &config, &staging)?;
+    follow_remote_links(host, &staging)?;
+    for rel in mirror::HOME_CONFIG {
+        replace(&staging.join(rel), &home.join(rel))?;
+    }
+
+    let record = MachineRecord {
+        host: host.to_string(),
+        remote_home: remote_home.clone(),
+        collected_at: chrono::Utc::now().to_rfc3339(),
+        transcripts_started_at: Some(transcripts_started_at),
+    };
+    fs::write(
+        dir.join(MACHINE_RECORD),
+        serde_json::to_string_pretty(&record)?,
+    )?;
+
+    // The project roots are known only once the transcripts are read.
+    let inputs = Inputs::mirror(&dir, &remote_home);
+    let db = dir.join("cclens.db");
+    run_analyze(&inputs, &db)?;
+    let roots: Vec<String> = Store::open(&db)
+        .context("open store")?
+        .session_roots()?
+        .into_iter()
+        .map(|(root, _)| root)
+        .filter(|root| inputs.root_dir(root) != home)
+        .collect();
+    reset_dir(&staging)?;
+    if !roots.is_empty() {
+        eprintln!(
+            "collect: copying project config of {} root(s) …",
+            roots.len()
+        );
+        let paths: Vec<String> = roots.iter().flat_map(|r| mirror::root_paths(r)).collect();
+        pull(host, &paths, &staging)?;
+        follow_remote_links(host, &staging)?;
+    }
+    replace(&staging, &mirror::roots_dir(&dir))?;
+    let stats = run_analyze(&inputs, &db)?;
+
+    if format == Format::Json {
+        return emit_json(&serde_json::json!({
+            "machine": name,
+            "host": host,
+            "sessions": stats.sessions,
+            "unchanged": stats.skipped,
+            "roots": roots.len(),
+            "surfaces": stats.surface_count,
+            "db": db.display().to_string(),
+        }));
+    }
+    println!(
+        "collected {name}: {} session(s) analyzed ({} unchanged), {} project root(s), \
+         {} surface(s) catalogued -> {}\nread it with `cclens doctor --machine {name}`",
+        stats.sessions,
+        stats.skipped,
+        roots.len(),
+        stats.surface_count,
+        db.display()
+    );
+    Ok(())
+}
+
+/// `ssh` to `host` for a non-interactive command: the host's own
+/// `RemoteCommand` and forced tty would otherwise swallow the call, and a
+/// password prompt would hang it.
+fn ssh(host: &str) -> std::process::Command {
+    let mut command = std::process::Command::new("ssh");
+    command
+        .args([
+            "-T",
+            "-o",
+            "RemoteCommand=none",
+            "-o",
+            "BatchMode=yes",
+            "--",
+        ])
+        .arg(host);
+    command
+}
+
+/// The remote home, whichever shell the ssh server runs.
+fn probe_remote_home(host: &str) -> Result<String> {
+    let output = ssh(host)
+        .arg("echo $HOME %USERPROFILE%")
+        .output()
+        .context("run ssh")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "ssh {host} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    mirror::parse_remote_home(&String::from_utf8_lossy(&output.stdout))
+        .with_context(|| format!("could not tell the home directory of {host}"))
+}
+
+/// Copy `paths` (relative to the remote home, or absolute) from `host` into
+/// `dest` with `tar` on both ends. Absent paths are expected; any other
+/// complaint of the remote `tar` is passed through. An ssh failure or an
+/// archive that does not unpack is an error.
+fn pull(host: &str, paths: &[String], dest: &Path) -> Result<()> {
+    pull_with(host, None, paths, dest)
+}
+
+/// `pull` with one extra option for the remote `tar`.
+fn pull_with(host: &str, option: Option<&str>, paths: &[String], dest: &Path) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    crate::store::create_private_dir_all(dest)
+        .with_context(|| format!("create {}", dest.display()))?;
+    let remote_tar = match option {
+        Some(option) => format!("tar -czhf - {option} -T -"),
+        None => "tar -czhf - -T -".to_string(),
+    };
+    let mut remote = ssh(host)
+        .arg(remote_tar)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run ssh")?;
+    let archive = remote.stdout.take().context("ssh stdout")?;
+    let mut local = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg("-")
+        .arg("-C")
+        .arg(dest)
+        .stdin(Stdio::from(archive))
+        .spawn()
+        .context("run tar")?;
+    // Drained on its own thread: a remote that complains about many absent
+    // paths would otherwise fill the pipe and stall the whole transfer.
+    let mut stderr = remote.stderr.take().context("ssh stderr")?;
+    let complaints = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    {
+        let mut list = remote.stdin.take().context("ssh stdin")?;
+        list.write_all(format!("{}\n", paths.join("\n")).as_bytes())
+            .context("send the path list")?;
+    }
+    let remote_status = remote.wait().context("wait for ssh")?;
+    let local_status = local.wait().context("wait for tar")?;
+    let complaints = complaints.join().unwrap_or_default();
+    for line in complaints
+        .lines()
+        .filter(|line| !mirror::is_expected_tar_noise(line))
+    {
+        eprintln!("{host}: {line}");
+    }
+    anyhow::ensure!(
+        remote_status.code() != Some(255),
+        "ssh {host} failed: {}",
+        complaints.trim()
+    );
+    anyhow::ensure!(
+        local_status.success(),
+        "unpacking the archive from {host} failed ({remote_status} on the remote)"
+    );
+    Ok(())
+}
+
+/// How many rounds of links-to-links `follow_remote_links` resolves.
+const MAX_LINK_ROUNDS: usize = 5;
+
+/// Windows `tar` archives a symlink as a link even under `-h`, so what it
+/// unpacks holds links into the remote's file system, which resolve to nothing
+/// here. Fetch each target and put its content where the link was. A target
+/// absent on the remote is dropped, as the link dangled there too.
+fn follow_remote_links(host: &str, dir: &Path) -> Result<()> {
+    let fetched = dir.with_file_name(".links");
+    for _ in 0..MAX_LINK_ROUNDS {
+        let links = remote_links(dir);
+        if links.is_empty() {
+            return Ok(());
+        }
+        reset_dir(&fetched)?;
+        let mut targets: Vec<String> = links.iter().map(|(_, target)| target.clone()).collect();
+        targets.sort();
+        targets.dedup();
+        pull(host, &targets, &fetched)?;
+        // Moved rather than copied, so the mtime — a change date's fallback —
+        // survives; only a second link to one target needs a copy.
+        let mut placed: std::collections::HashMap<&str, &Path> = Default::default();
+        for (link, target) in &links {
+            fs::remove_file(link).with_context(|| format!("remove {}", link.display()))?;
+            if let Some(first) = placed.get(target.as_str()) {
+                copy_tree(first, link)?;
+                continue;
+            }
+            let fresh = mirror::unpacked_at(&fetched, target);
+            if fs::symlink_metadata(&fresh).is_ok() {
+                fs::rename(&fresh, link).with_context(|| format!("move to {}", link.display()))?;
+                placed.insert(target, link);
+            }
+        }
+        fs::remove_dir_all(&fetched).with_context(|| format!("remove {}", fetched.display()))?;
+    }
+    anyhow::bail!(
+        "links under {} still point into {host} after {MAX_LINK_ROUNDS} rounds",
+        dir.display()
+    )
+}
+
+/// Every symlink under `dir` whose target is a remote absolute path.
+fn remote_links(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path).unwrap_or_default();
+            if let Some(remote) = mirror::remote_link_target(&target.to_string_lossy()) {
+                found.push((path, remote));
+            }
+        } else if meta.is_dir() {
+            found.extend(remote_links(&path));
+        }
+    }
+    found
+}
+
+/// Copy a file or a directory tree; links inside are copied as links, for the
+/// next round of `follow_remote_links` to resolve.
+fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(from).with_context(|| format!("stat {}", from.display()))?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(from)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, to)
+            .with_context(|| format!("link {}", to.display()))?;
+        #[cfg(not(unix))]
+        anyhow::bail!("cannot recreate the link {} here", to.display());
+    } else if meta.is_dir() {
+        crate::store::create_private_dir_all(to)
+            .with_context(|| format!("create {}", to.display()))?;
+        for entry in fs::read_dir(from)?.flatten() {
+            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    } else {
+        fs::copy(from, to).with_context(|| format!("copy to {}", to.display()))?;
+    }
+    Ok(())
+}
+
+/// Empty `dir`, creating it owner-only.
+fn reset_dir(dir: &Path) -> Result<()> {
+    if dir.exists() {
+        fs::remove_dir_all(dir).with_context(|| format!("remove {}", dir.display()))?;
+    }
+    crate::store::create_private_dir_all(dir).with_context(|| format!("create {}", dir.display()))
+}
+
+/// Put `fresh` where `current` is: the old copy goes whether or not a new one
+/// arrived, since a path absent on the remote is no longer installed there.
+fn replace(fresh: &Path, current: &Path) -> Result<()> {
+    match fs::symlink_metadata(current) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(current),
+        Ok(_) => fs::remove_file(current),
+        Err(_) => Ok(()),
+    }
+    .with_context(|| format!("remove {}", current.display()))?;
+    if fs::symlink_metadata(fresh).is_err() {
+        return Ok(());
+    }
+    if let Some(parent) = current.parent() {
+        crate::store::create_private_dir_all(parent)
+            .with_context(|| format!("create {}", parent.display()))?;
+    }
+    fs::rename(fresh, current)
+        .with_context(|| format!("move {} to {}", fresh.display(), current.display()))
+}
+
+/// Where one analyze run reads its input: this machine's `~/.claude`, or a
+/// machine mirror filled by `collect` (`docs/specs/cli.md`).
+struct Inputs {
+    projects: PathBuf,
+    config_dir: PathBuf,
+    home: Option<PathBuf>,
+    /// The mirror directory and the remote home, when the input is a mirror.
+    mirror: Option<(PathBuf, String)>,
+}
+
+impl Inputs {
+    fn local(projects: Option<PathBuf>) -> Result<Self> {
+        Ok(Self {
+            projects: projects.map(Ok).unwrap_or_else(default_projects_dir)?,
+            config_dir: claude_home()?,
+            home: home_dir().map(PathBuf::from),
+            mirror: None,
+        })
+    }
+
+    fn mirror(dir: &Path, remote_home: &str) -> Self {
+        Self {
+            projects: mirror::projects_dir(dir),
+            config_dir: mirror::config_dir(dir),
+            home: Some(mirror::home(dir)),
+            mirror: Some((dir.to_path_buf(), remote_home.to_string())),
+        }
+    }
+
+    /// Where a session root's project config is read. A mirror's roots are
+    /// remote paths, so they are only ever looked up inside the mirror.
+    fn root_dir(&self, root: &str) -> PathBuf {
+        match &self.mirror {
+            Some((dir, remote_home)) => mirror::root_dir(dir, remote_home, root),
+            None => PathBuf::from(root),
+        }
+    }
+
+    /// The input a store was built from, for a refresh: its mirror when it
+    /// records one, otherwise the recorded transcript root.
+    fn recorded(db: &Path) -> Result<Self> {
+        if !db.exists() {
+            return Self::local(None);
+        }
+        let store = Store::open(db).context("open store")?;
+        if let (Some(dir), Some(remote_home)) =
+            (store.meta("mirror_dir")?, store.meta("mirror_home")?)
+        {
+            return Ok(Self::mirror(Path::new(&dir), &remote_home));
+        }
+        Self::local(store.meta("projects_dir")?.map(PathBuf::from))
+    }
+
+    /// The input for an explicit `analyze` / `optimize`: `--projects` or the
+    /// default — except into a mirror's store, which only its mirror may fill.
+    fn for_analyze(projects: Option<PathBuf>, db: &Path) -> Result<Self> {
+        let recorded = Self::recorded(db)?;
+        if recorded.mirror.is_none() {
+            return Self::local(projects);
+        }
+        anyhow::ensure!(
+            projects.is_none(),
+            "{} is a machine mirror's store; it is filled from its mirror, not --projects",
+            db.display()
+        );
+        Ok(recorded)
+    }
+}
+
+/// Say how old a mirror is: a refresh re-reads the mirror, so it cannot see
+/// past the last `collect`, and "refreshed just now" alone would imply it did.
+fn eprint_mirror_age(inputs: &Inputs) {
+    let Some((dir, _)) = &inputs.mirror else {
+        return;
+    };
+    let line = match read_machine_record(dir) {
+        Some(record) => format!(
+            "mirror: collected from `{}` at {} — `cclens collect {}` to update",
+            record.host, record.collected_at, record.host
+        ),
+        None => format!("mirror: {} has no collect record", dir.display()),
+    };
+    eprintln!("{}", Style::stderr().dim(&line));
+}
+
 fn default_projects_dir() -> Result<PathBuf> {
     Ok(claude_home()?.join("projects"))
 }
@@ -4196,12 +4672,23 @@ fn claude_home() -> Result<PathBuf> {
 /// resolution is testable.
 fn store_path(
     db: Option<PathBuf>,
+    machine: Option<&str>,
     state_home: Option<&Path>,
     home: Option<&Path>,
 ) -> Result<PathBuf> {
     if let Some(db) = db {
         return Ok(db);
     }
+    let base = state_dir(state_home, home)?;
+    Ok(match machine {
+        Some(name) => machine_dir(&base, name)?.join("cclens.db"),
+        None => base.join("cclens.db"),
+    })
+}
+
+/// `${XDG_STATE_HOME:-~/.local/state}/cclens`, where the store and the machine
+/// mirrors live.
+fn state_dir(state_home: Option<&Path>, home: Option<&Path>) -> Result<PathBuf> {
     // Both roots must be absolute, for the same reason: honoring a relative one
     // would reintroduce the cwd-relative store this default exists to avoid.
     // (For `XDG_STATE_HOME` the XDG spec says as much — a non-absolute value is
@@ -4214,13 +4701,54 @@ fn store_path(
             .join(".local")
             .join("state"),
     };
-    Ok(base.join("cclens").join("cclens.db"))
+    Ok(base.join("cclens"))
 }
 
-/// `store_path` against the live environment.
-fn resolve_db(db: Option<PathBuf>) -> Result<PathBuf> {
+/// A machine's mirror directory under the state dir (`cli.md` `--machine`).
+fn machine_dir(state: &Path, name: &str) -> Result<PathBuf> {
+    validate_machine(name)?;
+    Ok(state.join("machines").join(name))
+}
+
+/// A machine name is one path component, so it can never climb out of
+/// `machines/` or hide there as a dotfile.
+fn validate_machine(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    anyhow::ensure!(
+        valid,
+        "machine name {name:?} must be letters, digits, '.', '_' or '-', not starting with '.'"
+    );
+    Ok(())
+}
+
+/// The state dir against the live environment.
+fn live_state_dir() -> Result<PathBuf> {
     let state_home = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
-    store_path(db, state_home.as_deref(), home_dir().map(Path::new))
+    state_dir(state_home.as_deref(), home_dir().map(Path::new))
+}
+
+/// `store_path` against the live environment. A `--machine` that was never
+/// collected is an error: reading it would create an empty store and fill it
+/// from this machine's own `~/.claude`.
+fn resolve_db(db: Option<PathBuf>, machine: Option<&str>) -> Result<PathBuf> {
+    if let (None, Some(name)) = (&db, machine) {
+        let dir = machine_dir(&live_state_dir()?, name)?;
+        anyhow::ensure!(
+            read_machine_record(&dir).is_some(),
+            "no mirror for machine '{name}' — run `cclens collect <ssh-host> --name {name}` first"
+        );
+    }
+    let state_home = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
+    store_path(
+        db,
+        machine,
+        state_home.as_deref(),
+        home_dir().map(Path::new),
+    )
 }
 
 /// Column alignment for the table renderer.
@@ -4728,11 +5256,11 @@ mod tests {
     #[test]
     fn store_path_defaults_under_the_user_state_dir() {
         assert_eq!(
-            store_path(None, Some(Path::new("/tmp/example/state")), None).unwrap(),
+            store_path(None, None, Some(Path::new("/tmp/example/state")), None).unwrap(),
             PathBuf::from("/tmp/example/state/cclens/cclens.db")
         );
         assert_eq!(
-            store_path(None, None, Some(Path::new("/tmp/example/home"))).unwrap(),
+            store_path(None, None, None, Some(Path::new("/tmp/example/home"))).unwrap(),
             PathBuf::from("/tmp/example/home/.local/state/cclens/cclens.db")
         );
     }
@@ -4744,6 +5272,7 @@ mod tests {
         assert_eq!(
             store_path(
                 None,
+                None,
                 Some(Path::new("relative/state")),
                 Some(Path::new("/tmp/example/home"))
             )
@@ -4754,14 +5283,14 @@ mod tests {
 
     #[test]
     fn store_path_without_a_home_is_an_error() {
-        assert!(store_path(None, None, None).is_err());
+        assert!(store_path(None, None, None, None).is_err());
     }
 
     #[test]
     fn store_path_refuses_a_relative_home() {
         // The fallback root is held to the same bar as XDG_STATE_HOME: a
         // relative one would put the store back under the current directory.
-        assert!(store_path(None, None, Some(Path::new("relative/home"))).is_err());
+        assert!(store_path(None, None, None, Some(Path::new("relative/home"))).is_err());
     }
 
     #[test]
@@ -4770,11 +5299,153 @@ mod tests {
         assert_eq!(
             store_path(
                 Some(PathBuf::from("./cclens.db")),
+                None,
                 Some(Path::new("/tmp/example/state")),
                 Some(Path::new("/tmp/example/home"))
             )
             .unwrap(),
             PathBuf::from("./cclens.db")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_links_finds_links_into_the_remote_but_not_relative_ones() {
+        let tmp = TempDir::new("remote-links");
+        fs::create_dir_all(tmp.0.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(
+            "//?/C:/Users/me/.dotfiles/CLAUDE.md",
+            tmp.0.join(".claude/CLAUDE.md"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("CLAUDE.md", tmp.0.join(".claude/AGENTS.md")).unwrap();
+        let found = remote_links(&tmp.0);
+        assert_eq!(
+            found,
+            vec![(
+                tmp.0.join(".claude/CLAUDE.md"),
+                "C:\\Users\\me\\.dotfiles\\CLAUDE.md".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn store_path_for_a_machine_is_inside_its_mirror() {
+        assert_eq!(
+            store_path(
+                None,
+                Some("box"),
+                Some(Path::new("/tmp/example/state")),
+                None
+            )
+            .unwrap(),
+            PathBuf::from("/tmp/example/state/cclens/machines/box/cclens.db")
+        );
+    }
+
+    #[test]
+    fn an_explicit_db_wins_over_a_machine() {
+        assert_eq!(
+            store_path(
+                Some(PathBuf::from("./cclens.db")),
+                Some("box"),
+                Some(Path::new("/tmp/example/state")),
+                None
+            )
+            .unwrap(),
+            PathBuf::from("./cclens.db")
+        );
+    }
+
+    #[test]
+    fn a_machine_name_cannot_leave_the_machines_dir() {
+        for name in ["", "..", ".hidden", "a/b", "a\\b", "a b"] {
+            assert!(
+                validate_machine(name).is_err(),
+                "{name:?} should be refused"
+            );
+        }
+        assert!(validate_machine("trick-star_2.local").is_ok());
+    }
+
+    /// A directory in the temp dir that no other test uses, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let mut path = std::env::temp_dir();
+            path.push(format!("cclens-test-{}-{tag}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_mirror_reads_a_roots_config_from_the_mirror_never_from_this_machine() {
+        let tmp = TempDir::new("mirror-root");
+        // The remote root also exists here, with a different checkout's rule.
+        let local_root = tmp.0.join("app");
+        fs::create_dir_all(local_root.join(".claude/rules")).unwrap();
+        fs::write(local_root.join(".claude/rules/local-only.md"), "# local").unwrap();
+
+        let mirror = tmp.0.join("mirror");
+        let root = local_root.display().to_string();
+        let mirrored = crate::adapter::mirror::root_dir(&mirror, "/nonexistent/home", &root);
+        fs::create_dir_all(mirrored.join(".claude/rules")).unwrap();
+        fs::write(mirrored.join(".claude/rules/remote-only.md"), "# remote").unwrap();
+        let slug_dir = crate::adapter::mirror::projects_dir(&mirror).join("-example-app");
+        fs::create_dir_all(&slug_dir).unwrap();
+        fs::write(
+            slug_dir.join("00000000-0000-0000-0000-000000000001.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "cwd": root,
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "message": {"role": "user", "content": "hello"}
+                })
+            ),
+        )
+        .unwrap();
+
+        let inputs = Inputs::mirror(&mirror, "/nonexistent/home");
+        let db = tmp.0.join("cclens.db");
+        run_analyze(&inputs, &db).unwrap();
+
+        let ids: Vec<String> = Store::open(&db)
+            .unwrap()
+            .effective_catalog()
+            .unwrap()
+            .into_iter()
+            .filter(|s| s.kind == "rule")
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ids, vec!["remote-only".to_string()]);
+    }
+
+    #[test]
+    fn a_mirror_store_remembers_its_mirror() {
+        let tmp = TempDir::new("mirror-meta");
+        let mirror = tmp.0.join("mirror");
+        fs::create_dir_all(crate::adapter::mirror::projects_dir(&mirror)).unwrap();
+        let db = tmp.0.join("cclens.db");
+        run_analyze(&Inputs::mirror(&mirror, "/nonexistent/home"), &db).unwrap();
+        let store = Store::open(&db).unwrap();
+        assert_eq!(
+            store.meta("mirror_dir").unwrap().as_deref(),
+            Some(mirror.display().to_string().as_str())
+        );
+        assert_eq!(
+            store.meta("mirror_home").unwrap().as_deref(),
+            Some("/nonexistent/home")
         );
     }
 }

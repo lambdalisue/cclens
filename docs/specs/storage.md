@@ -222,8 +222,11 @@ CREATE TABLE ingested_files (
 );
 
 -- Analyze-run metadata: analyzed_at (RFC3339 UTC), projects_dir, config_dir,
--- analyzer_version. Freshness reporting reads analyzed_at; auto-analyze on read
--- commands re-runs the analysis against the same recorded roots (cli.md);
+-- mirror_dir and mirror_home (only in a machine mirror's store: the mirror,
+-- and the remote home it stands for), analyzer_version. Freshness
+-- reporting reads analyzed_at; auto-analyze on read commands re-runs the
+-- analysis against the same recorded roots (cli.md) — a store with mirror_dir
+-- is refreshed from that mirror and never from the local config;
 -- analyzer_version invalidates the incremental skip (below).
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,

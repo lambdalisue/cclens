@@ -24,6 +24,21 @@ was deleted since its sessions ran simply contributes no project surfaces.
 variable names a non-empty path, because Claude Code relocates the whole tree
 under it (`claude_config_dir` in `config.rs`); an empty value is treated as unset.
 
+A **machine mirror** (`cli.md` `collect`) is read through the same rules with
+three roots swapped (`adapter::mirror`): `~` is the mirror's `home/`, so
+`~/.claude` is `home/.claude` and a `~/` import resolves inside the mirror; and a
+session root — a path on the *remote* — is looked up under the mirror's
+`roots/`, at the root with any drive letter dropped and separators made `/`
+(`C:\src\app` and `/src/app` both land at `roots/src/app`, which is where the
+remote `tar` puts them). The remote home is the exception: it maps to `home/`
+itself, so the global/project dedup below sees one directory, as it does
+locally. A root is never looked up on *this* machine — a macOS remote's
+`/Users/me/app` may well exist here too, holding a different checkout's config.
+What the mirror cannot reproduce is reported by its absence, not guessed: an
+import pointing outside the copied files is skipped like any unreadable import,
+and change dates fall back to the mtime (`tar` keeps it), because the mirror has
+no git history (see Change dates).
+
 A session started in the home directory has `$HOME` as its project root, and
 `$HOME/.claude` is then the global config root itself. Reading it again as that
 project's `<project>/.claude` would catalogue every global skill, rule and agent

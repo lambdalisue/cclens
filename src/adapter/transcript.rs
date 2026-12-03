@@ -1150,6 +1150,26 @@ fn line_denial_kind(line: &str) -> Option<String> {
         .and_then(|raw| raw.denial_kind)
 }
 
+/// A transcript's text, and whether it held bytes that are not UTF-8.
+///
+/// Claude Code appends records as it goes, and a write torn by a crash leaves
+/// a record cut mid-character with the next one glued on. Refusing the file
+/// would drop every other record in it — and, as one error, abort the whole
+/// analyze — so the bad bytes become U+FFFD instead: the torn record then fails
+/// to parse and is skipped like any malformed line, and the flag lets the
+/// caller say so (`docs/specs/session-format.md`).
+pub fn decode_transcript(bytes: Vec<u8>) -> (String, bool) {
+    match String::from_utf8(bytes) {
+        Ok(text) => (text, false),
+        Err(err) => (String::from_utf8_lossy(err.as_bytes()).into_owned(), true),
+    }
+}
+
+/// Read a transcript with `decode_transcript`.
+pub fn read_transcript(path: &Path) -> std::io::Result<(String, bool)> {
+    Ok(decode_transcript(std::fs::read(path)?))
+}
+
 /// The working directory a session started in — the project root. Records carry
 /// a `cwd` field; a session that changes directory mid-way stamps later records
 /// with the child path, so the **first** recorded cwd is the root (it is the
@@ -1299,6 +1319,25 @@ fn extract_command_name(content: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::core::span::extract_spans;
+
+    #[test]
+    fn a_torn_record_spoils_only_its_own_line() {
+        let mut bytes = br#"{"type":"user","cwd":"/tmp/example","text":"#.to_vec();
+        bytes.extend_from_slice(&[0xe4, 0xbd]);
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"cwd\":\"/tmp/next\"}\n");
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"cwd\":\"/tmp/last\"}\n");
+        let (text, torn) = super::decode_transcript(bytes);
+        assert!(torn);
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.lines().nth(1).unwrap().contains("/tmp/last"));
+    }
+
+    #[test]
+    fn a_clean_transcript_is_not_flagged() {
+        let (text, torn) = super::decode_transcript(b"{}\n".to_vec());
+        assert!(!torn);
+        assert_eq!(text, "{}\n");
+    }
 
     #[test]
     fn parses_a_slash_invocation_with_its_assistant_cost() {

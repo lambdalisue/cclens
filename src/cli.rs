@@ -16,10 +16,11 @@ use crate::adapter::history::config_changes;
 use crate::adapter::prompt_cache::extract_prompt_cache;
 use crate::adapter::request_shape::extract_tool_context;
 use crate::adapter::transcript::{
-    HookActivity, count_permission_denials, count_tool_calls, extract_context_loads,
-    extract_hook_activity, extract_prompt_pointers, extract_tool_errors, extract_work_events,
-    parse_session, parse_subagent_sidecar, prompt_tokens, session_cwd, subagent_id_from_file_name,
-    subagent_prompt_id, subagent_sidecar_path, subagents_dir,
+    HookActivity, count_permission_denials, count_tool_calls, decode_transcript,
+    extract_context_loads, extract_hook_activity, extract_prompt_pointers, extract_tool_errors,
+    extract_work_events, parse_session, parse_subagent_sidecar, prompt_tokens, read_transcript,
+    session_cwd, subagent_id_from_file_name, subagent_prompt_id, subagent_sidecar_path,
+    subagents_dir,
 };
 use crate::core::bucket::{Bucket, JST_OFFSET_SECS, bucket_label};
 use crate::core::cache::{DEFAULT_MIN_REUSE, observe_cache};
@@ -2706,6 +2707,20 @@ struct AnalyzeStats {
     denials: usize,
 }
 
+/// Name the transcripts that held bytes that are not UTF-8: their torn records
+/// were skipped, and the counts from them are short by those records.
+fn eprint_torn(torn: &[String]) {
+    for path in torn {
+        eprintln!(
+            "{}",
+            Style::stderr().dim(&format!(
+                "transcript: {path} has bytes that are not UTF-8 (a torn write); \
+                 the records holding them were skipped"
+            ))
+        );
+    }
+}
+
 fn analyze(projects: Option<PathBuf>, format: Format, db: &Path) -> Result<()> {
     let stats = run_analyze(projects, db)?;
     let store = Store::open(db).context("open store")?;
@@ -2750,6 +2765,7 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
     let mut skipped = 0;
     let mut spans_total = 0;
     let mut denials = 0;
+    let mut torn = Vec::new();
     for transcript in main_transcripts(&projects)? {
         let path_str = transcript.display().to_string();
         // Incremental skip: an unchanged (mtime, size) was already ingested.
@@ -2764,8 +2780,13 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
             skipped += 1;
             continue;
         }
-        let text = fs::read_to_string(&transcript)
-            .with_context(|| format!("read {}", transcript.display()))?;
+        let bytes =
+            fs::read(&transcript).with_context(|| format!("read {}", transcript.display()))?;
+        let consumed = bytes.len() as i64;
+        let (text, was_torn) = decode_transcript(bytes);
+        if was_torn {
+            torn.push(transcript.display().to_string());
+        }
         denials += count_permission_denials(&text);
         let records = parse_session(&text);
         let mut spans = extract_spans(&records, DEFAULT_IDLE_GAP_MS);
@@ -2878,7 +2899,7 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
         if let Some((mtime, _)) = fingerprint {
             // Record the size actually consumed, so a tail appended after the
             // read shows a mismatch next run instead of being skipped forever.
-            store.record_ingested_file(&path_str, mtime, text.len() as i64)?;
+            store.record_ingested_file(&path_str, mtime, consumed)?;
         }
         sessions += 1;
         spans_total += spans.len();
@@ -2907,6 +2928,7 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
     store.set_meta("projects_dir", &projects.display().to_string())?;
     store.set_meta("config_dir", &config_dir.display().to_string())?;
 
+    eprint_torn(&torn);
     Ok(AnalyzeStats {
         sessions,
         skipped,
@@ -3079,7 +3101,7 @@ fn subagent_runs(transcript: &Path) -> (Vec<SubagentRun>, Vec<HookActivity>) {
         if path.extension().is_none_or(|ext| ext != "jsonl") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Ok((text, _)) = read_transcript(&path) else {
             continue;
         };
         let sidecar = fs::read_to_string(subagent_sidecar_path(&path))
@@ -3170,7 +3192,7 @@ fn session_context_loads(transcript: &Path, text: &str) -> Vec<ContextLoad> {
             .collect();
         runs.sort();
         for run in runs {
-            if let Ok(run_text) = fs::read_to_string(&run) {
+            if let Ok((run_text, _)) = read_transcript(&run) {
                 loads.extend(own_context_loads(&run_text));
             }
         }

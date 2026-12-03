@@ -39,6 +39,12 @@ two specs most likely to change when Claude Code ships a new release.
   alone, uncontaminated by subagent work.
 
 Each file is JSONL — one JSON object per line, appended over the session's life.
+A write torn by a crash leaves a record cut mid-character with the next one
+glued onto it, so a file is not guaranteed to be UTF-8. The adapter decodes
+bytes that are not UTF-8 as U+FFFD instead of refusing the file
+(`decode_transcript` in `transcript.rs`): the torn line then fails to parse and
+is skipped like any malformed line, the rest of the session is kept, and
+`analyze` names the file on stderr so the shortfall is visible.
 
 ## Records the adapter reads
 

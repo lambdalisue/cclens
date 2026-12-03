@@ -1155,14 +1155,25 @@ fn line_denial_kind(line: &str) -> Option<String> {
 /// Claude Code appends records as it goes, and a write torn by a crash leaves
 /// a record cut mid-character with the next one glued on. Refusing the file
 /// would drop every other record in it — and, as one error, abort the whole
-/// analyze — so the bad bytes become U+FFFD instead: the torn record then fails
-/// to parse and is skipped like any malformed line, and the flag lets the
-/// caller say so (`docs/specs/session-format.md`).
+/// analyze — so a line holding bytes that are not UTF-8 is dropped whole, its
+/// newline kept so later line numbers still match the file. Replacing only the
+/// bad bytes would not do: a byte inside a JSON string leaves valid JSON, and
+/// the record would be counted while the caller reports it skipped
+/// (`docs/specs/session-format.md`). The flag lets the caller say so.
 pub fn decode_transcript(bytes: Vec<u8>) -> (String, bool) {
-    match String::from_utf8(bytes) {
-        Ok(text) => (text, false),
-        Err(err) => (String::from_utf8_lossy(err.as_bytes()).into_owned(), true),
+    let bytes = match String::from_utf8(bytes) {
+        Ok(text) => return (text, false),
+        Err(err) => err.into_bytes(),
+    };
+    let mut text = String::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        match std::str::from_utf8(line) {
+            Ok(clean) => text.push_str(clean),
+            Err(_) if line.ends_with(b"\n") => text.push('\n'),
+            Err(_) => {}
+        }
     }
+    (text, true)
 }
 
 /// Read a transcript with `decode_transcript`.
@@ -1328,8 +1339,30 @@ mod tests {
         bytes.extend_from_slice(b"{\"type\":\"user\",\"cwd\":\"/tmp/last\"}\n");
         let (text, torn) = super::decode_transcript(bytes);
         assert!(torn);
-        assert_eq!(text.lines().count(), 2);
-        assert!(text.lines().nth(1).unwrap().contains("/tmp/last"));
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            ["", r#"{"type":"user","cwd":"/tmp/last"}"#]
+        );
+    }
+
+    #[test]
+    fn a_bad_byte_inside_a_string_drops_the_whole_line() {
+        // Replacing the byte alone would leave valid JSON, and the record would
+        // be counted while the warning says it was skipped.
+        let mut bytes = br#"{"type":"assistant","text":"a"#.to_vec();
+        bytes.push(0xff);
+        bytes.extend_from_slice(b"b\"}\n{\"type\":\"user\"}\n");
+        let (text, torn) = super::decode_transcript(bytes);
+        assert!(torn);
+        assert_eq!(text, "\n{\"type\":\"user\"}\n");
+    }
+
+    #[test]
+    fn a_replacement_character_written_on_purpose_is_kept() {
+        let (text, torn) =
+            super::decode_transcript("{\"text\":\"\u{fffd}\"}\n".as_bytes().to_vec());
+        assert!(!torn);
+        assert_eq!(text, "{\"text\":\"\u{fffd}\"}\n");
     }
 
     #[test]

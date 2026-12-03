@@ -40,11 +40,13 @@ two specs most likely to change when Claude Code ships a new release.
 
 Each file is JSONL — one JSON object per line, appended over the session's life.
 A write torn by a crash leaves a record cut mid-character with the next one
-glued onto it, so a file is not guaranteed to be UTF-8. The adapter decodes
-bytes that are not UTF-8 as U+FFFD instead of refusing the file
-(`decode_transcript` in `transcript.rs`): the torn line then fails to parse and
-is skipped like any malformed line, the rest of the session is kept, and
-`analyze` names the file on stderr so the shortfall is visible.
+glued onto it, so a file is not guaranteed to be UTF-8. The adapter drops each
+line that holds bytes that are not UTF-8 instead of refusing the file
+(`decode_transcript` in `transcript.rs`), keeping its newline so line numbers
+still match. The whole line goes, not just the bad bytes: a byte inside a JSON
+string would otherwise leave a record that parses and is counted. The rest of
+the session is kept, and `analyze` names each such file on stderr as it reads
+it — a subagent transcript too — so the shortfall is visible.
 
 ## Records the adapter reads
 

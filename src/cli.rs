@@ -2707,18 +2707,19 @@ struct AnalyzeStats {
     denials: usize,
 }
 
-/// Name the transcripts that held bytes that are not UTF-8: their torn records
-/// were skipped, and the counts from them are short by those records.
-fn eprint_torn(torn: &[String]) {
-    for path in torn {
-        eprintln!(
-            "{}",
-            Style::stderr().dim(&format!(
-                "transcript: {path} has bytes that are not UTF-8 (a torn write); \
-                 the records holding them were skipped"
-            ))
-        );
-    }
+/// Name a transcript that held bytes that are not UTF-8: the lines holding
+/// them were skipped, and the counts from it are short by those records.
+/// Printed as soon as the file is read, not after the run: an analyze that
+/// fails later has still fingerprinted it, and the next run skips it unread.
+fn warn_torn(path: &Path) {
+    eprintln!(
+        "{}",
+        Style::stderr().dim(&format!(
+            "transcript: {} has bytes that are not UTF-8 (a torn write); \
+             the lines holding them were skipped",
+            path.display()
+        ))
+    );
 }
 
 fn analyze(projects: Option<PathBuf>, format: Format, db: &Path) -> Result<()> {
@@ -2765,7 +2766,6 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
     let mut skipped = 0;
     let mut spans_total = 0;
     let mut denials = 0;
-    let mut torn = Vec::new();
     for transcript in main_transcripts(&projects)? {
         let path_str = transcript.display().to_string();
         // Incremental skip: an unchanged (mtime, size) was already ingested.
@@ -2785,7 +2785,7 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
         let consumed = bytes.len() as i64;
         let (text, was_torn) = decode_transcript(bytes);
         if was_torn {
-            torn.push(transcript.display().to_string());
+            warn_torn(&transcript);
         }
         denials += count_permission_denials(&text);
         let records = parse_session(&text);
@@ -2928,7 +2928,6 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
     store.set_meta("projects_dir", &projects.display().to_string())?;
     store.set_meta("config_dir", &config_dir.display().to_string())?;
 
-    eprint_torn(&torn);
     Ok(AnalyzeStats {
         sessions,
         skipped,
@@ -3101,9 +3100,12 @@ fn subagent_runs(transcript: &Path) -> (Vec<SubagentRun>, Vec<HookActivity>) {
         if path.extension().is_none_or(|ext| ext != "jsonl") {
             continue;
         }
-        let Ok((text, _)) = read_transcript(&path) else {
+        let Ok((text, torn)) = read_transcript(&path) else {
             continue;
         };
+        if torn {
+            warn_torn(&path);
+        }
         let sidecar = fs::read_to_string(subagent_sidecar_path(&path))
             .ok()
             .and_then(|json| parse_subagent_sidecar(&json))
@@ -3192,6 +3194,8 @@ fn session_context_loads(transcript: &Path, text: &str) -> Vec<ContextLoad> {
             .collect();
         runs.sort();
         for run in runs {
+            // Not warned here: `subagent_runs` reads the same files and names
+            // a torn one.
             if let Ok((run_text, _)) = read_transcript(&run) {
                 loads.extend(own_context_loads(&run_text));
             }

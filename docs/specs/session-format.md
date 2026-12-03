@@ -44,8 +44,9 @@ glued onto it, so a file is not guaranteed to be UTF-8. The adapter drops each
 line that holds bytes that are not UTF-8 instead of refusing the file
 (`decode_transcript` in `transcript.rs`), keeping its newline so line numbers
 still match. The whole line goes, not just the bad bytes: a byte inside a JSON
-string would otherwise leave a record that parses and is counted. The rest of
-the session is kept, and `analyze` names each such file on stderr as it reads
+string would otherwise leave a record that parses and is counted. The record
+glued onto the torn one shares its line and is lost with it; the rest of the
+session is kept, and `analyze` names each such file on stderr as it reads
 it — a subagent transcript too — so the shortfall is visible.
 
 ## Records the adapter reads

@@ -9,10 +9,12 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::adapter::config::{
-    claude_config_dir, read_agent_surfaces, read_claude_md_surfaces, read_hook_surfaces,
-    read_mcp_server_surfaces, read_project_surfaces, read_rule_surfaces, read_skill_surfaces,
+    Reach, claude_config_dir, read_agent_surfaces, read_claude_md_surfaces_reaching,
+    read_hook_surfaces, read_mcp_server_surfaces, read_project_surfaces_reaching,
+    read_rule_surfaces, read_skill_surfaces,
 };
 use crate::adapter::history::config_changes;
+use crate::adapter::path_map::{PathMap, PathRule};
 use crate::adapter::prompt_cache::extract_prompt_cache;
 use crate::adapter::request_shape::extract_tool_context;
 use crate::adapter::transcript::{
@@ -80,10 +82,21 @@ enum Command {
     /// automatically before every report — call it directly only to refresh
     /// without reading anything.
     Analyze {
-        /// Transcript root (default: $CLAUDE_CONFIG_DIR/projects, or
-        /// ~/.claude/projects).
+        /// Transcript root (default: <config dir>/projects).
         #[arg(long)]
         projects: Option<PathBuf>,
+        /// Config root to read, e.g. a copy of another machine's `.claude`
+        /// (default: $CLAUDE_CONFIG_DIR, or ~/.claude). Recorded in the store,
+        /// so later refreshes read it too.
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        /// FROM=TO: read a path the transcripts recorded under FROM (as the
+        /// recording machine spelled it, or ~ for its home) from TO here.
+        /// Repeatable; the longest matching FROM wins. With any rule, a
+        /// recorded path no rule matches is treated as absent. Recorded in the
+        /// store.
+        #[arg(long = "map-path", value_name = "FROM=TO")]
+        map_path: Vec<String>,
         /// Output format: table | json (the run's counters).
         #[arg(long)]
         format: Option<String>,
@@ -331,9 +344,19 @@ pub fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Analyze {
             projects,
+            config_dir,
+            map_path,
             format,
             db,
-        } => analyze(projects, parse_format(format.as_deref())?, &resolve_db(db)?),
+        } => analyze(
+            InputFlags {
+                projects,
+                config_dir,
+                map_path,
+            },
+            parse_format(format.as_deref())?,
+            &resolve_db(db)?,
+        ),
         Command::Usage {
             by,
             format,
@@ -490,8 +513,25 @@ fn optimize(
     frozen: bool,
     print: bool,
 ) -> Result<()> {
+    let inputs = Inputs::resolve(
+        InputFlags {
+            projects,
+            ..InputFlags::default()
+        },
+        db,
+        true,
+    )?;
+    // The session it starts proposes edits to this machine's config; a store
+    // read through `--map-path` rules describes another machine's.
+    if !inputs.map.is_empty() {
+        anyhow::bail!(
+            "{} was analyzed through --map-path rules: its findings are about \
+             another machine's config, which `optimize` cannot edit here",
+            db.display()
+        );
+    }
     if !frozen {
-        let stats = run_analyze(projects, db)?;
+        let stats = run_analyze(&inputs, db)?;
         eprintln!(
             "{}",
             Style::stderr().dim(&format!(
@@ -2706,8 +2746,8 @@ struct AnalyzeStats {
     denials: usize,
 }
 
-fn analyze(projects: Option<PathBuf>, format: Format, db: &Path) -> Result<()> {
-    let stats = run_analyze(projects, db)?;
+fn analyze(flags: InputFlags, format: Format, db: &Path) -> Result<()> {
+    let stats = run_analyze(&Inputs::resolve(flags, db, false)?, db)?;
     let store = Store::open(db).context("open store")?;
     let (sub_tokens, sub_agents) = store.subagent_totals()?;
     if format == Format::Json {
@@ -2737,20 +2777,23 @@ fn analyze(projects: Option<PathBuf>, format: Format, db: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
-    let projects = projects.map(Ok).unwrap_or_else(default_projects_dir)?;
+fn run_analyze(inputs: &Inputs, db: &Path) -> Result<AnalyzeStats> {
+    let projects = &inputs.projects;
     let mut store = Store::open(db).context("open store")?;
 
     // Rows produced by older analysis semantics are rebuilt once: the
     // fingerprint skip below would otherwise pin them forever, because the
-    // transcripts they came from will never change again.
-    let reuse_ingested = store.is_analyzer_current()?;
+    // transcripts they came from will never change again. So are rows whose
+    // load paths went through other `--map-path` rules than these.
+    let map_record = inputs.map_record();
+    let reuse_ingested = store.is_analyzer_current()?
+        && store.meta(PATH_MAP_META)?.unwrap_or_default() == map_record;
 
     let mut sessions = 0;
     let mut skipped = 0;
     let mut spans_total = 0;
     let mut denials = 0;
-    for transcript in main_transcripts(&projects)? {
+    for transcript in main_transcripts(projects)? {
         let path_str = transcript.display().to_string();
         // Incremental skip: an unchanged (mtime, size) was already ingested.
         // The stat is taken before the read so a file that grows concurrently
@@ -2865,7 +2908,7 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
         store.ingest_context_loads(
             &meta.id,
             &meta.source_path,
-            &session_context_loads(&transcript, &text),
+            &session_context_loads(&transcript, &text, &inputs.map),
         )?;
         store.ingest_tool_context(&meta.id, &meta.source_path, &extract_tool_context(&text))?;
         let prompt_cache = extract_prompt_cache(&text);
@@ -2885,16 +2928,20 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
     }
 
     // Catalog the installed config — global scope plus every known project root
-    // that still exists on disk — so usage joins against what is installed.
-    let config_dir = claude_home()?;
-    let mut surfaces = read_global_surfaces()?;
+    // that still exists on disk — so usage joins against what is installed. A
+    // root is recorded as the session saw it; the rules say where it is here.
+    let config_dir = &inputs.config_dir;
+    let reach = Reach::mapped(&inputs.map, config_dir, home_dir().map(Path::new));
+    let mut surfaces = read_global_surfaces(config_dir, &reach);
     for (root, project) in store.session_roots()? {
-        if Path::new(&root).is_dir() {
-            surfaces.extend(read_project_surfaces(
-                Path::new(&root),
+        if let Some(local) = inputs.map.local(&root)
+            && local.is_dir()
+        {
+            surfaces.extend(read_project_surfaces_reaching(
+                &local,
                 &project,
-                home_dir().map(Path::new),
-                Some(&config_dir),
+                &reach,
+                Some(config_dir),
             ));
         }
     }
@@ -2906,6 +2953,8 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
     store.set_meta("analyzed_at", &chrono::Utc::now().to_rfc3339())?;
     store.set_meta("projects_dir", &projects.display().to_string())?;
     store.set_meta("config_dir", &config_dir.display().to_string())?;
+    store.set_meta(CONFIG_DIR_META, &inputs.config_record())?;
+    store.set_meta(PATH_MAP_META, &map_record)?;
 
     Ok(AnalyzeStats {
         sessions,
@@ -2923,16 +2972,9 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
 /// freshness header goes to **stderr** so piped stdout stays clean.
 fn open_for_read(db: &Path, frozen: bool) -> Result<Store> {
     if !frozen {
-        // Re-analyze against the roots the store was built from (recorded in
-        // meta); a fresh db falls back to the defaults.
-        let projects = match db.exists() {
-            true => Store::open(db)
-                .context("open store")?
-                .meta("projects_dir")?
-                .map(PathBuf::from),
-            false => None,
-        };
-        let stats = run_analyze(projects, db)?;
+        // Re-analyze the inputs the store was built from (recorded in meta);
+        // a fresh db falls back to the defaults.
+        let stats = run_analyze(&Inputs::resolve(InputFlags::default(), db, true)?, db)?;
         eprintln!(
             "{}",
             Style::stderr().dim(&format!(
@@ -3160,7 +3202,7 @@ fn fold_worktree_path(path: &str, cwd: &str) -> String {
 /// canonicalized like the catalog's, so the join holds even if a
 /// transcript recorded a linked path; a file that no longer exists keeps the
 /// path as recorded.
-fn session_context_loads(transcript: &Path, text: &str) -> Vec<ContextLoad> {
+fn session_context_loads(transcript: &Path, text: &str, map: &PathMap) -> Vec<ContextLoad> {
     let mut loads = own_context_loads(text);
     if let Ok(entries) = fs::read_dir(subagents_dir(transcript)) {
         let mut runs: Vec<PathBuf> = entries
@@ -3176,9 +3218,14 @@ fn session_context_loads(transcript: &Path, text: &str) -> Vec<ContextLoad> {
         }
     }
     for load in &mut loads {
-        if let Some(resolved) = canonical_path(&load.path) {
-            load.path = resolved;
-        }
+        // Recorded where it was loaded; mapped to where it is here before the
+        // join, as the catalog is. A path no rule matches keeps its recorded
+        // spelling, which joins nothing — and is never looked up here.
+        let Some(local) = map.local(&load.path) else {
+            continue;
+        };
+        let local = local.display().to_string();
+        load.path = canonical_path(&local).unwrap_or(local);
     }
     loads
 }
@@ -3491,8 +3538,7 @@ fn usage_by_time(store: &Store, bucket: Bucket, format: Format) -> Result<()> {
 }
 
 /// Read all installed config (global scope) into one surface list.
-fn read_global_surfaces() -> Result<Vec<Surface>> {
-    let config_dir = claude_home()?;
+fn read_global_surfaces(config_dir: &Path, reach: &Reach) -> Vec<Surface> {
     let scope = Scope::Global;
     let mut surfaces = read_skill_surfaces(&config_dir.join("skills"), &scope);
     surfaces.extend(read_rule_surfaces(&config_dir.join("rules"), &scope));
@@ -3505,12 +3551,12 @@ fn read_global_surfaces() -> Result<Vec<Surface>> {
         &[config_dir.join("settings.json")],
         &scope,
     ));
-    surfaces.extend(read_claude_md_surfaces(
+    surfaces.extend(read_claude_md_surfaces_reaching(
         &[(&config_dir.join("CLAUDE.md"), "global")],
         &scope,
-        home_dir().map(Path::new),
+        reach,
     ));
-    Ok(surfaces)
+    surfaces
 }
 
 /// Join the catalogued surfaces against usage: each installed surface with its
@@ -4110,8 +4156,111 @@ fn normalize_project(slug: &str) -> String {
     }
 }
 
-fn default_projects_dir() -> Result<PathBuf> {
-    Ok(claude_home()?.join("projects"))
+/// Store `meta` keys recording the inputs `analyze` was given, so a refresh
+/// reads the same ones. Empty means the default.
+const CONFIG_DIR_META: &str = "input_config_dir";
+const PATH_MAP_META: &str = "input_path_map";
+
+/// The input flags of `analyze`. What is left unset comes from what the store
+/// recorded, then from the defaults.
+#[derive(Default)]
+struct InputFlags {
+    projects: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+    map_path: Vec<String>,
+}
+
+/// What one analysis reads (`docs/specs/cli.md` `analyze`): the transcripts,
+/// the config root, and the rules that take a path the transcripts recorded to
+/// a file here.
+struct Inputs {
+    projects: PathBuf,
+    config_dir: PathBuf,
+    /// Whether `config_dir` was given rather than taken from the environment.
+    config_given: bool,
+    map: PathMap,
+}
+
+impl Inputs {
+    /// Each input from its flag, else from the store's record of the last
+    /// analysis, else the default. A store once analyzed from a copy keeps
+    /// being refreshed from that copy — never from this machine's own
+    /// `~/.claude` — until other inputs are given. `refresh` also reuses the
+    /// recorded transcript root, as a refresh always has.
+    fn resolve(flags: InputFlags, db: &Path, refresh: bool) -> Result<Self> {
+        let store = match db.exists() {
+            true => Some(Store::open(db).context("open store")?),
+            false => None,
+        };
+        let recorded = |key: &str| -> Result<Option<String>> {
+            Ok(match &store {
+                Some(store) => store.meta(key)?.filter(|value| !value.is_empty()),
+                None => None,
+            })
+        };
+        let recorded_config = recorded(CONFIG_DIR_META)?.map(PathBuf::from);
+        let recorded_map: Vec<String> = match recorded(PATH_MAP_META)? {
+            Some(json) => serde_json::from_str(&json)
+                .with_context(|| format!("read the --map-path rules {} recorded", db.display()))?,
+            None => Vec::new(),
+        };
+        let pinned = recorded_config.is_some() || !recorded_map.is_empty();
+
+        let given_config = match flags.config_dir {
+            Some(dir) => Some(
+                fs::canonicalize(&dir)
+                    .ok()
+                    .filter(|dir| dir.is_dir())
+                    .with_context(|| {
+                        format!("--config-dir {} is not a directory", dir.display())
+                    })?,
+            ),
+            None => None,
+        };
+        let fresh_config = given_config.is_some();
+        let config = given_config.or(recorded_config);
+        let config_given = config.is_some();
+        let config_dir = match config {
+            Some(dir) => dir,
+            None => claude_home()?,
+        };
+        let specs = match flags.map_path.is_empty() {
+            true => recorded_map,
+            false => flags.map_path,
+        };
+        let rules = specs
+            .iter()
+            .map(|spec| PathRule::parse(spec).map_err(anyhow::Error::msg))
+            .collect::<Result<Vec<_>>>()?;
+        let projects = match flags.projects {
+            Some(projects) => projects,
+            None => match (refresh || pinned) && !fresh_config {
+                true => recorded("projects_dir")?.map(PathBuf::from),
+                false => None,
+            }
+            .unwrap_or_else(|| config_dir.join("projects")),
+        };
+        Ok(Self {
+            projects,
+            config_dir,
+            config_given,
+            map: PathMap::new(rules),
+        })
+    }
+
+    fn config_record(&self) -> String {
+        match self.config_given {
+            true => self.config_dir.display().to_string(),
+            false => String::new(),
+        }
+    }
+
+    fn map_record(&self) -> String {
+        match self.map.is_empty() {
+            true => String::new(),
+            false => serde_json::to_string(self.map.specs()).unwrap_or_default(),
+        }
+    }
 }
 
 /// The user's home directory, resolved once per run.
@@ -4750,5 +4899,133 @@ mod tests {
             .unwrap(),
             PathBuf::from("./cclens.db")
         );
+    }
+
+    /// A scratch directory, removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "cclens-test-{}-{tag}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(fs::canonicalize(path).unwrap())
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A transcript of one session run in `cwd` that loaded `loaded`.
+    fn write_session(projects: &Path, slug: &str, id: &str, cwd: &str, loaded: &str) {
+        let dir = projects.join(slug);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(format!("{id}.jsonl")),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "cwd": cwd,
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "message": {"role": "user", "content": "hello"}
+                }),
+                serde_json::json!({
+                    "type": "attachment",
+                    "timestamp": "2026-01-01T00:00:01Z",
+                    "attachment": {"type": "instructions", "files": [
+                        {"path": loaded, "type": "Project"}
+                    ]}
+                })
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_copy_is_read_through_its_rules_and_never_from_this_machine() {
+        let tmp = TempDir::new("map-path");
+        // A copy of another machine: its `.claude`, and its home with one repo.
+        let (config, home) = (tmp.0.join("copy/.claude"), tmp.0.join("copy/home"));
+        let remote_rules = home.join("src/app/.claude/rules");
+        fs::create_dir_all(&remote_rules).unwrap();
+        fs::write(remote_rules.join("remote-only.md"), "# remote").unwrap();
+        // A repo of this machine that one of the copied sessions also names.
+        let local_rules = tmp.0.join("local/app/.claude/rules");
+        fs::create_dir_all(&local_rules).unwrap();
+        fs::write(local_rules.join("local-only.md"), "# local").unwrap();
+        let local_root = tmp.0.join("local/app").display().to_string();
+
+        let projects = config.join("projects");
+        write_session(
+            &projects,
+            "C--Users-Me-src-app",
+            "00000000-0000-0000-0000-000000000001",
+            r"C:\Users\Me\src\app",
+            r"c:\users\me\src\app\.claude\rules\remote-only.md",
+        );
+        write_session(
+            &projects,
+            "-local-app",
+            "00000000-0000-0000-0000-000000000002",
+            &local_root,
+            &format!("{local_root}/.claude/rules/local-only.md"),
+        );
+
+        let db = tmp.0.join("cclens.db");
+        let flags = InputFlags {
+            projects: None,
+            config_dir: Some(config.clone()),
+            map_path: vec![format!(r"C:\Users\Me={}", home.display())],
+        };
+        run_analyze(&Inputs::resolve(flags, &db, false).unwrap(), &db).unwrap();
+
+        let store = Store::open(&db).unwrap();
+        let rules: Vec<String> = store
+            .effective_catalog()
+            .unwrap()
+            .into_iter()
+            .filter(|surface| surface.kind == "rule")
+            .map(|surface| surface.id)
+            .collect();
+        assert_eq!(rules, ["remote-only"], "an unmatched root is not read here");
+        let loads: Vec<(String, u64)> = store
+            .rule_load_stats()
+            .unwrap()
+            .into_iter()
+            .map(|stat| (stat.id, stat.loads))
+            .collect();
+        assert_eq!(loads, [("remote-only".to_string(), 1)]);
+    }
+
+    #[test]
+    fn a_refresh_reads_the_inputs_the_store_was_built_from() {
+        let tmp = TempDir::new("map-path-refresh");
+        let config = tmp.0.join("copy/.claude");
+        fs::create_dir_all(config.join("projects")).unwrap();
+        let rule = format!("/home/me={}", tmp.0.display());
+        let db = tmp.0.join("cclens.db");
+        let flags = InputFlags {
+            projects: None,
+            config_dir: Some(config.clone()),
+            map_path: vec![rule.clone()],
+        };
+        run_analyze(&Inputs::resolve(flags, &db, false).unwrap(), &db).unwrap();
+
+        for refresh in [true, false] {
+            let inputs = Inputs::resolve(InputFlags::default(), &db, refresh).unwrap();
+            assert_eq!(inputs.config_dir, config);
+            assert_eq!(inputs.projects, config.join("projects"));
+            assert_eq!(inputs.map.specs(), std::slice::from_ref(&rule));
+        }
+        let refused = optimize(None, &db, &ScopeFilter::All, true, true).unwrap_err();
+        assert!(refused.to_string().contains("--map-path"), "{refused}");
     }
 }

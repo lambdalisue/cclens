@@ -134,6 +134,41 @@ optimized: an unused/heavy config finding routes by where that file is
 installed, and a recurring failure belongs to the project that owns a strict
 majority of it — otherwise it is a cross-project habit and shows up as global.
 
+### Analyzing another machine
+
+cclens reads files, wherever they came from. Copy the other machine's inputs
+here with any tool you like — links followed, so nothing in the copy points
+back into this machine — then tell `analyze` where they are and how the paths
+recorded there map to the copy:
+
+```sh
+# Its ~/.claude: what cclens reads, and nothing else (no credentials).
+rsync -aLm --include='/CLAUDE.md' --include='/settings*.json' --include='/mcp.json' \
+  --include='/skills/***' --include='/rules/***' --include='/agents/***' \
+  --include='/projects/***' --exclude='*' box:.claude/ ~/copies/box/home/.claude/
+# Its projects' config (here everything under ~/src).
+rsync -aLm --include='*/' --include='.claude/skills/***' --include='.claude/rules/***' \
+  --include='.claude/agents/***' --include='.claude/settings*.json' \
+  --include='.mcp.json' --include='CLAUDE.md' --include='AGENTS.md' --exclude='*' \
+  box:src/ ~/copies/box/home/src/
+
+cclens analyze --config-dir ~/copies/box/home/.claude \
+  --map-path /home/me=$HOME/copies/box/home --map-path "~=$HOME/copies/box/home" \
+  --db ~/.local/state/cclens/box.db
+cclens doctor --db ~/.local/state/cclens/box.db
+```
+
+Keep the copy's layout: transcripts record the global config at its own path
+(`/home/me/.claude/CLAUDE.md`), so a `.claude` copied under the copied home is
+covered by the same rule. `--map-path FROM=TO` is repeatable (the longest match wins) and takes Windows
+paths too (`'C:\Users\me=/copies/win/home'`); `~` stands for the other
+machine's home in its `CLAUDE.md` imports. Once any rule is given, a recorded
+path no rule matches is treated as absent, never read from this machine. Both
+flags are remembered by the store, so later reports refresh from the copy.
+Keep one store per machine (`--db`): a machine's usage is only meaningful
+against its own config. `optimize` refuses such a store, since it edits this
+machine's config.
+
 ### Views
 
 Each is a curated lens that carries logic a raw query cannot (a classification,

@@ -9,7 +9,8 @@ implementation and stay in sync via `.claude/rules/spec-sync.md`.
 ## `analyze` — populate the store
 
 ```
-cclens analyze [--projects <dir>] [--config <dir>] [--db <path>]
+cclens analyze [--projects <dir>] [--config-dir <dir>] [--map-path <from>=<to>]...
+               [--db <path>]
 ```
 
 Reads both Claude Code inputs — session transcripts (default
@@ -25,6 +26,46 @@ facts.
 
 `analyze` reads everything **read-only** and never copies input into the repo or
 the store beyond the derived facts (`.claude/rules/session-data-privacy.md`).
+
+### `--config-dir`, `--map-path` — inputs from somewhere else
+
+The inputs need not be this machine's own: a copy of another machine's, a
+backup, a container or WSL tree, transcripts from before a user rename. Where
+they came from is not cclens's concern — copying files is a solved problem
+(`rsync`, `scp`, Syncthing), and cclens stays a local analysis tool that never
+connects anywhere. What it needs is told with two flags:
+
+- `--config-dir <dir>` — the config root to read, the command-line form of
+  `$CLAUDE_CONFIG_DIR`. The transcript root defaults to its `projects/`.
+- `--map-path FROM=TO` — a recorded path under `FROM` is read from under `TO`
+  here. Transcripts record absolute paths as the recording machine spelled
+  them — a session's `cwd`, the files it loaded — and a `CLAUDE.md` there names
+  its imports the same way. Repeatable; the longest matching `FROM` wins, on
+  whole components. `FROM` may be `~`, the recording machine's home, for the
+  `~/` imports its `CLAUDE.md` makes. `TO` must be a directory here.
+
+The config root is read from `--config-dir`, but the transcripts name its files
+at the recording machine's path (`/home/me/.claude/CLAUDE.md` loaded), so those
+loads join only when a rule maps that path onto the same copy — simplest by
+copying `.claude` inside the copied home, where the home's rule covers it.
+
+With any rule given, **a recorded path no rule matches is absent** — never
+looked up on this machine, where the same spelling names some unrelated file.
+That one rule is the boundary: a project root, a loaded file, an absolute or
+`~/` import, and a relative import or link that resolves outside every `TO`
+and the config root are all treated as gone (`config-format.md`). Windows
+paths are matched with separators, drive letter and case normalized, as
+Windows itself treats them; POSIX paths as written. `.` and `..` fold before
+matching and never climb above the root.
+
+Both are recorded in the store's `meta`, so a refresh (below) and a later
+`analyze` without them read the same inputs — a store built from a copy is
+never refreshed from this machine's `~/.claude`. Giving them again replaces
+the record; a store whose rules changed re-ingests its transcripts once, since
+the loads already stored were mapped by the old rules (`storage.md`). One store
+holds one machine's inputs: analyzing another's into it would join that
+machine's usage against this one's config, so a store per machine (`--db`)
+is the way to compare them.
 
 ### `--db` — one store per user, not per directory
 
@@ -68,8 +109,9 @@ A stale store the user cannot notice was a real failure mode, so a read command
 **runs the incremental `analyze` stage first by default** — the same composition
 `optimize` always had (`architecture.md`). With `ingested_files` skipping
 unchanged transcripts (`storage.md`), an up-to-date store costs one stat per
-transcript. The refresh reuses the roots recorded in `meta` (`projects_dir`),
-and a missing db is simply created — "absent db" is an error only for `sql`.
+transcript. The refresh reuses the inputs recorded in `meta` (`projects_dir`,
+and the `--config-dir` / `--map-path` it was analyzed with), and a missing db
+is simply created — "absent db" is an error only for `sql`.
 `--frozen` suppresses the refresh and reads the store as-is.
 
 Every read prints a **one-line freshness header on stderr** (stdout stays clean
@@ -258,7 +300,9 @@ cause and proposes a concrete fix, rather than handing the analysis back with a
 "which area do you want to start with?". It prioritises work friction over config
 size, verifies before recommending removal (an "unused" skill may be invoked by
 subagents) by inspecting rather than asking, and pauses for exactly one thing —
-approval of the concrete fix-plan before any file is edited. This "drive to a
+approval of the concrete fix-plan before any file is edited. A store
+analyzed through `--map-path` rules is refused: its findings are about another
+machine's config, and the session would propose edits to this one's. This "drive to a
 plan, gate only on applying it" shape is the design; if it changes, update
 `INSTRUCTIONS` in `core::optimize` and this paragraph together.
 

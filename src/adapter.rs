@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod history;
+pub mod path_map;
 pub mod prompt_cache;
 pub mod request_shape;
 pub mod transcript;

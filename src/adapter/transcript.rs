@@ -22,6 +22,44 @@ use crate::core::thrash::BashOutcome;
 
 const SYNTHETIC_MODEL: &str = "<synthetic>";
 
+/// A transcript file's bytes decoded to text, with what the decoding had to
+/// repair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedTranscript {
+    /// The text, each invalid UTF-8 sequence replaced by U+FFFD.
+    pub text: String,
+    /// Lines that held invalid UTF-8 and were decoded lossily.
+    pub invalid_lines: usize,
+    /// The size of the raw input, which the lossy `text` need not match.
+    pub byte_len: usize,
+}
+
+/// Decode a transcript's raw bytes, never failing on invalid UTF-8.
+///
+/// Claude Code can write a line that is not valid UTF-8 — a truncated
+/// `api-request-blob` cut mid multi-byte character — and one such line must not
+/// cost the whole file, let alone the whole run. Decoding is lossy: the bad
+/// bytes become U+FFFD and the rest of the line, usually still valid JSON,
+/// parses as before. `\n` is ASCII and never part of a multi-byte sequence, so
+/// the repair stays within the line it occurs on (`docs/specs/session-format.md`).
+pub fn decode_transcript(bytes: &[u8]) -> DecodedTranscript {
+    let (text, invalid_lines) = match std::str::from_utf8(bytes) {
+        Ok(text) => (text.to_owned(), 0),
+        Err(_) => (
+            String::from_utf8_lossy(bytes).into_owned(),
+            bytes
+                .split(|&b| b == b'\n')
+                .filter(|line| std::str::from_utf8(line).is_err())
+                .count(),
+        ),
+    };
+    DecodedTranscript {
+        text,
+        invalid_lines,
+        byte_len: bytes.len(),
+    }
+}
+
 /// Parse one transcript's text into domain records, in file order. Two things
 /// are threaded across lines: the current turn's prompt id, stamped onto agent
 /// spawns whose own record does not carry it (the join key to the subagent
@@ -1299,6 +1337,45 @@ fn extract_command_name(content: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::core::span::extract_spans;
+
+    #[test]
+    fn a_line_with_invalid_utf8_is_decoded_lossily_and_counted() {
+        // A synthetic line cut mid multi-byte character (`e5 a0` is the head of
+        // a 3-byte sequence), as a truncated `api-request-blob` line can be.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            br#"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":"<command-name>/git-commit</command-name>"}}"#,
+        );
+        bytes.push(b'\n');
+        bytes.extend_from_slice(br#"{"type":"api-request-blob","blob":""#);
+        bytes.extend_from_slice(&[0xe5, 0xa0]);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(
+            br#"{"type":"user","timestamp":"2026-01-01T00:00:05.000Z","message":{"content":"thanks"}}"#,
+        );
+
+        let decoded = decode_transcript(&bytes);
+
+        assert_eq!(decoded.invalid_lines, 1);
+        assert_eq!(decoded.byte_len, bytes.len());
+        let stamps: Vec<i64> = parse_session(&decoded.text)
+            .iter()
+            .map(|r| r.timestamp_ms)
+            .collect();
+        assert_eq!(stamps.first(), Some(&1_767_225_600_000));
+        assert_eq!(stamps.last(), Some(&1_767_225_605_000));
+    }
+
+    #[test]
+    fn a_valid_transcript_decodes_unchanged_with_no_invalid_lines() {
+        let text = "{\"type\":\"user\"}\n{\"content\":\"日本語\"}\n";
+
+        let decoded = decode_transcript(text.as_bytes());
+
+        assert_eq!(decoded.text, text);
+        assert_eq!(decoded.invalid_lines, 0);
+        assert_eq!(decoded.byte_len, text.len());
+    }
 
     #[test]
     fn parses_a_slash_invocation_with_its_assistant_cost() {

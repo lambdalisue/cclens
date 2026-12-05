@@ -40,6 +40,17 @@ two specs most likely to change when Claude Code ships a new release.
 
 Each file is JSONL — one JSON object per line, appended over the session's life.
 
+A file is **not guaranteed to be valid UTF-8**: Claude Code has been seen to
+write a line cut mid multi-byte character (a truncated `api-request-blob`
+line ending in `e5 a0`). The adapter therefore reads a transcript as bytes and
+decodes it **lossily** (`decode_transcript`): each invalid sequence becomes
+U+FFFD, and the rest of the line — usually still valid JSON — parses as before;
+a line that no longer parses yields no records, like any malformed line. One
+such line must never cost the file, let alone the run. `\n` is ASCII and never
+part of a multi-byte sequence, so a repair stays within its own line. The lines
+repaired, and the files they were in, are counted and reported by `analyze`
+(`cli.md`) so a repair never passes silently.
+
 ## Records the adapter reads
 
 Records carry a `type`. The adapter takes the listed fields and ignores the

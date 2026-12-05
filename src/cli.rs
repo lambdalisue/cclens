@@ -16,10 +16,10 @@ use crate::adapter::history::config_changes;
 use crate::adapter::prompt_cache::extract_prompt_cache;
 use crate::adapter::request_shape::extract_tool_context;
 use crate::adapter::transcript::{
-    HookActivity, count_permission_denials, count_tool_calls, extract_context_loads,
-    extract_hook_activity, extract_prompt_pointers, extract_tool_errors, extract_work_events,
-    parse_session, parse_subagent_sidecar, prompt_tokens, session_cwd, subagent_id_from_file_name,
-    subagent_prompt_id, subagent_sidecar_path, subagents_dir,
+    DecodedTranscript, HookActivity, count_permission_denials, count_tool_calls, decode_transcript,
+    extract_context_loads, extract_hook_activity, extract_prompt_pointers, extract_tool_errors,
+    extract_work_events, parse_session, parse_subagent_sidecar, prompt_tokens, session_cwd,
+    subagent_id_from_file_name, subagent_prompt_id, subagent_sidecar_path, subagents_dir,
 };
 use crate::core::bucket::{Bucket, JST_OFFSET_SECS, bucket_label};
 use crate::core::cache::{DEFAULT_MIN_REUSE, observe_cache};
@@ -492,13 +492,7 @@ fn optimize(
 ) -> Result<()> {
     if !frozen {
         let stats = run_analyze(projects, db)?;
-        eprintln!(
-            "{}",
-            Style::stderr().dim(&format!(
-                "store: refreshed just now ({} transcript(s) re-analyzed, {} unchanged)",
-                stats.sessions, stats.skipped
-            ))
-        );
+        eprintln!("{}", Style::stderr().dim(&refresh_line(&stats)));
     }
     let store = Store::open(db).context("open store")?;
     let findings = collect_findings(&store)?;
@@ -2704,6 +2698,70 @@ struct AnalyzeStats {
     spans_total: usize,
     surface_count: usize,
     denials: usize,
+    invalid_utf8: InvalidUtf8,
+}
+
+/// Transcript lines that held invalid UTF-8 and were decoded lossily, and the
+/// files they were in — reported so a repair never passes silently.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct InvalidUtf8 {
+    lines: usize,
+    files: usize,
+}
+
+impl InvalidUtf8 {
+    fn add(&mut self, decoded: &DecodedTranscript) {
+        if decoded.invalid_lines > 0 {
+            self.lines += decoded.invalid_lines;
+            self.files += 1;
+        }
+    }
+
+    /// The `, N invalid UTF-8 line(s) …` clause, empty when nothing needed
+    /// repair so a clean run reads as before.
+    fn clause(self) -> String {
+        match self {
+            InvalidUtf8 { lines: 0, .. } => String::new(),
+            InvalidUtf8 { lines, files } => {
+                format!(", {lines} invalid UTF-8 line(s) in {files} file(s) decoded lossily")
+            }
+        }
+    }
+}
+
+/// Read a transcript without failing on invalid UTF-8 (`decode_transcript`);
+/// only an I/O error is an error.
+fn read_transcript(path: &Path) -> std::io::Result<DecodedTranscript> {
+    fs::read(path).map(|bytes| decode_transcript(&bytes))
+}
+
+/// The line a report prints after refreshing the store itself. It carries the
+/// repair clause too: the repaired file is fingerprinted, so a later `analyze`
+/// would skip it and never mention the repair.
+fn refresh_line(stats: &AnalyzeStats) -> String {
+    format!(
+        "store: refreshed just now ({} transcript(s) re-analyzed, {} unchanged{})",
+        stats.sessions,
+        stats.skipped,
+        stats.invalid_utf8.clause()
+    )
+}
+
+/// The `analyze` text summary.
+fn analyze_summary(stats: &AnalyzeStats, sub_tokens: i64, sub_agents: i64, db: &Path) -> String {
+    let repaired = stats.invalid_utf8.clause();
+    format!(
+        "analyzed {} session(s) ({} unchanged), {} skill invocation(s), \
+         {} surface(s) catalogued, \
+         {sub_tokens} subagent tokens across {sub_agents} subagent(s), \
+         {} permission denial(s){repaired} -> {}",
+        stats.sessions,
+        stats.skipped,
+        stats.spans_total,
+        stats.surface_count,
+        stats.denials,
+        db.display()
+    )
 }
 
 fn analyze(projects: Option<PathBuf>, format: Format, db: &Path) -> Result<()> {
@@ -2719,21 +2777,12 @@ fn analyze(projects: Option<PathBuf>, format: Format, db: &Path) -> Result<()> {
             "subagent_tokens": sub_tokens,
             "subagents": sub_agents,
             "permission_denials": stats.denials,
+            "invalid_utf8_lines": stats.invalid_utf8.lines,
+            "invalid_utf8_files": stats.invalid_utf8.files,
             "db": db.display().to_string(),
         }));
     }
-    println!(
-        "analyzed {} session(s) ({} unchanged), {} skill invocation(s), \
-         {} surface(s) catalogued, \
-         {sub_tokens} subagent tokens across {sub_agents} subagent(s), \
-         {} permission denial(s) -> {}",
-        stats.sessions,
-        stats.skipped,
-        stats.spans_total,
-        stats.surface_count,
-        stats.denials,
-        db.display()
-    );
+    println!("{}", analyze_summary(&stats, sub_tokens, sub_agents, db));
     Ok(())
 }
 
@@ -2750,6 +2799,7 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
     let mut skipped = 0;
     let mut spans_total = 0;
     let mut denials = 0;
+    let mut invalid_utf8 = InvalidUtf8::default();
     for transcript in main_transcripts(&projects)? {
         let path_str = transcript.display().to_string();
         // Incremental skip: an unchanged (mtime, size) was already ingested.
@@ -2764,13 +2814,16 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
             skipped += 1;
             continue;
         }
-        let text = fs::read_to_string(&transcript)
+        let decoded = read_transcript(&transcript)
             .with_context(|| format!("read {}", transcript.display()))?;
+        invalid_utf8.add(&decoded);
+        let byte_len = decoded.byte_len;
+        let text = decoded.text;
         denials += count_permission_denials(&text);
         let records = parse_session(&text);
         let mut spans = extract_spans(&records, DEFAULT_IDLE_GAP_MS);
         let usage = extract_usage_events(&records);
-        let (runs, subagent_hooks) = subagent_runs(&transcript);
+        let (runs, subagent_hooks) = subagent_runs(&transcript, &mut invalid_utf8);
         attribute_subagents(&mut spans, &runs);
         let sub_tokens: i64 = runs.iter().map(|run| run.out_tokens as i64).sum();
         let root = session_cwd(&text).map(|cwd| normalize_root(&cwd));
@@ -2878,7 +2931,9 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
         if let Some((mtime, _)) = fingerprint {
             // Record the size actually consumed, so a tail appended after the
             // read shows a mismatch next run instead of being skipped forever.
-            store.record_ingested_file(&path_str, mtime, text.len() as i64)?;
+            // The raw byte count, not the text's: a lossy repair changes the
+            // length, and the mismatch would re-ingest the file on every run.
+            store.record_ingested_file(&path_str, mtime, byte_len as i64)?;
         }
         sessions += 1;
         spans_total += spans.len();
@@ -2913,6 +2968,7 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
         spans_total,
         surface_count,
         denials,
+        invalid_utf8,
     })
 }
 
@@ -2933,13 +2989,7 @@ fn open_for_read(db: &Path, frozen: bool) -> Result<Store> {
             false => None,
         };
         let stats = run_analyze(projects, db)?;
-        eprintln!(
-            "{}",
-            Style::stderr().dim(&format!(
-                "store: refreshed just now ({} transcript(s) re-analyzed, {} unchanged)",
-                stats.sessions, stats.skipped
-            ))
-        );
+        eprintln!("{}", Style::stderr().dim(&refresh_line(&stats)));
         return Store::open(db).context("open store");
     }
 
@@ -3067,8 +3117,12 @@ fn normalize_root(cwd: &str) -> String {
 ///
 /// Each run's hook activity comes back beside the runs: hooks fire inside
 /// subagents too, so their calls are triggers and their traces are uses of the
-/// same configured hooks (`docs/specs/surfaces.md`).
-fn subagent_runs(transcript: &Path) -> (Vec<SubagentRun>, Vec<HookActivity>) {
+/// same configured hooks (`docs/specs/surfaces.md`). A run transcript holding
+/// invalid UTF-8 is decoded lossily and counted into `invalid_utf8`.
+fn subagent_runs(
+    transcript: &Path,
+    invalid_utf8: &mut InvalidUtf8,
+) -> (Vec<SubagentRun>, Vec<HookActivity>) {
     let Ok(entries) = fs::read_dir(subagents_dir(transcript)) else {
         return (Vec::new(), Vec::new());
     };
@@ -3079,9 +3133,11 @@ fn subagent_runs(transcript: &Path) -> (Vec<SubagentRun>, Vec<HookActivity>) {
         if path.extension().is_none_or(|ext| ext != "jsonl") {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Ok(decoded) = read_transcript(&path) else {
             continue;
         };
+        invalid_utf8.add(&decoded);
+        let text = decoded.text;
         let sidecar = fs::read_to_string(subagent_sidecar_path(&path))
             .ok()
             .and_then(|json| parse_subagent_sidecar(&json))
@@ -3170,8 +3226,9 @@ fn session_context_loads(transcript: &Path, text: &str) -> Vec<ContextLoad> {
             .collect();
         runs.sort();
         for run in runs {
-            if let Ok(run_text) = fs::read_to_string(&run) {
-                loads.extend(own_context_loads(&run_text));
+            // Already counted by `subagent_runs`; only the text is needed here.
+            if let Ok(run) = read_transcript(&run) {
+                loads.extend(own_context_loads(&run.text));
             }
         }
     }
@@ -4472,6 +4529,121 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
         }
+    }
+
+    /// A synthetic session whose middle line is cut mid multi-byte character
+    /// (`e5 a0`), as a truncated `api-request-blob` line can be.
+    fn transcript_with_an_invalid_utf8_line() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            br#"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/synthetic/project","message":{"content":"hello"}}"#,
+        );
+        bytes.push(b'\n');
+        bytes.extend_from_slice(br#"{"type":"api-request-blob","blob":""#);
+        bytes.extend_from_slice(&[0xe5, 0xa0]);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(
+            br#"{"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","message":{"id":"msg_1","model":"claude-opus-4-7","usage":{"input_tokens":1,"output_tokens":7}}}"#,
+        );
+        bytes.push(b'\n');
+        bytes
+    }
+
+    #[test]
+    fn a_transcript_with_an_invalid_utf8_line_is_read_and_its_other_lines_kept() {
+        let path = TempPath::new("invalid-utf8.jsonl");
+        let bytes = transcript_with_an_invalid_utf8_line();
+        fs::write(&path.0, &bytes).unwrap();
+
+        let decoded = read_transcript(&path.0).unwrap();
+
+        assert_eq!(decoded.invalid_lines, 1);
+        assert_eq!(decoded.byte_len, bytes.len());
+        assert_eq!(
+            session_cwd(&decoded.text).as_deref(),
+            Some("/synthetic/project")
+        );
+        assert_eq!(output_tokens(&parse_session(&decoded.text)), 7);
+    }
+
+    #[test]
+    fn a_subagent_transcript_with_an_invalid_utf8_line_still_yields_its_run() {
+        let mut root = std::env::temp_dir();
+        root.push(format!(
+            "cclens-test-{}-invalid-utf8-sub",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let transcript = root.join("session.jsonl");
+        let subagents = subagents_dir(&transcript);
+        fs::create_dir_all(&subagents).unwrap();
+        fs::write(&transcript, b"").unwrap();
+        fs::write(
+            subagents.join("agent-a1.jsonl"),
+            transcript_with_an_invalid_utf8_line(),
+        )
+        .unwrap();
+        let mut invalid = InvalidUtf8::default();
+
+        let (runs, _) = subagent_runs(&transcript, &mut invalid);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].out_tokens, 7);
+        assert_eq!(invalid, InvalidUtf8 { lines: 1, files: 1 });
+    }
+
+    fn stats_with(invalid_utf8: InvalidUtf8) -> AnalyzeStats {
+        AnalyzeStats {
+            sessions: 2,
+            skipped: 0,
+            spans_total: 0,
+            surface_count: 0,
+            denials: 0,
+            invalid_utf8,
+        }
+    }
+
+    #[test]
+    fn the_analyze_summary_reports_lines_decoded_lossily() {
+        let stats = stats_with(InvalidUtf8 { lines: 3, files: 2 });
+
+        let line = analyze_summary(&stats, 0, 0, Path::new("x.db"));
+
+        assert!(
+            line.contains(", 3 invalid UTF-8 line(s) in 2 file(s) decoded lossily -> x.db"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_analyze_summary_omits_the_repair_clause_on_a_clean_run() {
+        let line = analyze_summary(&stats_with(InvalidUtf8::default()), 0, 0, Path::new("x.db"));
+
+        assert!(!line.contains("UTF-8"), "{line}");
+    }
+
+    #[test]
+    fn the_auto_refresh_line_reports_lines_decoded_lossily() {
+        // A report refreshes the store itself; a repair made there must surface
+        // too, since the repaired file is then fingerprinted and skipped.
+        let line = refresh_line(&stats_with(InvalidUtf8 { lines: 1, files: 1 }));
+
+        assert_eq!(
+            line,
+            "store: refreshed just now (2 transcript(s) re-analyzed, 0 unchanged, \
+             1 invalid UTF-8 line(s) in 1 file(s) decoded lossily)"
+        );
+    }
+
+    #[test]
+    fn the_auto_refresh_line_omits_the_repair_clause_on_a_clean_run() {
+        let line = refresh_line(&stats_with(InvalidUtf8::default()));
+
+        assert_eq!(
+            line,
+            "store: refreshed just now (2 transcript(s) re-analyzed, 0 unchanged)"
+        );
     }
 
     #[test]

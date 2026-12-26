@@ -14,8 +14,12 @@ run it.
 With Homebrew (macOS and Linux, Intel and arm):
 
 ```sh
-brew install lambdalisue/cclens/cclens
+brew install lambdalisue/tap/cclens
 ```
+
+If you installed it from the former `lambdalisue/cclens` tap, move to the new one
+with `brew tap lambdalisue/tap`, `brew trust lambdalisue/tap/cclens`, and
+`brew reinstall lambdalisue/tap/cclens`.
 
 With Cargo, from [crates.io](https://crates.io/crates/cclens) (builds from
 source; bundled SQLite needs a C compiler):
@@ -48,7 +52,7 @@ Rust; the flake just pins it. CI runs `nix develop -c just check` / `just test`.
 Publishing a GitHub Release for a `vX.Y.Z` tag builds binaries for Linux, macOS,
 and Windows (x86_64 and arm64 each), attaches them to that release with
 `.sha256` files, points the
-[`lambdalisue/homebrew-cclens`](https://github.com/lambdalisue/homebrew-cclens)
+[`lambdalisue/homebrew-tap`](https://github.com/lambdalisue/homebrew-tap)
 tap at the new archives, and publishes the crate to crates.io. The release is
 published before its assets are built, so the notes are visible for a few
 minutes with nothing attached yet.

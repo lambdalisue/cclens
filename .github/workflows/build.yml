@@ -89,7 +89,7 @@ jobs:
       - name: Build
         if: ${{ !endsWith(matrix.target, '-apple-darwin') }}
         run: cargo build --release --locked --target ${{ matrix.target }}
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
         if: endsWith(matrix.target, '-apple-darwin')
       - name: Cross-build
         if: endsWith(matrix.target, '-apple-darwin')

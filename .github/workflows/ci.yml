@@ -43,11 +43,9 @@ jobs:
           authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
       - run: nix develop -c just test
 
-  # Built on each system the flake advertises, because the cache only helps the
-  # systems it actually holds: a build pushed from Linux does nothing for a mac
-  # user, who would compile from source — the exact thing the substituter in
-  # flake.nix exists to prevent. x86_64-darwin is the gap, and it stays one until
-  # this needs an Intel macOS runner badly enough to pay for the wait.
+  # Built on Linux only: macOS runners are scarce. The cache only helps the
+  # systems it holds, so a mac user finds each release there (release.yml) but
+  # compiles main from source until somebody runs native.yml on it.
   #
   # Built from the archive GitHub serves for the commit rather than from the
   # checkout: only the archive has VERSION filled in, so only its build is the
@@ -55,6 +53,7 @@ jobs:
   build:
     uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.0
     with:
+      runners: '["ubuntu-latest", "ubuntu-24.04-arm"]'
       cachix-cache: cclens
     secrets:
       cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}

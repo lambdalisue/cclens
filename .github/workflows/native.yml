@@ -1,0 +1,23 @@
+name: Native verification
+
+# The flake's package on macOS, run by hand. Its build runs the test suite, the
+# one place that does so on a Mac, and pushes the result to the cache, so
+# running this on main lets mac users of main download it.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.0
+    with:
+      runners: '["macos-latest"]'
+      cachix-cache: cclens
+    secrets:
+      cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}

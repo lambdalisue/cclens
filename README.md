@@ -32,6 +32,9 @@ nix profile install github:lambdalisue/cclens  # install `cclens` onto PATH
 nix profile install github:lambdalisue/cclens/vX.Y.Z  # a specific release
 ```
 
+Releases are prebuilt in the `cclens` Cachix cache for Linux and Apple silicon;
+without a tag you get `main`, which a Mac may have to compile.
+
 From source — dev tools are pinned by the Nix flake, tasks run via `just`:
 
 ```sh

@@ -41,7 +41,7 @@ jobs:
   # one revision and retain them all, which is the storage growth this cache
   # cannot afford.
   nix:
-    uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.0
+    uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.3
     with:
       ref: ${{ github.event.release.tag_name }}
       cachix-cache: cclens

@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   build:
-    uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.0
+    uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.3
     with:
       runners: '["macos-latest"]'
       cachix-cache: cclens

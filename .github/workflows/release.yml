@@ -84,6 +84,7 @@ jobs:
 
   # Pin the tap to the archives this release just published. Runs after the
   # assets are attached so the URLs in the formula resolve the moment it lands.
+  # The tap is shared with other projects, so only Formula/cclens.rb is ours.
   homebrew:
     name: update homebrew tap
     needs: release
@@ -94,8 +95,10 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # HOMEBREW_TAP_TOKEN is a PAT with contents:write on the tap repository —
-      # GITHUB_TOKEN is scoped to this repository and cannot push across repos.
+      # HOMEBREW_TAP_DISPATCH_TOKEN is a PAT with contents:write on the tap
+      # repository — GITHUB_TOKEN is scoped to this repository and cannot push
+      # across repos. The name is the one every project feeding the tap uses;
+      # nothing is dispatched here, the formula is pushed directly.
       #
       # persist-credentials must stay false: the default writes the PAT into
       # tap/.git/config, and the verification step below runs the freshly built
@@ -105,8 +108,8 @@ jobs:
       - name: Checkout tap
         uses: actions/checkout@v7
         with:
-          repository: lambdalisue/homebrew-cclens
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          repository: lambdalisue/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_DISPATCH_TOKEN }}
           persist-credentials: false
           path: tap
 
@@ -184,16 +187,16 @@ jobs:
           fi
           # Homebrew refuses a loose formula file, so expose the checkout as a
           # real tap instead of copying the formula somewhere it would go stale.
-          tap="$(brew --repository)/Library/Taps/lambdalisue/homebrew-cclens"
+          tap="$(brew --repository)/Library/Taps/lambdalisue/homebrew-tap"
           mkdir -p "$(dirname "$tap")"
           ln -s "$PWD/tap" "$tap"
-          brew install lambdalisue/cclens/cclens
-          brew test lambdalisue/cclens/cclens
+          brew install lambdalisue/tap/cclens
+          brew test lambdalisue/tap/cclens
 
       - name: Commit and push
         working-directory: tap
         env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_DISPATCH_TOKEN }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
@@ -204,6 +207,11 @@ jobs:
             exit 0
           fi
           git commit -m "cclens ${TAG}"
+          # Other projects push to this tap too, so main may have moved while the
+          # formula was being verified. The tap is public: fetching needs no
+          # credential.
+          git fetch origin main
+          git rebase origin/main
           # The helper reads TAP_TOKEN from the environment when git invokes it,
           # so the PAT reaches neither argv (a remote URL would expose it to
           # every process on the runner) nor .git/config. The empty first value

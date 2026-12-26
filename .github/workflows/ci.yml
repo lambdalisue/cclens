@@ -51,7 +51,7 @@ jobs:
   # checkout: only the archive has VERSION filled in, so only its build is the
   # one `nix run github:lambdalisue/cclens` looks up in the cache.
   build:
-    uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.0
+    uses: lambdalisue/nix-github-release/.github/workflows/build.yml@v0.1.3
     with:
       runners: '["ubuntu-latest", "ubuntu-24.04-arm"]'
       cachix-cache: cclens

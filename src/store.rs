@@ -695,7 +695,7 @@ impl Store {
     /// statement simply errors at SQLite.
     pub fn query(&self, sql: &str) -> Result<(Vec<String>, Vec<Vec<String>>)> {
         let mut stmt = self.conn.prepare(sql)?;
-        let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+        let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
         let ncol = columns.len();
         let rows = stmt
             .query_map([], |row| {
@@ -713,7 +713,7 @@ impl Store {
     /// strings.
     pub fn query_json(&self, sql: &str) -> Result<(Vec<String>, Vec<Vec<serde_json::Value>>)> {
         let mut stmt = self.conn.prepare(sql)?;
-        let columns: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+        let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
         let ncol = columns.len();
         let rows = stmt
             .query_map([], |row| {
@@ -4617,6 +4617,40 @@ mod tests {
                 serde_json::Value::Null,
                 serde_json::json!(1.5),
             ]]
+        );
+    }
+
+    #[test]
+    fn a_query_of_several_statements_is_refused() {
+        let store = Store::in_memory().unwrap();
+
+        // Answering only the first would drop the rest without a word.
+        assert!(store.query("SELECT 1; SELECT 2").is_err());
+        assert!(store.query_json("SELECT 1; SELECT 2").is_err());
+
+        // A terminator or a trailing comment is not a second statement.
+        let (_, rows) = store.query("SELECT 1; -- done").unwrap();
+        assert_eq!(rows, vec![vec!["1"]]);
+    }
+
+    #[test]
+    fn a_token_count_is_stored_as_an_integer_or_refused() {
+        let mut store = Store::in_memory().unwrap();
+        let largest = i64::MAX as u64;
+        store
+            .ingest_session(&session("a1"), &[span("fits", largest, 0, 1.0)], &[])
+            .unwrap();
+
+        let (_, rows) = store
+            .query("SELECT typeof(out_tokens), out_tokens FROM events")
+            .unwrap();
+        assert_eq!(rows, vec![vec!["integer", "9223372036854775807"]]);
+
+        // One more would wrap to a negative count.
+        assert!(
+            store
+                .ingest_session(&session("a2"), &[span("over", largest + 1, 0, 1.0)], &[])
+                .is_err()
         );
     }
 

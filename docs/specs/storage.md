@@ -222,9 +222,15 @@ CREATE TABLE ingested_files (
 );
 
 -- Analyze-run metadata: analyzed_at (RFC3339 UTC), projects_dir, config_dir,
--- analyzer_version. Freshness reporting reads analyzed_at; auto-analyze on read
--- commands re-runs the analysis against the same recorded roots (cli.md);
--- analyzer_version invalidates the incremental skip (below).
+-- input_config_dir and input_path_map (the --config-dir and the --map-path
+-- rules analyze was given, empty for the defaults; under rules the config root
+-- read is recorded however it was chosen), analyzer_version.
+-- Freshness reporting reads analyzed_at; auto-analyze on read commands re-runs
+-- the analysis against the same recorded inputs (cli.md); analyzer_version and
+-- a change of input_path_map invalidate the incremental skip (below). A run
+-- that rebuilds clears analyzer_version first and stamps it only on success,
+-- as the run's last write, after the inputs above: a run that stops anywhere
+-- before it leaves nothing for the next one to skip.
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

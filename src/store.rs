@@ -2055,6 +2055,13 @@ impl Store {
         Ok(self.meta(ANALYZER_META_KEY)?.as_deref() == Some(ANALYZER_VERSION))
     }
 
+    /// Mark the stored rows as not produced by the current analysis, so every
+    /// transcript is re-ingested until a full run completes and stamps the
+    /// store again ([`Store::record_analyzer_version`]).
+    pub fn forget_analyzer_version(&mut self) -> Result<()> {
+        self.set_meta(ANALYZER_META_KEY, "")
+    }
+
     /// Stamp the store with the analysis semantics its rows were produced by.
     /// Call once a full analyze run has completed.
     pub fn record_analyzer_version(&mut self) -> Result<()> {

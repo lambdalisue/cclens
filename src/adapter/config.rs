@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::adapter::path_map::{PathMap, is_recorded_absolute};
 use crate::core::hook::HookDef;
 use crate::core::surface::{LoadMode, Scope, Surface};
 
@@ -53,8 +54,9 @@ fn description_tokens(content: &str) -> u64 {
 }
 
 /// Read every `<name>/SKILL.md` under a skills directory into surfaces. A
-/// missing directory yields nothing (the scope may simply not exist).
-pub fn read_skill_surfaces(skills_dir: &Path, scope: &Scope) -> Vec<Surface> {
+/// missing directory yields nothing (the scope may simply not exist). A file
+/// `reach` does not admit is skipped.
+pub fn read_skill_surfaces(skills_dir: &Path, scope: &Scope, reach: &Reach) -> Vec<Surface> {
     let Ok(entries) = fs::read_dir(skills_dir) else {
         return Vec::new();
     };
@@ -63,6 +65,9 @@ pub fn read_skill_surfaces(skills_dir: &Path, scope: &Scope) -> Vec<Surface> {
         .filter_map(|entry| {
             let skill_md = entry.path().join("SKILL.md");
             let id = entry.file_name().to_str()?.to_string();
+            if !reach.admits_path(&skill_md) {
+                return None;
+            }
             let content = fs::read_to_string(&skill_md).ok()?;
             Some(skill_surface(
                 &id,
@@ -325,8 +330,8 @@ fn unquote(value: &str) -> &str {
 }
 
 /// Read every `<name>.md` agent file in a directory into surfaces.
-pub fn read_agent_surfaces(agents_dir: &Path, scope: &Scope) -> Vec<Surface> {
-    read_markdown_files(agents_dir)
+pub fn read_agent_surfaces(agents_dir: &Path, scope: &Scope, reach: &Reach) -> Vec<Surface> {
+    read_markdown_files(agents_dir, reach)
         .into_iter()
         .map(|(id, path, content)| agent_surface(&id, &path, &content, scope))
         .collect()
@@ -334,20 +339,29 @@ pub fn read_agent_surfaces(agents_dir: &Path, scope: &Scope) -> Vec<Surface> {
 
 /// Read every `*.md` rule (recursively, so category subdirs are included) into
 /// surfaces. The id is the path relative to the rules dir, without `.md`.
-pub fn read_rule_surfaces(rules_dir: &Path, scope: &Scope) -> Vec<Surface> {
+pub fn read_rule_surfaces(rules_dir: &Path, scope: &Scope, reach: &Reach) -> Vec<Surface> {
     let mut surfaces = Vec::new();
-    collect_rule_surfaces(rules_dir, rules_dir, scope, &mut surfaces);
+    collect_rule_surfaces(rules_dir, rules_dir, scope, reach, &mut surfaces);
     surfaces
 }
 
-fn collect_rule_surfaces(root: &Path, dir: &Path, scope: &Scope, out: &mut Vec<Surface>) {
+fn collect_rule_surfaces(
+    root: &Path,
+    dir: &Path,
+    scope: &Scope,
+    reach: &Reach,
+    out: &mut Vec<Surface>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if !reach.admits_path(&path) {
+            continue;
+        }
         if path.is_dir() {
-            collect_rule_surfaces(root, &path, scope, out);
+            collect_rule_surfaces(root, &path, scope, reach, out);
         } else if path.extension().is_some_and(|ext| ext == "md")
             && let Ok(content) = fs::read_to_string(&path)
         {
@@ -402,12 +416,82 @@ fn import_refs(content: &str) -> Vec<&str> {
     refs
 }
 
-/// Where an `@path` import points: relative to the importing file's directory,
-/// `~/` to the home directory, an absolute path as written.
-fn resolve_import(raw: &str, base_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    match raw.strip_prefix("~/") {
-        Some(rest) => Some(home?.join(rest)),
-        None => Some(base_dir.join(raw)),
+/// Where a `CLAUDE.md` `@import` may lead.
+///
+/// Config of this machine (`Reach::local`) imports what it names: `~/` from
+/// the home directory, an absolute path as written. Config read through
+/// `--map-path` rules (`Reach::mapped`) was written on another machine, so its
+/// `~/` and absolute imports name *that* machine's files: they go through the
+/// rules, and one no rule matches is absent. A relative import, or a link, that
+/// resolves outside every rule's target and the config root is absent too —
+/// read here, it would be some file of this machine's that merely shares the
+/// name — and so is any other config file (skill, rule, agent, MCP, settings)
+/// linked out of them (`docs/specs/config-format.md`).
+pub struct Reach<'a> {
+    home: Option<&'a Path>,
+    map: Option<&'a PathMap>,
+    boundary: Vec<PathBuf>,
+}
+
+impl<'a> Reach<'a> {
+    pub fn local(home: Option<&'a Path>) -> Self {
+        Self {
+            home,
+            map: None,
+            boundary: Vec::new(),
+        }
+    }
+
+    /// `local` when `map` has no rules — the inputs are this machine's own.
+    pub fn mapped(map: &'a PathMap, config_root: &Path, home: Option<&'a Path>) -> Self {
+        if map.is_empty() {
+            return Self::local(home);
+        }
+        let boundary = map
+            .targets()
+            .chain(std::iter::once(config_root))
+            .filter_map(|dir| fs::canonicalize(dir).ok())
+            .collect();
+        Self {
+            home: None,
+            map: Some(map),
+            boundary,
+        }
+    }
+
+    /// Where an `@path` import points: relative to the importing file's
+    /// directory, `~/` to the home directory, an absolute path as written —
+    /// each through the rules when there are any.
+    fn resolve_import(&self, raw: &str, base_dir: &Path) -> Option<PathBuf> {
+        if let Some(map) = self.map {
+            if is_recorded_absolute(raw) {
+                return map.local(raw);
+            }
+            // Written on Windows, `docs\guide.md` is two components, not one
+            // name holding a backslash as it may be on POSIX.
+            return Some(match map.records_windows() {
+                true => base_dir.join(raw.replace('\\', "/")),
+                false => base_dir.join(raw),
+            });
+        }
+        match raw.strip_prefix("~/") {
+            Some(rest) => Some(self.home?.join(rest)),
+            None => Some(base_dir.join(raw)),
+        }
+    }
+
+    /// Whether a canonical path may be read.
+    fn admits(&self, resolved: &Path) -> bool {
+        self.map.is_none() || self.boundary.iter().any(|dir| resolved.starts_with(dir))
+    }
+
+    /// Whether `path` may be read, once its links are resolved. Under rules,
+    /// one that does not resolve is not admitted — there is nothing to read.
+    fn admits_path(&self, path: &Path) -> bool {
+        if self.map.is_none() {
+            return true;
+        }
+        fs::canonicalize(path).is_ok_and(|resolved| self.admits(&resolved))
     }
 }
 
@@ -424,7 +508,16 @@ pub fn read_claude_md_surfaces(
     scope: &Scope,
     home: Option<&Path>,
 ) -> Vec<Surface> {
-    walk_claude_md(files, scope, home, &HashSet::new())
+    read_claude_md_surfaces_reaching(files, scope, &Reach::local(home))
+}
+
+/// `read_claude_md_surfaces` with the imports `reach` allows.
+pub fn read_claude_md_surfaces_reaching(
+    files: &[(&Path, &str)],
+    scope: &Scope,
+    reach: &Reach,
+) -> Vec<Surface> {
+    walk_claude_md(files, scope, reach, &HashSet::new())
 }
 
 /// `read_claude_md_surfaces`, except that a file whose resolved path is in
@@ -435,7 +528,7 @@ pub fn read_claude_md_surfaces(
 fn walk_claude_md(
     files: &[(&Path, &str)],
     scope: &Scope,
-    home: Option<&Path>,
+    reach: &Reach,
     weighed_elsewhere: &HashSet<PathBuf>,
 ) -> Vec<Surface> {
     let mut seen = HashSet::new();
@@ -443,7 +536,7 @@ fn walk_claude_md(
     let mut pending = Vec::new();
     for &(path, id) in files {
         let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        if !seen.insert(resolved.clone()) {
+        if !reach.admits(&resolved) || !seen.insert(resolved.clone()) {
             continue;
         }
         let Ok(content) = fs::read_to_string(path) else {
@@ -470,13 +563,13 @@ fn walk_claude_md(
         }
         let base_dir = path.parent().unwrap_or(Path::new(""));
         for raw in import_refs(&content) {
-            let Some(target) = resolve_import(raw, base_dir, home) else {
+            let Some(target) = reach.resolve_import(raw, base_dir) else {
                 continue;
             };
             let Ok(resolved) = fs::canonicalize(&target) else {
                 continue;
             };
-            if !resolved.is_file() || !seen.insert(resolved.clone()) {
+            if !resolved.is_file() || !reach.admits(&resolved) || !seen.insert(resolved.clone()) {
                 continue;
             }
             let Ok(imported) = fs::read_to_string(&target) else {
@@ -514,21 +607,36 @@ pub fn read_project_surfaces(
     home: Option<&Path>,
     config_root: Option<&Path>,
 ) -> Vec<Surface> {
+    read_project_surfaces_reaching(root, project, &Reach::local(home), config_root)
+}
+
+/// `read_project_surfaces` with the imports `reach` allows.
+pub fn read_project_surfaces_reaching(
+    root: &Path,
+    project: &str,
+    reach: &Reach,
+    config_root: Option<&Path>,
+) -> Vec<Surface> {
     let scope = Scope::Project(project.to_string());
     let claude = root.join(".claude");
     let mut surfaces = Vec::new();
     if !config_root.is_some_and(|config| same_file(&claude, config)) {
-        surfaces.extend(read_skill_surfaces(&claude.join("skills"), &scope));
-        surfaces.extend(read_rule_surfaces(&claude.join("rules"), &scope));
-        surfaces.extend(read_agent_surfaces(&claude.join("agents"), &scope));
+        surfaces.extend(read_skill_surfaces(&claude.join("skills"), &scope, reach));
+        surfaces.extend(read_rule_surfaces(&claude.join("rules"), &scope, reach));
+        surfaces.extend(read_agent_surfaces(&claude.join("agents"), &scope, reach));
     }
-    surfaces.extend(read_mcp_server_surfaces(&root.join(".mcp.json"), &scope));
+    surfaces.extend(read_mcp_server_surfaces(
+        &root.join(".mcp.json"),
+        &scope,
+        reach,
+    ));
     surfaces.extend(read_hook_surfaces(
         &[
             claude.join("settings.json"),
             claude.join("settings.local.json"),
         ],
         &scope,
+        reach,
     ));
     // A repo that serves both agent conventions usually ships `AGENTS.md` as a
     // symlink to `CLAUDE.md`; listing `CLAUDE.md` first makes it the one that
@@ -537,22 +645,22 @@ pub fn read_project_surfaces(
     surfaces.extend(walk_claude_md(
         &[(&claude_md, "CLAUDE.md"), (&agents_md, "AGENTS.md")],
         &scope,
-        home,
-        &global_claude_md_files(config_root, home),
+        reach,
+        &global_claude_md_files(config_root, reach),
     ));
     surfaces
 }
 
 /// The resolved paths of every file the global `CLAUDE.md` puts in context —
 /// itself and its imports — which the global scope already weighs.
-fn global_claude_md_files(config_root: Option<&Path>, home: Option<&Path>) -> HashSet<PathBuf> {
+fn global_claude_md_files(config_root: Option<&Path>, reach: &Reach) -> HashSet<PathBuf> {
     let Some(config_root) = config_root else {
         return HashSet::new();
     };
-    read_claude_md_surfaces(
+    read_claude_md_surfaces_reaching(
         &[(&config_root.join("CLAUDE.md"), "global")],
         &Scope::Global,
-        home,
+        reach,
     )
     .iter()
     .filter_map(|surface| fs::canonicalize(&surface.config_path).ok())
@@ -572,7 +680,10 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// Read MCP server declarations from an `mcp.json` (top-level `mcpServers`
 /// object) into surfaces. The tool-schema cost is dynamic and not on disk, so
 /// `static_tokens` is unknown (`None`) — see `docs/specs/config-format.md`.
-pub fn read_mcp_server_surfaces(mcp_json: &Path, scope: &Scope) -> Vec<Surface> {
+pub fn read_mcp_server_surfaces(mcp_json: &Path, scope: &Scope, reach: &Reach) -> Vec<Surface> {
+    if !reach.admits_path(mcp_json) {
+        return Vec::new();
+    }
     let Ok(text) = fs::read_to_string(mcp_json) else {
         return Vec::new();
     };
@@ -685,11 +796,17 @@ fn hook_body_label(body: &str) -> String {
 
 /// Read the hooks of every settings file of one scope, in order. A hook
 /// declared in more than one of them (a project's shared and local settings)
-/// is one surface, kept from the first file.
-pub fn read_hook_surfaces(settings_files: &[PathBuf], scope: &Scope) -> Vec<Surface> {
+/// is one surface, kept from the first file. A file `reach` does not admit is
+/// skipped.
+pub fn read_hook_surfaces(
+    settings_files: &[PathBuf],
+    scope: &Scope,
+    reach: &Reach,
+) -> Vec<Surface> {
     let mut seen = HashSet::new();
     settings_files
         .iter()
+        .filter(|path| reach.admits_path(path))
         .filter_map(|path| Some((path, fs::read_to_string(path).ok()?)))
         .flat_map(|(path, text)| hook_surfaces(&text, &path.display().to_string(), scope))
         .filter(|surface| seen.insert(surface.id.clone()))
@@ -711,8 +828,8 @@ pub fn sanitize_mcp_server_id(name: &str) -> String {
 }
 
 /// Read every `<name>.md` (recursively) as `(id, path, content)`, id being the
-/// file stem.
-fn read_markdown_files(dir: &Path) -> Vec<(String, String, String)> {
+/// file stem. A file `reach` does not admit is skipped.
+fn read_markdown_files(dir: &Path, reach: &Reach) -> Vec<(String, String, String)> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -720,7 +837,7 @@ fn read_markdown_files(dir: &Path) -> Vec<(String, String, String)> {
         .flatten()
         .filter_map(|entry| {
             let path = entry.path();
-            if path.extension().is_some_and(|ext| ext == "md") {
+            if path.extension().is_some_and(|ext| ext == "md") && reach.admits_path(&path) {
                 let id = path.file_stem()?.to_str()?.to_string();
                 let content = fs::read_to_string(&path).ok()?;
                 Some((id, path.display().to_string(), content))
@@ -972,7 +1089,7 @@ mod tests {
         let path = dir.join(".mcp.json");
         fs::write(&path, r#"{"mcpServers":{"playwright":{}}}"#).unwrap();
 
-        let surfaces = read_mcp_server_surfaces(&path, &Scope::Global);
+        let surfaces = read_mcp_server_surfaces(&path, &Scope::Global, &Reach::local(None));
         fs::remove_dir_all(&dir).ok();
 
         assert_eq!(surfaces[0].startup_tokens, None);
@@ -1140,6 +1257,133 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn a_mapped_import_reads_the_copy_and_never_this_machine() {
+        let tmp = fs::canonicalize(scratch_dir("mapped-import")).unwrap();
+        let (copy, config, outside) =
+            (tmp.join("copy"), tmp.join("config"), tmp.join("outside.md"));
+        fs::create_dir_all(copy.join("notes")).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        fs::write(&outside, "this machine's file").unwrap();
+        fs::write(copy.join("notes/a.md"), "remote notes").unwrap();
+        fs::write(copy.join("shared.md"), "remote shared").unwrap();
+        fs::write(
+            config.join("CLAUDE.md"),
+            format!(
+                "@/home/me/notes/a.md\n@~/shared.md\n@{}\n@../outside.md\n@/etc/hosts\n",
+                outside.display()
+            ),
+        )
+        .unwrap();
+        let rule = |spec: String| crate::adapter::path_map::PathRule::parse(&spec).unwrap();
+        let map = PathMap::new(vec![
+            rule(format!("/home/me={}", copy.display())),
+            rule(format!("~={}", copy.display())),
+        ]);
+        let reach = Reach::mapped(&map, &config, None);
+        let top = config.join("CLAUDE.md");
+        let mut paths: Vec<String> =
+            read_claude_md_surfaces_reaching(&[(&top, "global")], &Scope::Global, &reach)
+                .into_iter()
+                .map(|surface| surface.config_path)
+                .collect();
+        paths.sort();
+        let mut expected = vec![
+            top.display().to_string(),
+            copy.join("notes/a.md").display().to_string(),
+            copy.join("shared.md").display().to_string(),
+        ];
+        expected.sort();
+        assert_eq!(paths, expected);
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn a_windows_relative_import_reads_the_copy_whatever_its_separators() {
+        let tmp = fs::canonicalize(scratch_dir("windows-import")).unwrap();
+        let (copy, config) = (tmp.join("copy"), tmp.join("config"));
+        fs::create_dir_all(copy.join("docs")).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        fs::write(copy.join("docs/guide.md"), "guide").unwrap();
+        fs::write(copy.join("CLAUDE.md"), r"@docs\guide.md").unwrap();
+        let rule =
+            crate::adapter::path_map::PathRule::parse(&format!(r"C:\Users\Me={}", copy.display()))
+                .unwrap();
+        let map = PathMap::new(vec![rule]);
+        let reach = Reach::mapped(&map, &config, None);
+        let top = copy.join("CLAUDE.md");
+        let paths: Vec<String> =
+            read_claude_md_surfaces_reaching(&[(&top, "CLAUDE.md")], &Scope::Global, &reach)
+                .into_iter()
+                .map(|surface| surface.config_path)
+                .collect();
+        assert_eq!(
+            paths,
+            [
+                top.display().to_string(),
+                copy.join("docs/guide.md").display().to_string()
+            ]
+        );
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mapped_project_never_reads_config_linked_out_of_the_copy() {
+        let tmp = fs::canonicalize(scratch_dir("mapped-links")).unwrap();
+        let (copy, config, outside) = (tmp.join("copy"), tmp.join("config"), tmp.join("outside"));
+        let root = copy.join("app");
+        let claude = root.join(".claude");
+        fs::create_dir_all(claude.join("skills/inside")).unwrap();
+        fs::create_dir_all(claude.join("rules")).unwrap();
+        fs::create_dir_all(claude.join("agents")).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        fs::write(claude.join("skills/inside/SKILL.md"), "inside").unwrap();
+        fs::write(claude.join("rules/inside.md"), "inside").unwrap();
+        // This machine's config, which the copy links to.
+        fs::create_dir_all(outside.join("skill")).unwrap();
+        fs::create_dir_all(outside.join("rules")).unwrap();
+        fs::write(outside.join("skill/SKILL.md"), "outside").unwrap();
+        fs::write(outside.join("rules/linked-dir.md"), "outside").unwrap();
+        fs::write(outside.join("rule.md"), "outside").unwrap();
+        fs::write(outside.join("agent.md"), "outside").unwrap();
+        fs::write(outside.join("mcp.json"), r#"{"mcpServers":{"local":{}}}"#).unwrap();
+        fs::write(
+            outside.join("settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x"}]}]}}"#,
+        )
+        .unwrap();
+        let link = std::os::unix::fs::symlink;
+        link(outside.join("skill"), claude.join("skills/outside")).unwrap();
+        link(outside.join("rules"), claude.join("rules/linked")).unwrap();
+        link(outside.join("rule.md"), claude.join("rules/outside.md")).unwrap();
+        link(outside.join("agent.md"), claude.join("agents/outside.md")).unwrap();
+        link(outside.join("mcp.json"), root.join(".mcp.json")).unwrap();
+        link(outside.join("settings.json"), claude.join("settings.json")).unwrap();
+
+        let rule =
+            crate::adapter::path_map::PathRule::parse(&format!("/home/me={}", copy.display()))
+                .unwrap();
+        let map = PathMap::new(vec![rule]);
+        let mut ids: Vec<String> = read_project_surfaces_reaching(
+            &root,
+            "app",
+            &Reach::mapped(&map, &config, None),
+            Some(&config),
+        )
+        .into_iter()
+        .map(|surface| format!("{}:{}", surface.kind, surface.id))
+        .collect();
+        ids.sort();
+        assert_eq!(ids, ["rule:inside", "skill:inside"]);
+        // Read as this machine's own config, the links are followed as ever.
+        assert_eq!(
+            read_project_surfaces(&root, "app", None, Some(&config)).len(),
+            8
+        );
+        fs::remove_dir_all(&tmp).ok();
+    }
+
     /// A synthetic home whose `.claude` holds one skill, rule and agent, plus a
     /// `CLAUDE.md` of its own at the home root.
     fn home_with_global_config(name: &str) -> PathBuf {
@@ -1292,18 +1536,18 @@ mod tests {
         let base = Path::new("/tmp/example/cfg");
         let home = Some(Path::new("/tmp/example/home"));
         assert_eq!(
-            resolve_import("docs/x.md", base, home),
+            Reach::local(home).resolve_import("docs/x.md", base),
             Some(PathBuf::from("/tmp/example/cfg/docs/x.md"))
         );
         assert_eq!(
-            resolve_import("~/notes.md", base, home),
+            Reach::local(home).resolve_import("~/notes.md", base),
             Some(PathBuf::from("/tmp/example/home/notes.md"))
         );
         assert_eq!(
-            resolve_import("/tmp/example/abs.md", base, home),
+            Reach::local(home).resolve_import("/tmp/example/abs.md", base),
             Some(PathBuf::from("/tmp/example/abs.md"))
         );
-        assert_eq!(resolve_import("~/notes.md", base, None), None);
+        assert_eq!(Reach::local(None).resolve_import("~/notes.md", base), None);
     }
 
     #[test]
@@ -1470,7 +1714,7 @@ mod tests {
         let dir = scratch_dir("hooks-prompt-pair");
         let path = dir.join("settings.json");
         fs::write(&path, settings).unwrap();
-        let surfaces = read_hook_surfaces(&[path], &Scope::Global);
+        let surfaces = read_hook_surfaces(&[path], &Scope::Global, &Reach::local(None));
         fs::remove_dir_all(&dir).ok();
         surfaces
     }

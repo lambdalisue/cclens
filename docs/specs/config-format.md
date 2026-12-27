@@ -23,6 +23,28 @@ was deleted since its sessions ran simply contributes no project surfaces.
 `~/.claude` throughout this document means `$CLAUDE_CONFIG_DIR` when that
 variable names a non-empty path, because Claude Code relocates the whole tree
 under it (`claude_config_dir` in `config.rs`); an empty value is treated as unset.
+`analyze --config-dir` overrides both (`cli.md`).
+
+### Inputs read through `--map-path`
+
+A session root is recorded as the session saw it. Read through `--map-path`
+rules (`cli.md`), it is looked up where the rules put it here
+(`PathMap::local` in `path_map.rs`), and a root no rule matches contributes
+nothing — even when a directory of that name exists on this machine, since it
+is not the one the session ran in. The surfaces found there carry their local
+paths, like any other.
+
+Such config was written on another machine, so the `@` imports its
+`CLAUDE.md` files make name that machine's files: an absolute or `~/` import
+goes through the rules, and one no rule matches is skipped like an unreadable
+import. A relative import of a Windows machine's config (every rooted rule a
+drive or share) separates with `\` as well as `/`. A relative import, or a
+link, that resolves outside every rule's target and the config root is skipped
+too (`Reach` in `config.rs`) — followed here, it would read a file of this
+machine's in place of the one that was loaded. The same boundary holds for
+every config file, not only imports: a skill, rule, agent, `.mcp.json` or
+settings file, or a rules subdirectory, linked out of it is not read. A copy
+made with links followed (`rsync -L`) keeps everything inside.
 
 A session started in the home directory has `$HOME` as its project root, and
 `$HOME/.claude` is then the global config root itself. Reading it again as that
@@ -293,7 +315,11 @@ config is symlinked (a `~/.claude/rules` link into a dotfiles checkout, or a
 `$CLAUDE_CONFIG_DIR` reached through a link), which is when a string match on
 `config_path` would silently miss every load. A path that cannot be
 canonicalized (gone since it was read) keeps no resolved path, and joins
-nothing rather than a guess.
+nothing rather than a guess. Under `--map-path` rules a loaded file is mapped
+the same way as the catalog before it is canonicalized, so a copied rule's
+loads count; one no rule matches is stored under a key that is no path here
+(`unmapped:<recorded>`, `PathMap::unmatched_key`), so it joins nothing even
+when its recorded spelling happens to name a catalogued file of the copy.
 
 A surface can exist at both global and project scope under one `(kind, id)`. The
 catalog stores both rows (keyed with `scope`), but the join resolves to the

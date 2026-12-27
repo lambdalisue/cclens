@@ -229,7 +229,8 @@ CREATE TABLE ingested_files (
 -- the analysis against the same recorded inputs (cli.md); analyzer_version and
 -- a change of input_path_map invalidate the incremental skip (below). A run
 -- that rebuilds clears analyzer_version first and stamps it only on success,
--- so a run that fails halfway leaves nothing for the next one to skip.
+-- as the run's last write, after the inputs above: a run that stops anywhere
+-- before it leaves nothing for the next one to skip.
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL

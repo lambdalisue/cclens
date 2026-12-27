@@ -3202,12 +3202,14 @@ fn run_analyze(inputs: &Inputs, db: &Path) -> Result<AnalyzeStats> {
     store.replace_surfaces(&surfaces)?;
     store.replace_surface_changes(&config_changes(&surfaces))?;
 
-    store.record_analyzer_version()?;
     store.set_meta("analyzed_at", &chrono::Utc::now().to_rfc3339())?;
     store.set_meta("projects_dir", &projects.display().to_string())?;
     store.set_meta("config_dir", &config_dir.display().to_string())?;
     store.set_meta(CONFIG_DIR_META, &inputs.config_record())?;
     store.set_meta(PATH_MAP_META, &map_record)?;
+    // Last: the stamp vouches for everything recorded above, so a run that
+    // stops before it leaves the store to be rebuilt rather than trusted.
+    store.record_analyzer_version()?;
 
     Ok(AnalyzeStats {
         sessions,
@@ -4646,6 +4648,19 @@ fn begin_ingest(store: &mut Store, map_record: &str) -> Result<bool> {
     Ok(reuse)
 }
 
+/// The config root a run reads, made absolute when it is read through rules:
+/// it is then recorded, and a refresh from another directory must find the
+/// same copy (`$CLAUDE_CONFIG_DIR` may be relative). Without rules nothing is
+/// recorded, so it is left as given.
+fn pin_config_dir(dir: PathBuf, mapped: bool) -> PathBuf {
+    if !mapped {
+        return dir;
+    }
+    fs::canonicalize(&dir)
+        .or_else(|_| std::path::absolute(&dir))
+        .unwrap_or(dir)
+}
+
 /// Whether `db` was analyzed through `--map-path` rules, read from the store
 /// alone — no input is resolved, so a frozen read needs none of them.
 fn is_mapped_store(db: &Path) -> Result<bool> {
@@ -4722,10 +4737,6 @@ impl Inputs {
         let fresh_config = given_config.is_some();
         let config = given_config.or(recorded_config);
         let config_given = config.is_some();
-        let config_dir = match config {
-            Some(dir) => dir,
-            None => claude_home()?,
-        };
         let specs = match flags.map_path.is_empty() {
             true => recorded_map,
             false => flags.map_path,
@@ -4734,6 +4745,10 @@ impl Inputs {
             .iter()
             .map(|spec| PathRule::parse(spec).map_err(anyhow::Error::msg))
             .collect::<Result<Vec<_>>>()?;
+        let config_dir = match config {
+            Some(dir) => dir,
+            None => pin_config_dir(claude_home()?, !rules.is_empty()),
+        };
         let projects = match flags.projects {
             Some(projects) => projects,
             None => match (refresh || pinned) && !fresh_config {
@@ -5985,6 +6000,22 @@ mod tests {
             ..inputs
         };
         assert_eq!(local.config_record(), "");
+    }
+
+    #[test]
+    fn a_mapped_config_root_is_pinned_as_an_absolute_path() {
+        // As `$CLAUDE_CONFIG_DIR` may give it: relative to wherever the run starts.
+        let relative = PathBuf::from("src/..");
+        let here = fs::canonicalize(".").unwrap();
+        assert_eq!(pin_config_dir(relative.clone(), true), here);
+        // Without rules nothing is recorded, so the spelling is left alone.
+        assert_eq!(pin_config_dir(relative.clone(), false), relative);
+        // A root that does not exist yet is still made absolute.
+        let missing = PathBuf::from("no-such-config-dir");
+        assert_eq!(
+            pin_config_dir(missing.clone(), true),
+            std::env::current_dir().unwrap().join(missing)
+        );
     }
 
     #[test]

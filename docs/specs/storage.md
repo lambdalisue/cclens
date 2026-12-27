@@ -394,8 +394,12 @@ exactly the rules that stopped firing.
 
 ## Project normalization
 
-A worktree directory has its own `cwd-slug` (a `...--wt-feat-x` suffix), so the
-same logical project is otherwise scattered across slugs. `sessions.project` is
+A worktree directory has its own `cwd-slug`, so the same logical project is
+otherwise scattered across slugs. Two layouts are recognized: `.wt/<name>` (a
+`...--wt-feat-x` slug) and `.claude/worktrees/<name>`, where Claude Code makes its
+own worktrees (`...--claude-worktrees-feat-x`). A worktree kept anywhere else has
+nothing in its path that names its repository and stays a project of its own.
+`sessions.project` is
 the **normalized** project (worktree suffix folded to the parent); `sessions.slug`
 keeps the raw slug. Reports group by `project` so a project's usage is not split,
 while the raw slug stays available for drill-down. The exact folding rule is an
@@ -406,11 +410,22 @@ this wrong splits or merges a project's usage, which is a correctness bug for
 every per-project wedge, not a presentation detail.
 
 `sessions.root` folds by the same rule one level down, on the real path rather
-than the slug. The two must agree: the slug form keys on a `--wt-` infix and is
+than the slug. The two must agree: both know the same layouts, both cut at the
+outermost one when worktrees nest, and the slug form keys on an infix and is
 separator-free, so the path form accepts **either separator** — otherwise a
 worktree recorded on Windows folds by `project` while `root` stays split, and
 per-root config scanning (`config-format.md`) sees two roots where there is one
-checkout.
+checkout. A slug is also lossy — `.claude-worktrees/x`, an ordinary directory,
+reads the same as `.claude/worktrees/x` — so where the root is known, the project is the
+slug **of the folded root**, and the infix decides only without one.
+
+Recognizing another layout changes what an unchanged transcript yields, so it
+bumps `analyzer_version` (below) — but a session whose transcript Claude Code has
+pruned is never re-ingested. The first run under the new version therefore also
+folds the **stored** rows in place (`Store::refold_worktrees`): `project` (again
+from the raw `slug`), `root` and the paths of `context_load` events. All survive in the row, folding is
+idempotent, and without this the pruned sessions would stay a separate project
+beside the repository their successors fold onto.
 
 ## Schema evolution is non-destructive
 

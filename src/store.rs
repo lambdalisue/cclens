@@ -32,7 +32,7 @@ const ANALYZER_META_KEY: &str = "analyzer_version";
 /// only way rows behind the incremental-ingest skip get rebuilt. It is not the
 /// crate version: a release that changes no analysis should not force everyone
 /// through a full re-analyze.
-const ANALYZER_VERSION: &str = "11";
+const ANALYZER_VERSION: &str = "12";
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
@@ -2059,6 +2059,56 @@ impl Store {
     /// Call once a full analyze run has completed.
     pub fn record_analyzer_version(&mut self) -> Result<()> {
         self.set_meta(ANALYZER_META_KEY, ANALYZER_VERSION)
+    }
+
+    /// Re-apply the worktree folding to the rows already stored: each session's
+    /// project and root, and the path of each config file it loaded. `project`
+    /// takes the raw slug, so a project folded wrongly before is corrected too; it
+    /// and `load` also take the session's folded root. Folding is idempotent, so
+    /// this is safe on rows folded before (`docs/specs/storage.md` "Project
+    /// normalization").
+    pub fn refold_worktrees(
+        &mut self,
+        project: impl Fn(&str, &str) -> String,
+        root: impl Fn(&str) -> String,
+        load: impl Fn(&str, &str) -> String,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let sessions: Vec<(String, String, String, String)> = tx
+                .prepare("SELECT id, slug, project, root FROM sessions")?
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut update =
+                tx.prepare("UPDATE sessions SET project = ?2, root = ?3 WHERE id = ?1")?;
+            for (id, slug, old_project, old_root) in sessions {
+                let new_root = root(&old_root);
+                let new_project = project(&slug, &new_root);
+                if (&new_project, &new_root) != (&old_project, &old_root) {
+                    update.execute((id, new_project, new_root))?;
+                }
+            }
+
+            let loads: Vec<(i64, String, String)> = tx
+                .prepare(
+                    "SELECT e.id, e.target, s.root
+                     FROM events e JOIN sessions s ON e.session_id = s.id
+                     WHERE e.kind = 'context_load' AND e.target IS NOT NULL",
+                )?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut update = tx.prepare("UPDATE events SET target = ?2 WHERE id = ?1")?;
+            for (id, target, session_root) in loads {
+                let folded = load(&target, &session_root);
+                if folded != target {
+                    update.execute((id, folded))?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Whether a source file's `(mtime, size)` matches its recorded ingest
@@ -4273,6 +4323,57 @@ mod tests {
         assert!(!store.is_analyzer_current().unwrap());
         store.record_analyzer_version().unwrap();
         assert!(store.is_analyzer_current().unwrap());
+    }
+
+    #[test]
+    fn refolding_rewrites_the_rows_whose_transcripts_are_gone() {
+        let mut store = Store::in_memory().unwrap();
+        let mut pruned = session("s1");
+        // Folded wrongly by an earlier version: only the raw slug can undo it.
+        pruned.project = "-somewhere-else".into();
+        pruned.slug = "-repo--claude-worktrees-x".into();
+        pruned.root = "/repo/.claude/worktrees/x".into();
+        store
+            .ingest_session(&pruned, &[span("commit", 10, 0, 1.0)], &[])
+            .unwrap();
+        store
+            .ingest_context_loads(
+                "s1",
+                &pruned.source_path,
+                &[load(
+                    1_000,
+                    "/repo/.claude/worktrees/x/CLAUDE.md",
+                    LoadTrigger::Startup,
+                )],
+            )
+            .unwrap();
+
+        store
+            .refold_worktrees(
+                |slug, root| {
+                    assert_eq!(root, "/repo");
+                    slug.replace("--claude-worktrees-x", "")
+                },
+                |root| root.replace("/.claude/worktrees/x", ""),
+                |path, root| format!("{root}|{path}"),
+            )
+            .unwrap();
+
+        let (_, sessions) = store
+            .query("SELECT project, slug, root FROM sessions")
+            .unwrap();
+        assert_eq!(
+            sessions,
+            vec![vec!["-repo", "-repo--claude-worktrees-x", "/repo"]]
+        );
+        let (_, loads) = store
+            .query("SELECT target FROM events WHERE kind = 'context_load'")
+            .unwrap();
+        assert_eq!(
+            loads,
+            vec![vec!["/repo|/repo/.claude/worktrees/x/CLAUDE.md"]]
+        );
+        assert_eq!(store.skill_usage().unwrap()[0].out_tokens, 10);
     }
 
     #[test]

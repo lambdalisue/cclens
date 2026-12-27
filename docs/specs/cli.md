@@ -30,11 +30,16 @@ the store beyond the derived facts (`.claude/rules/session-data-privacy.md`).
 A transcript line that is not valid UTF-8 does not abort the run: it is decoded
 lossily (`session-format.md`), and the summary appends `N invalid UTF-8 line(s)
 in M file(s) decoded lossily` — main and subagent transcripts alike — whenever
-N > 0; the JSON summary always carries `invalid_utf8_lines` and
-`invalid_utf8_files`. A report that refreshes the store itself appends the same
-clause to its `store: refreshed just now (…)` line: the repaired file is then
-fingerprinted, so a later `analyze` skips it and would never mention the
-repair. Only an I/O failure reading a transcript is an error.
+N > 0; the JSON summary always carries `invalid_utf8_lines`,
+`invalid_utf8_files` and the paths, `invalid_utf8_paths`. A report that
+refreshes the store itself appends the same clause to its `store: refreshed
+just now (…)` line. Each such file is also named on stderr
+(`decoded lossily: <path> (K invalid UTF-8 line(s))`, control characters
+escaped) as soon as it is read — whatever the format, and before it is
+fingerprinted — so it can be looked at: once fingerprinted, a later `analyze`
+skips it and would never mention the repair, so a run that fails afterwards
+must already have named it. Only an I/O failure reading a transcript is an
+error.
 
 ### `--config-dir`, `--map-path` — inputs from somewhere else
 

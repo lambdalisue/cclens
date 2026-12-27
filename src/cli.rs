@@ -637,6 +637,7 @@ fn optimize(
         )?;
         let stats = run_analyze(&inputs, db)?;
         eprintln!("{}", Style::stderr().dim(&refresh_line(&stats)));
+        stats.invalid_utf8.print_files();
     }
     let store = Store::open(db).context("open store")?;
     let findings = collect_findings(&store)?;
@@ -2932,30 +2933,51 @@ struct AnalyzeStats {
     invalid_utf8: InvalidUtf8,
 }
 
-/// Transcript lines that held invalid UTF-8 and were decoded lossily, and the
-/// files they were in — reported so a repair never passes silently.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Transcript files that held invalid UTF-8 and were decoded lossily, each
+/// with how many of its lines were — reported, and named, so a repair never
+/// passes silently and the file can be looked at.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct InvalidUtf8 {
-    lines: usize,
-    files: usize,
+    /// `(path, lines)`, in the order the files were read.
+    files: Vec<(String, usize)>,
 }
 
 impl InvalidUtf8 {
-    fn add(&mut self, decoded: &DecodedTranscript) {
+    fn add(&mut self, path: &Path, decoded: &DecodedTranscript) {
         if decoded.invalid_lines > 0 {
-            self.lines += decoded.invalid_lines;
-            self.files += 1;
+            self.files
+                .push((path.display().to_string(), decoded.invalid_lines));
         }
+    }
+
+    fn lines(&self) -> usize {
+        self.files.iter().map(|(_, lines)| lines).sum()
     }
 
     /// The `, N invalid UTF-8 line(s) …` clause, empty when nothing needed
     /// repair so a clean run reads as before.
-    fn clause(self) -> String {
-        match self {
-            InvalidUtf8 { lines: 0, .. } => String::new(),
-            InvalidUtf8 { lines, files } => {
-                format!(", {lines} invalid UTF-8 line(s) in {files} file(s) decoded lossily")
-            }
+    fn clause(&self) -> String {
+        match self.lines() {
+            0 => String::new(),
+            lines => format!(
+                ", {lines} invalid UTF-8 line(s) in {} file(s) decoded lossily",
+                self.files.len()
+            ),
+        }
+    }
+
+    /// One line per repaired file, for stderr after the summary.
+    fn file_notes(&self) -> Vec<String> {
+        self.files
+            .iter()
+            .map(|(path, lines)| format!("decoded lossily: {path} ({lines} invalid UTF-8 line(s))"))
+            .collect()
+    }
+
+    /// Name each repaired file on stderr.
+    fn print_files(&self) {
+        for note in self.file_notes() {
+            eprintln!("{}", Style::stderr().dim(&note));
         }
     }
 }
@@ -2995,25 +3017,42 @@ fn analyze_summary(stats: &AnalyzeStats, sub_tokens: i64, sub_agents: i64, db: &
     )
 }
 
+/// The `analyze --format json` summary.
+fn analyze_json(
+    stats: &AnalyzeStats,
+    sub_tokens: i64,
+    sub_agents: i64,
+    db: &Path,
+) -> serde_json::Value {
+    serde_json::json!({
+        "sessions": stats.sessions,
+        "unchanged": stats.skipped,
+        "skill_invocations": stats.spans_total,
+        "surfaces": stats.surface_count,
+        "subagent_tokens": sub_tokens,
+        "subagents": sub_agents,
+        "permission_denials": stats.denials,
+        "invalid_utf8_lines": stats.invalid_utf8.lines(),
+        "invalid_utf8_files": stats.invalid_utf8.files.len(),
+        "invalid_utf8_paths": stats
+            .invalid_utf8
+            .files
+            .iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>(),
+        "db": db.display().to_string(),
+    })
+}
+
 fn analyze(flags: InputFlags, format: Format, db: &Path) -> Result<()> {
     let stats = run_analyze(&Inputs::resolve(flags, db, false)?, db)?;
     let store = Store::open(db).context("open store")?;
     let (sub_tokens, sub_agents) = store.subagent_totals()?;
     if format == Format::Json {
-        return emit_json(&serde_json::json!({
-            "sessions": stats.sessions,
-            "unchanged": stats.skipped,
-            "skill_invocations": stats.spans_total,
-            "surfaces": stats.surface_count,
-            "subagent_tokens": sub_tokens,
-            "subagents": sub_agents,
-            "permission_denials": stats.denials,
-            "invalid_utf8_lines": stats.invalid_utf8.lines,
-            "invalid_utf8_files": stats.invalid_utf8.files,
-            "db": db.display().to_string(),
-        }));
+        return emit_json(&analyze_json(&stats, sub_tokens, sub_agents, db));
     }
     println!("{}", analyze_summary(&stats, sub_tokens, sub_agents, db));
+    stats.invalid_utf8.print_files();
     Ok(())
 }
 
@@ -3057,7 +3096,7 @@ fn run_analyze(inputs: &Inputs, db: &Path) -> Result<AnalyzeStats> {
         }
         let decoded = read_transcript(&transcript)
             .with_context(|| format!("read {}", transcript.display()))?;
-        invalid_utf8.add(&decoded);
+        invalid_utf8.add(&transcript, &decoded);
         let byte_len = decoded.byte_len;
         let text = decoded.text;
         denials += count_permission_denials(&text);
@@ -3232,6 +3271,7 @@ fn open_for_read(db: &Path, frozen: bool) -> Result<Store> {
         // a fresh db falls back to the defaults.
         let stats = run_analyze(&Inputs::resolve(InputFlags::default(), db, true)?, db)?;
         eprintln!("{}", Style::stderr().dim(&refresh_line(&stats)));
+        stats.invalid_utf8.print_files();
         return Store::open(db).context("open store");
     }
 
@@ -3510,7 +3550,7 @@ fn subagent_runs(
         let Ok(decoded) = read_transcript(&path) else {
             continue;
         };
-        invalid_utf8.add(&decoded);
+        invalid_utf8.add(&path, &decoded);
         let text = decoded.text;
         let sidecar = fs::read_to_string(subagent_sidecar_path(&path))
             .ok()
@@ -5368,7 +5408,48 @@ mod tests {
 
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].out_tokens, 7);
-        assert_eq!(invalid, InvalidUtf8 { lines: 1, files: 1 });
+        assert_eq!(invalid.lines(), 1);
+        assert_eq!(
+            invalid.files,
+            [(subagents.join("agent-a1.jsonl").display().to_string(), 1)]
+        );
+    }
+
+    fn invalid_in(files: &[(&str, usize)]) -> InvalidUtf8 {
+        InvalidUtf8 {
+            files: files
+                .iter()
+                .map(|&(path, lines)| (path.to_string(), lines))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn each_file_decoded_lossily_is_named_with_its_line_count() {
+        let invalid = invalid_in(&[("/synthetic/a.jsonl", 2), ("/synthetic/b.jsonl", 1)]);
+
+        assert_eq!(
+            invalid.file_notes(),
+            [
+                "decoded lossily: /synthetic/a.jsonl (2 invalid UTF-8 line(s))",
+                "decoded lossily: /synthetic/b.jsonl (1 invalid UTF-8 line(s))",
+            ]
+        );
+        assert!(InvalidUtf8::default().file_notes().is_empty());
+    }
+
+    #[test]
+    fn the_analyze_json_names_the_files_decoded_lossily() {
+        let stats = stats_with(invalid_in(&[("/synthetic/a.jsonl", 2)]));
+
+        let json = analyze_json(&stats, 0, 0, Path::new("x.db"));
+
+        assert_eq!(json["invalid_utf8_lines"], 2);
+        assert_eq!(json["invalid_utf8_files"], 1);
+        assert_eq!(
+            json["invalid_utf8_paths"],
+            serde_json::json!(["/synthetic/a.jsonl"])
+        );
     }
 
     fn stats_with(invalid_utf8: InvalidUtf8) -> AnalyzeStats {
@@ -5384,7 +5465,10 @@ mod tests {
 
     #[test]
     fn the_analyze_summary_reports_lines_decoded_lossily() {
-        let stats = stats_with(InvalidUtf8 { lines: 3, files: 2 });
+        let stats = stats_with(invalid_in(&[
+            ("/synthetic/a.jsonl", 2),
+            ("/synthetic/b.jsonl", 1),
+        ]));
 
         let line = analyze_summary(&stats, 0, 0, Path::new("x.db"));
 
@@ -5405,7 +5489,7 @@ mod tests {
     fn the_auto_refresh_line_reports_lines_decoded_lossily() {
         // A report refreshes the store itself; a repair made there must surface
         // too, since the repaired file is then fingerprinted and skipped.
-        let line = refresh_line(&stats_with(InvalidUtf8 { lines: 1, files: 1 }));
+        let line = refresh_line(&stats_with(invalid_in(&[("/synthetic/a.jsonl", 1)])));
 
         assert_eq!(
             line,

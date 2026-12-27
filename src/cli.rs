@@ -637,7 +637,6 @@ fn optimize(
         )?;
         let stats = run_analyze(&inputs, db)?;
         eprintln!("{}", Style::stderr().dim(&refresh_line(&stats)));
-        stats.invalid_utf8.print_files();
     }
     let store = Store::open(db).context("open store")?;
     let findings = collect_findings(&store)?;
@@ -2966,18 +2965,29 @@ impl InvalidUtf8 {
         }
     }
 
-    /// One line per repaired file, for stderr after the summary.
+    /// One line per repaired file, for stderr. A control character in the
+    /// path is escaped, so a name can neither split the line nor drive the
+    /// terminal.
     fn file_notes(&self) -> Vec<String> {
         self.files
             .iter()
-            .map(|(path, lines)| format!("decoded lossily: {path} ({lines} invalid UTF-8 line(s))"))
+            .map(|(path, lines)| {
+                let shown: String = path
+                    .chars()
+                    .map(|c| match c.is_control() {
+                        true => c.escape_default().to_string(),
+                        false => c.to_string(),
+                    })
+                    .collect();
+                format!("decoded lossily: {shown} ({lines} invalid UTF-8 line(s))")
+            })
             .collect()
     }
 
-    /// Name each repaired file on stderr.
-    fn print_files(&self) {
-        for note in self.file_notes() {
-            eprintln!("{}", Style::stderr().dim(&note));
+    /// Name on stderr each repaired file recorded from index `start` on.
+    fn print_files_from(&self, start: usize) {
+        for note in self.file_notes().iter().skip(start) {
+            eprintln!("{}", Style::stderr().dim(note));
         }
     }
 }
@@ -3052,8 +3062,6 @@ fn analyze(flags: InputFlags, format: Format, db: &Path) -> Result<()> {
         Format::Json => emit_json(&analyze_json(&stats, sub_tokens, sub_agents, db))?,
         _ => println!("{}", analyze_summary(&stats, sub_tokens, sub_agents, db)),
     }
-    // On stderr whatever the format, so piped JSON stays clean.
-    stats.invalid_utf8.print_files();
     Ok(())
 }
 
@@ -3097,6 +3105,7 @@ fn run_analyze(inputs: &Inputs, db: &Path) -> Result<AnalyzeStats> {
         }
         let decoded = read_transcript(&transcript)
             .with_context(|| format!("read {}", transcript.display()))?;
+        let named = invalid_utf8.files.len();
         invalid_utf8.add(&transcript, &decoded);
         let byte_len = decoded.byte_len;
         let text = decoded.text;
@@ -3105,6 +3114,10 @@ fn run_analyze(inputs: &Inputs, db: &Path) -> Result<AnalyzeStats> {
         let mut spans = extract_spans(&records, DEFAULT_IDLE_GAP_MS);
         let usage = extract_usage_events(&records);
         let (runs, subagent_hooks) = subagent_runs(&transcript, &mut invalid_utf8);
+        // Named now, before this transcript is fingerprinted: a run that fails
+        // later would otherwise never say where the repair was, and the next
+        // one skips the file as unchanged.
+        invalid_utf8.print_files_from(named);
         attribute_subagents(&mut spans, &runs);
         let sub_tokens: i64 = runs.iter().map(|run| run.out_tokens as i64).sum();
         let root = session_cwd(&text).map(|cwd| normalize_root(&cwd));
@@ -3272,7 +3285,6 @@ fn open_for_read(db: &Path, frozen: bool) -> Result<Store> {
         // a fresh db falls back to the defaults.
         let stats = run_analyze(&Inputs::resolve(InputFlags::default(), db, true)?, db)?;
         eprintln!("{}", Style::stderr().dim(&refresh_line(&stats)));
-        stats.invalid_utf8.print_files();
         return Store::open(db).context("open store");
     }
 
@@ -5437,6 +5449,16 @@ mod tests {
             ]
         );
         assert!(InvalidUtf8::default().file_notes().is_empty());
+    }
+
+    #[test]
+    fn a_control_character_in_a_named_path_is_escaped() {
+        let invalid = invalid_in(&[("/synthetic/a\nb\u{1b}[31m\\c.jsonl", 1)]);
+
+        assert_eq!(
+            invalid.file_notes(),
+            [r"decoded lossily: /synthetic/a\nb\u{1b}[31m\c.jsonl (1 invalid UTF-8 line(s))"]
+        );
     }
 
     #[test]

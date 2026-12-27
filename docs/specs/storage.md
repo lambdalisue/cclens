@@ -372,6 +372,26 @@ keeps it. Timezone is a **presentation** concern: the report converts to the
 target zone (default JST) when bucketing and displaying (`cli.md`). Storing local
 time would corrupt sorting and break portability across machines.
 
+## Reading a time window
+
+`--since` / `--until` (`cli.md`) limit a read to the sessions that started inside
+a window. A report is many separate queries — counts, their denominators, the
+attribution joins — and a condition added to each would be one omission away from
+dividing a windowed count by an all-time total, which looks like an ordinary
+number. So the limit sits **under** the queries (`Store::limit_to_window`): on the
+reading connection, a temporary view shadows every table that carries a
+`session_id`, plus `sessions` itself, and each declared view is re-created over
+them. Queries keep their unqualified names and see only the window; the tables
+are found from the store's shape, so one added later is covered without being
+listed. Nothing is written to the file.
+
+The contract is that a windowed read equals the same read of a store built from
+those sessions alone, with one deliberate exception, reached through `main.`:
+which Claude Code versions can record a rule load (`surfaces.md` "Rule loads") is
+a fact about the versions, not the period. Taken from the window, a period in
+which no conditional rule fired would leave every rule unmeasured — hiding
+exactly the rules that stopped firing.
+
 ## Project normalization
 
 A worktree directory has its own `cwd-slug` (a `...--wt-feat-x` suffix), so the

@@ -249,8 +249,10 @@ contributes nothing — and a rule with too few observed sessions is reported
 
 Both thresholds are tuning constants injected into the core, like the other
 wedges' "high cost" / "low usage" figures. Window and scope semantics are the
-same as every wedge: the window is the store's history, and a project rule is
-that project's finding.
+same as every wedge: the window is the store's history unless one is asked for,
+and a project rule is that project's finding. The recording floor alone is read
+from the whole store either way — it describes Claude Code versions, not a period
+(`storage.md` "Reading a time window").
 
 A few wedges depend on signals the tool does not yet fully have:
 
@@ -360,6 +362,27 @@ Because events carry a timestamp, every wedge can be evaluated over a window
 heavily last quarter but never this month is a different signal from one never
 used at all. The catalog is current (read now); usage is historical — the report
 states the window so "unused" is never mistaken for "never installed".
+
+### Wedges under a time window
+
+`--since` / `--until` (`cli.md` "Time window") limit the **events** side of the
+join. The catalog side cannot be limited the same way: it is a snapshot of the
+config as it stands, with no history. Joined as they are, the two would claim
+that a project nobody opened in the window holds nothing but unused config —
+every surface of it at zero uses — which says something about where the user
+worked, not about the config.
+
+So a catalog row is judged only if some session in the window **could have loaded
+it**: a project-scope surface needs a session of that project, a global one any
+session at all. The rest are dropped from `waste` and `doctor` rather than listed
+under a label: each of those views is a ranked list of things to act on, and a
+row that cannot be acted on from this window's evidence would still take a place
+in the ranking. The drop is announced instead, by naming the projects left out,
+so a shorter list is not read as a cleaner setup.
+
+Two limits follow from the catalog being a snapshot. A surface added *during* the
+window is judged over all of it, and a window that ended in the past is still
+judged against today's config; neither can be told from the store.
 
 ### Before / after a config change
 

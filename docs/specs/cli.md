@@ -62,6 +62,7 @@ it — `--db ./cclens.db`.
 
 ```
 cclens <view> [--scope global|project[:<slug>]] [--by <bucket>] [--frozen]
+              [--since <when>] [--until <when>]
               [--format table|markdown|json] [--db <path>]
 ```
 
@@ -108,6 +109,55 @@ routed (`core::scope`):
 `project:<slug>` (one). `doctor`, the optimize briefing, and (by default) the
 scoped views show **both layers split into sections** rather than a merged
 ranking.
+
+### Time window — measure one period
+
+After a config change the question is what the sessions *since* it still suffer,
+and an all-time report buries that under the history the change was meant to fix.
+`effect` does not answer it: it compares friction rates around each surface's own
+last change, not one period across every report. So `doctor`, `failures`, `stuck`,
+`waste`, `usage`, `cache`, `hooks`, `rules` and `prompts` take `--since <when>`
+and `--until <when>`. The store is not re-analyzed; the window selects from the
+rows it already holds (`storage.md` "Reading a time window").
+
+A window selects **sessions, by when each started** (`sessions.started_at`), and
+a selected session counts whole — the attribution time buckets use, too. With
+`usage --by day`, a session that began just before `--until` can therefore show
+work in a bucket after it. A session with no recorded start cannot be placed in
+time, so it is in no window.
+
+`<when>` is one of (`core::window`):
+
+- a date, `2026-01-31` — the **whole day**, at either end: `--since` starts with
+  it and `--until` includes it, so one date given to both selects that day;
+- a datetime, `2026-01-31T09:00[:00]`, exact at either end: `--since` includes a
+  session that started on it, `--until` does not;
+- an age, `14d`, `12h` or `2w`, counted back from now.
+
+A date, and a datetime without a zone, are in the presentation timezone (JST, as
+for time bucketing below), so `--since 2026-01-31` begins where the
+`--by day` bucket `2026-01-31` does. `Z` or an offset names another zone. There
+is no minute or month age, because `m` would read as either, and no fraction of a
+second, because the window is held in whole seconds. A value that cannot
+be read, or a `--since` not earlier than `--until`, is an error before anything
+is refreshed.
+
+A windowed report always says so: a stderr line gives the span and how many of
+the store's sessions it covers, `doctor` repeats the span in its heading and the
+flags in every follow-up command it names, and JSON carries a `window` object
+(`since`, `until`, `sessions`, `total_sessions`, `undated_sessions`). Without the
+flags the output is unchanged and has no `window` key.
+
+What a window does **not** move is the catalog: installed config, its weights and
+the hooks' matchers are today's, whatever period is asked for. The one weight that
+does move is an MCP server's: it is not in the config but measured from sessions
+(`config-format.md`), so under a window it is the latest measurement in it, and
+unknown when no session there recorded one. Config that no
+session in the window could have loaded is left out of `waste` and of `doctor`'s
+pruning section, and both name the projects that affects
+(`projects_without_sessions` in JSON); `doctor` then does not call an empty list
+"looking good" — see `surfaces.md` "Wedges under a time
+window".
 
 | View | Answers |
 | --- | --- |
@@ -184,7 +234,8 @@ caveats in `events.md` / `surfaces.md`):
   printing it alone under a "what to trim" heading reads as a startup saving the
   deletion never delivers.
 - "Unused" always carries the window it was evaluated over, so it is not mistaken
-  for "never installed".
+  for "never installed" — with `--since` / `--until`, "unused", "never loaded" and
+  `NEVER MATCHED` all mean *in that window*.
 - "Never loaded" always carries its observed-session count, and is not printed
   at all below the minimum — the load signal is younger than many stores, and a
   rule whose sessions could not have recorded a load is unmeasured, not idle.

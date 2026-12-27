@@ -18,3 +18,4 @@ pub mod surface;
 pub mod thrash;
 pub mod tool_load;
 pub mod usage;
+pub mod window;

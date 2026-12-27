@@ -22,6 +22,7 @@ use crate::core::surface::{Scope, Surface, is_usage_measurable};
 use crate::core::thrash::{BashOutcome, FileEdit, SandboxedRun, StepKind, WorkStep};
 use crate::core::tool_load::{ToolContext, ToolLoadStat};
 use crate::core::usage::UsageEvent;
+use crate::core::window::Window;
 
 /// The `meta` key holding the analysis semantics a store's rows were built with.
 const ANALYZER_META_KEY: &str = "analyzer_version";
@@ -567,8 +568,19 @@ pub struct EventCost {
     pub duration_sec: f64,
 }
 
+/// What a time window left in view of the sessions the store holds. Sessions
+/// with no recorded start cannot be placed in time, so they are in no window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowCoverage {
+    pub window: Window,
+    pub sessions: i64,
+    pub total_sessions: i64,
+    pub undated_sessions: i64,
+}
+
 pub struct Store {
     conn: Connection,
+    window: Option<WindowCoverage>,
 }
 
 /// `create_dir_all` with owner-only permissions on every directory it creates —
@@ -668,7 +680,7 @@ impl Store {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        Ok(Self { conn })
+        Ok(Self { conn, window: None })
     }
 
     /// An ephemeral in-memory store, for tests.
@@ -715,7 +727,76 @@ impl Store {
 
     fn from_connection(mut conn: Connection) -> Result<Self> {
         migrate(&mut conn)?;
-        Ok(Self { conn })
+        Ok(Self { conn, window: None })
+    }
+
+    /// Limit every later read on this connection to the sessions that started
+    /// inside `window`. Call at most once, on a store opened for reading.
+    ///
+    /// The limit sits under the queries rather than in them: a temporary view
+    /// shadows each table that carries a `session_id`, and each declared view is
+    /// re-created over those, so a query's unqualified names see only the
+    /// window. A report aggregates over many separate queries, and one that
+    /// missed a condition of its own would mix a windowed count with an
+    /// all-time denominator without anything looking wrong. `main.<table>` still
+    /// reaches the whole store, for the few facts that are not about a period
+    /// (`docs/specs/storage.md` "Reading a time window").
+    pub fn limit_to_window(&mut self, window: Window) -> Result<WindowCoverage> {
+        anyhow::ensure!(self.window.is_none(), "the store is already windowed");
+        let tx = self.conn.transaction()?;
+        tx.execute_batch("CREATE TEMP TABLE window_sessions (id TEXT PRIMARY KEY)")?;
+        // `started_at` is empty when no start was observed, which `strftime`
+        // turns into the NULL no bound admits.
+        tx.execute(
+            "INSERT INTO temp.window_sessions
+             SELECT id FROM (SELECT id, CAST(strftime('%s', started_at) AS INTEGER) AS start
+                             FROM main.sessions)
+             WHERE start IS NOT NULL AND (?1 IS NULL OR start >= ?1) AND (?2 IS NULL OR start < ?2)",
+            (window.since, window.until),
+        )?;
+        let coverage = tx.query_row(
+            "SELECT (SELECT COUNT(*) FROM temp.window_sessions), COUNT(*),
+                    COUNT(*) - COUNT(strftime('%s', started_at))
+             FROM main.sessions",
+            [],
+            |row| {
+                Ok(WindowCoverage {
+                    window,
+                    sessions: row.get(0)?,
+                    total_sessions: row.get(1)?,
+                    undated_sessions: row.get(2)?,
+                })
+            },
+        )?;
+        for (table, session_column) in session_tables(&tx)? {
+            tx.execute_batch(&format!(
+                "CREATE TEMP VIEW \"{table}\" AS SELECT * FROM main.\"{table}\"
+                 WHERE {session_column} IN (SELECT id FROM temp.window_sessions)"
+            ))?;
+        }
+        tx.execute_batch(&VIEW_SCHEMA.replace("CREATE VIEW", "CREATE TEMP VIEW"))?;
+        tx.commit()?;
+        self.window = Some(coverage);
+        Ok(coverage)
+    }
+
+    /// The window the store is limited to, when it is.
+    pub fn window(&self) -> Option<&WindowCoverage> {
+        self.window.as_ref()
+    }
+
+    /// Projects whose config is catalogued but that have no session in view —
+    /// under a window, those whose config no session in it could have loaded.
+    pub fn projects_without_sessions(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT project FROM surfaces
+             WHERE scope = 'project' AND project NOT IN (SELECT project FROM sessions)
+             ORDER BY project",
+        )?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Replace a session's events with a freshly-extracted set (idempotent
@@ -1332,22 +1413,15 @@ impl Store {
     pub fn rule_load_stats(&self) -> Result<Vec<RuleLoadStat>> {
         // Each session's newest load version, and whether it loaded on demand.
         let mut session_versions: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
-        let mut on_demand_versions: Vec<String> = Vec::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT session_id, project, cc_version, load_trigger FROM context_loads",
-            )?;
+            let mut stmt = self
+                .conn
+                .prepare("SELECT session_id, project, cc_version FROM context_loads")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let session: String = row.get(0)?;
                 let project: String = row.get(1)?;
                 let version: Option<String> = row.get(2)?;
-                let trigger: Option<String> = row.get(3)?;
-                if trigger.as_deref() == Some("on_demand")
-                    && let Some(version) = &version
-                {
-                    on_demand_versions.push(version.clone());
-                }
                 let entry = session_versions
                     .entry(session)
                     .or_insert_with(|| (project, None));
@@ -1361,6 +1435,17 @@ impl Store {
                 }
             }
         }
+        // Which versions can record a load is a fact about Claude Code, not about
+        // a period: read from the whole store even under a window, where one
+        // without an on-demand load would otherwise unmeasure every rule.
+        let on_demand_versions: Vec<String> = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT model FROM main.events
+                 WHERE kind = 'context_load' AND source = 'on_demand' AND model IS NOT NULL",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         let floor = recording_floor(on_demand_versions.iter().map(String::as_str));
         let observed: BTreeMap<&str, &str> = session_versions
             .iter()
@@ -2677,6 +2762,28 @@ fn table_shape(conn: &Connection, table: &str) -> Result<Vec<ColumnDef>> {
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(columns)
+}
+
+/// Every table holding per-session rows, with the column naming the session.
+/// Read from the store's own shape, so a table added later is included without
+/// being listed here.
+fn session_tables(conn: &Connection) -> Result<Vec<(String, &'static str)>> {
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM main.sqlite_master WHERE type = 'table' ORDER BY name")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut tables = Vec::new();
+    for name in names {
+        if name == "sessions" {
+            tables.push((name, "id"));
+        } else if table_shape(conn, &name)?
+            .iter()
+            .any(|c| c.name == "session_id")
+        {
+            tables.push((name, "session_id"));
+        }
+    }
+    Ok(tables)
 }
 
 fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
@@ -5381,6 +5488,256 @@ mod tests {
             }),
             ..session(id)
         }
+    }
+
+    /// A store with one session per day index, each with one of everything a
+    /// report counts.
+    fn store_with_daily_sessions(days: &[i64]) -> Store {
+        let mut store = Store::in_memory().unwrap();
+        for day in days {
+            let id = format!("d{day}");
+            let mut meta = started(&id, day * 86_400);
+            meta.project = format!("p{day}");
+            meta.root = format!("/tmp/p{day}");
+            meta.sub_tokens = 100;
+            meta.sub_agent_count = 1;
+            let path = meta.source_path.clone();
+            let mut spawn = agent_spawn("explorer", "toolu_1");
+            spawn.started_epoch_ms = day * 86_400_000;
+            store
+                .ingest_session(&meta, &[span("commit", 10, 5, 1.0)], &[spawn])
+                .unwrap();
+            store.set_session_tool_calls(&id, 4).unwrap();
+            store
+                .ingest_subagent_runs(
+                    &id,
+                    &path,
+                    &[subagent_run("explorer", "a1", "toolu_1", 100)],
+                )
+                .unwrap();
+            store
+                .ingest_prompts(&id, &path, &[(1, 0, "steer")])
+                .unwrap();
+            store
+                .ingest_tool_errors(&id, &path, &[(0, "path-not-found", "x", "Read", "f")])
+                .unwrap();
+            store
+                .ingest_work_events(
+                    &id,
+                    &path,
+                    &[
+                        WorkRow::file_edit(0, "a.rs", Some("/tmp/a.rs")),
+                        WorkRow::bash(0, "cargo", Some("ok"), false)
+                            .checked("cargo test", Some("ok")),
+                    ],
+                )
+                .unwrap();
+            store
+                .ingest_hook_activity(
+                    &id,
+                    &path,
+                    &[(hook_trace(HookOutcome::Blocked, Some("check")), Some(1))],
+                    &[(0, "Write", CallResult::Succeeded)],
+                )
+                .unwrap();
+            ingest_context(&mut store, &id, &path);
+            store
+                .ingest_prompt_cache(&id, &path, &[cache_observation(0, 5, None)], Some(1.0))
+                .unwrap();
+        }
+        store
+    }
+
+    fn ingest_context(store: &mut Store, id: &str, path: &str) {
+        store
+            .ingest_context_loads(
+                id,
+                path,
+                &[load(0, "/tmp/example/CLAUDE.md", LoadTrigger::Startup)],
+            )
+            .unwrap();
+        let tools = vec![session_tool("mcp__srv__q", Some(50), None, false, 1)];
+        let context = tool_context("shape", 0, tools);
+        store.ingest_tool_context(id, path, &context).unwrap();
+    }
+
+    fn days(since: Option<i64>, until: Option<i64>) -> Window {
+        Window {
+            since: since.map(|day| day * 86_400),
+            until: until.map(|day| day * 86_400),
+        }
+    }
+
+    #[test]
+    fn every_read_under_a_window_matches_a_store_holding_only_its_sessions() {
+        // Whatever a report asks, the answer has to be the one a store built
+        // from the window's sessions alone would give — the reporter's own
+        // workaround for not having a window.
+        let mut windowed = store_with_daily_sessions(&[10, 11, 12, 13]);
+        windowed.limit_to_window(days(Some(11), Some(13))).unwrap();
+        let expected = store_with_daily_sessions(&[11, 12]);
+
+        macro_rules! same {
+            ($($read:ident($($arg:expr),*)),+ $(,)?) => {$(
+                assert_eq!(
+                    format!("{:?}", windowed.$read($($arg),*).unwrap()),
+                    format!("{:?}", expected.$read($($arg),*).unwrap()),
+                    stringify!($read),
+                );
+            )+};
+        }
+        same!(
+            session_stats(),
+            session_roots(),
+            session_samples(),
+            subagent_totals(),
+            subagent_by_agent(),
+            subagent_by_agent_model(),
+            spawn_models(),
+            skill_usage(),
+            skill_event_costs(),
+            usage_counts(),
+            prompt_behavior_counts(),
+            error_counts(),
+            error_counts_by_project(),
+            error_examples(3),
+            error_tool_breakdown(),
+            work_counts("bash_cmd"),
+            work_counts("file_edit"),
+            work_steps(),
+            sandboxed_runs(),
+            file_edits(),
+            hook_traces(),
+            hook_triggers(None),
+            hook_triggers(Some("p10")),
+            cache_rows(),
+            reported_cost(),
+            baseline_floor(),
+            baseline_floor_per_project(),
+            latest_decomposition(),
+            tool_load_stats(),
+            measured_mcp_startup(),
+        );
+    }
+
+    #[test]
+    fn a_window_covers_every_table_that_holds_session_rows() {
+        let mut store = store_with_daily_sessions(&[10, 11]);
+        let tables = session_tables(&store.conn).unwrap();
+        for expected in [
+            "sessions",
+            "events",
+            "subagent_runs",
+            "cache_requests",
+            "session_costs",
+            "hook_runs",
+            "session_shapes",
+            "session_tools",
+            "session_mcp_instructions",
+        ] {
+            assert!(
+                tables.iter().any(|(name, _)| name == expected),
+                "{expected}"
+            );
+        }
+        store.limit_to_window(days(Some(20), None)).unwrap();
+        for (table, _) in &tables {
+            let count = |schema: &str| {
+                store
+                    .query(&format!("SELECT COUNT(*) FROM {schema}{table}"))
+                    .unwrap()
+                    .1[0][0]
+                    .clone()
+            };
+            assert_ne!(count("main."), "0", "{table} is exercised");
+            assert_eq!(count(""), "0", "{table} is windowed");
+        }
+        for view in [
+            "tool_errors",
+            "agent_spawns",
+            "context_loads",
+            "bash_commands",
+        ] {
+            let (_, rows) = store.query(&format!("SELECT * FROM {view}")).unwrap();
+            assert!(rows.is_empty(), "{view} is windowed");
+        }
+    }
+
+    #[test]
+    fn a_window_holds_a_start_on_its_since_and_not_one_on_its_until() {
+        for (since, until, sessions) in [
+            (Some(10), Some(11), 1),
+            (Some(11), None, 2),
+            (None, Some(11), 1),
+            (None, Some(10), 0),
+        ] {
+            let mut store = store_with_daily_sessions(&[10, 11, 12]);
+            let coverage = store.limit_to_window(days(since, until)).unwrap();
+            assert_eq!(coverage.sessions, sessions, "{since:?}..{until:?}");
+            assert_eq!(coverage.total_sessions, 3);
+        }
+    }
+
+    #[test]
+    fn a_session_with_no_known_start_is_in_no_window_and_is_counted() {
+        let mut store = store_with_daily_sessions(&[10]);
+        store.ingest_session(&session("undated"), &[], &[]).unwrap();
+
+        let coverage = store.limit_to_window(days(Some(0), None)).unwrap();
+
+        assert_eq!(coverage.sessions, 1);
+        assert_eq!(coverage.total_sessions, 2);
+        assert_eq!(coverage.undated_sessions, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rule_that_stopped_loading_in_the_window_is_observed_not_unmeasured() {
+        // The version that proves loads are recorded was seen writing one only
+        // before the window.
+        let tree = LinkedRules::new("windowed");
+        let mut store = Store::in_memory().unwrap();
+        store
+            .replace_surfaces(&[rule(
+                "rust",
+                tree.config_path("rust.md"),
+                LoadMode::PathConditional,
+            )])
+            .unwrap();
+        let rust = tree.real_path("rust.md");
+        for (day, path, trigger) in [
+            (1, rust.as_str(), LoadTrigger::OnDemand),
+            (2, "/tmp/example/CLAUDE.md", LoadTrigger::Startup),
+        ] {
+            let id = format!("s{day}");
+            let meta = started(&id, day * 86_400);
+            store.ingest_session(&meta, &[], &[]).unwrap();
+            store
+                .ingest_context_loads(&id, &meta.source_path, &[load(0, path, trigger)])
+                .unwrap();
+        }
+
+        store.limit_to_window(days(Some(2), None)).unwrap();
+
+        let stats = store.rule_load_stats().unwrap();
+        assert_eq!((stats[0].loads, stats[0].observed_sessions), (0, 1));
+    }
+
+    #[test]
+    fn a_catalogued_project_with_no_session_in_the_window_is_named() {
+        let mut store = store_with_daily_sessions(&[10, 11]);
+        store
+            .replace_surfaces(&[
+                surface("shared", Scope::Global, 10),
+                surface("a", Scope::Project("p10".into()), 10),
+                surface("b", Scope::Project("p11".into()), 10),
+            ])
+            .unwrap();
+        assert!(store.projects_without_sessions().unwrap().is_empty());
+
+        store.limit_to_window(days(Some(11), None)).unwrap();
+
+        assert_eq!(store.projects_without_sessions().unwrap(), vec!["p10"]);
     }
 
     #[test]

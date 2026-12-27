@@ -141,6 +141,13 @@ optimized: an unused/heavy config finding routes by where that file is
 installed, and a recurring failure belongs to the project that owns a strict
 majority of it — otherwise it is a cross-project habit and shows up as global.
 
+`--since <when>` / `--until <when>` (on `doctor`, `failures`, `stuck`, `waste`,
+`usage`, `cache`, `hooks`, `rules`, `prompts`) restrict a report to the sessions
+that started in that period — to see what is still worth fixing after a config
+change, say. `<when>` is a date (`2026-01-31`, the whole day in JST), a datetime
+(`2026-01-31T09:00`, or with a zone), or an age (`14d`, `12h`, `2w`). The store
+is filtered, not re-analyzed.
+
 ### Views
 
 Each is a curated lens that carries logic a raw query cannot (a classification,
@@ -160,6 +167,7 @@ cclens usage --by month       # usage per time bucket (JST: year|month|week|day|
 cclens failures               # recurring tool failures by category, ranked, with fixes
 cclens failures --scope global          # failures no project owns (a cross-project habit)
 cclens failures --scope project:<slug>  # one project's failures (fix lands in its config)
+cclens failures --since 14d    # …only in sessions started in the last 14 days
 cclens prompts                # how you steer the session (steer/correct/question/instruct)
 cclens stuck                 # files Claude got stuck re-editing in rapid bursts
 cclens hooks                 # per hook: matched calls, blocks, run time, injected context, cost per block

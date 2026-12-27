@@ -71,9 +71,10 @@ POSIX paths as written. `.` and `..` fold before matching and never climb
 above the root.
 
 Both are recorded in the store's `meta`, each `TO` and the config root as
-an absolute path, so a refresh (below) and a later `analyze` without them —
-from whatever directory it runs — read the same inputs — a store built from a copy is
-never refreshed from this machine's `~/.claude`. Giving them again replaces
+an absolute path — under rules the config root is recorded even when it came
+from `$CLAUDE_CONFIG_DIR` — so a refresh (below) and a later `analyze` without
+them, from whatever directory and environment it runs, read the same inputs: a
+store built from a copy is never refreshed from this machine's `~/.claude`. Giving them again replaces
 the record; a store whose rules changed re-ingests its transcripts once, since
 the loads already stored were mapped by the old rules (`storage.md`). One store
 holds one machine's inputs: analyzing another's into it would join that
@@ -367,7 +368,8 @@ cause and proposes a concrete fix, rather than handing the analysis back with a
 size, verifies before recommending removal (an "unused" skill may be invoked by
 subagents) by inspecting rather than asking, and pauses for exactly one thing —
 approval of the concrete fix-plan before any file is edited. A store
-analyzed through `--map-path` rules is refused: its findings are about another
+analyzed through `--map-path` rules is refused, even `--frozen` (the store's
+record alone decides, so a frozen run resolves no inputs): its findings are about another
 machine's config, and the session would propose edits to this one's. This "drive to a
 plan, gate only on applying it" shape is the design; if it changes, update
 `INSTRUCTIONS` in `core::optimize` and this paragraph together.

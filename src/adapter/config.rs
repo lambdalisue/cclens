@@ -1327,6 +1327,7 @@ mod tests {
         fs::remove_dir_all(&tmp).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_mapped_project_never_reads_config_linked_out_of_the_copy() {
         let tmp = fs::canonicalize(scratch_dir("mapped-links")).unwrap();

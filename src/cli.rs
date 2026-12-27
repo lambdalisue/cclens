@@ -617,17 +617,9 @@ fn optimize(
     frozen: bool,
     print: bool,
 ) -> Result<()> {
-    let inputs = Inputs::resolve(
-        InputFlags {
-            projects,
-            ..InputFlags::default()
-        },
-        db,
-        true,
-    )?;
     // The session it starts proposes edits to this machine's config; a store
     // read through `--map-path` rules describes another machine's.
-    if !inputs.map.is_empty() {
+    if is_mapped_store(db)? {
         anyhow::bail!(
             "{} was analyzed through --map-path rules: its findings are about \
              another machine's config, which `optimize` cannot edit here",
@@ -635,6 +627,14 @@ fn optimize(
         );
     }
     if !frozen {
+        let inputs = Inputs::resolve(
+            InputFlags {
+                projects,
+                ..InputFlags::default()
+            },
+            db,
+            true,
+        )?;
         let stats = run_analyze(&inputs, db)?;
         eprintln!("{}", Style::stderr().dim(&refresh_line(&stats)));
     }
@@ -3021,13 +3021,8 @@ fn run_analyze(inputs: &Inputs, db: &Path) -> Result<AnalyzeStats> {
     let projects = &inputs.projects;
     let mut store = Store::open(db).context("open store")?;
 
-    // Rows produced by older analysis semantics are rebuilt once: the
-    // fingerprint skip below would otherwise pin them forever, because the
-    // transcripts they came from will never change again. So are rows whose
-    // load paths went through other `--map-path` rules than these.
     let map_record = inputs.map_record();
-    let reuse_ingested = store.is_analyzer_current()?
-        && store.meta(PATH_MAP_META)?.unwrap_or_default() == map_record;
+    let reuse_ingested = begin_ingest(&mut store, &map_record)?;
     if !reuse_ingested {
         // A session whose transcript is gone is never re-ingested, so its rows
         // are folded where they are; otherwise it would stay a project of its
@@ -4633,6 +4628,36 @@ fn normalize_project(slug: &str) -> String {
     slug[..parent_end].to_string()
 }
 
+/// Whether the transcripts already ingested may be skipped when unchanged.
+///
+/// Rows produced by older analysis semantics are rebuilt once: the
+/// fingerprint skip would otherwise pin them forever, because the transcripts
+/// they came from will never change again. So are rows whose load paths went
+/// through other `--map-path` rules than `map_record`. Such a rebuild
+/// invalidates the store until the run completes, so a run that fails halfway
+/// leaves no fingerprint behind for a later run to trust — whichever rules
+/// that one is given.
+fn begin_ingest(store: &mut Store, map_record: &str) -> Result<bool> {
+    let reuse = store.is_analyzer_current()?
+        && store.meta(PATH_MAP_META)?.unwrap_or_default() == map_record;
+    if !reuse {
+        store.forget_analyzer_version()?;
+    }
+    Ok(reuse)
+}
+
+/// Whether `db` was analyzed through `--map-path` rules, read from the store
+/// alone — no input is resolved, so a frozen read needs none of them.
+fn is_mapped_store(db: &Path) -> Result<bool> {
+    if !db.exists() {
+        return Ok(false);
+    }
+    let store = Store::open(db).context("open store")?;
+    Ok(store
+        .meta(PATH_MAP_META)?
+        .is_some_and(|record| !record.is_empty()))
+}
+
 /// Store `meta` keys recording the inputs `analyze` was given, so a refresh
 /// reads the same ones. Empty means the default.
 const CONFIG_DIR_META: &str = "input_config_dir";
@@ -4725,8 +4750,11 @@ impl Inputs {
         })
     }
 
+    /// The config root to record: the one given, and under rules always the
+    /// one read, however it was chosen — a refresh of a copy must never fall
+    /// back to whatever `$CLAUDE_CONFIG_DIR` or `~/.claude` is then.
     fn config_record(&self) -> String {
-        match self.config_given {
+        match self.config_given || !self.map.is_empty() {
             true => self.config_dir.display().to_string(),
             false => String::new(),
         }
@@ -5937,5 +5965,52 @@ mod tests {
         }
         let refused = optimize(None, &db, &ScopeFilter::All, true, true).unwrap_err();
         assert!(refused.to_string().contains("--map-path"), "{refused}");
+    }
+
+    #[test]
+    fn a_mapped_store_records_its_config_root_however_it_was_chosen() {
+        let tmp = TempDir::new("map-path-env-config");
+        let rule = PathRule::parse(&format!("/home/me={}", tmp.0.display())).unwrap();
+        // Chosen through `$CLAUDE_CONFIG_DIR`, not `--config-dir`.
+        let inputs = Inputs {
+            projects: tmp.0.join("projects"),
+            config_dir: tmp.0.clone(),
+            config_given: false,
+            map: PathMap::new(vec![rule]),
+        };
+        assert_eq!(inputs.config_record(), tmp.0.display().to_string());
+        // Without rules the environment keeps choosing, as before.
+        let local = Inputs {
+            map: PathMap::default(),
+            ..inputs
+        };
+        assert_eq!(local.config_record(), "");
+    }
+
+    #[test]
+    fn a_change_of_rules_stays_unfinished_until_a_run_completes() {
+        let tmp = TempDir::new("map-path-partial");
+        let db = tmp.0.join("cclens.db");
+        let mut store = Store::open(&db).unwrap();
+        store.record_analyzer_version().unwrap();
+        store.set_meta(PATH_MAP_META, r#"["/a=/x"]"#).unwrap();
+
+        assert!(begin_ingest(&mut store, r#"["/a=/x"]"#).unwrap());
+        assert!(!begin_ingest(&mut store, r#"["/b=/y"]"#).unwrap());
+        // A run under the new rules that fails now leaves no reuse behind,
+        // even for a later run under the old ones.
+        assert!(!store.is_analyzer_current().unwrap());
+        assert!(!begin_ingest(&mut store, r#"["/a=/x"]"#).unwrap());
+    }
+
+    #[test]
+    fn whether_a_store_is_mapped_is_read_from_the_store_alone() {
+        let tmp = TempDir::new("map-path-frozen");
+        let db = tmp.0.join("cclens.db");
+        assert!(!is_mapped_store(&db).unwrap(), "no store yet");
+        let mut store = Store::open(&db).unwrap();
+        assert!(!is_mapped_store(&db).unwrap());
+        store.set_meta(PATH_MAP_META, r#"["/a=/x"]"#).unwrap();
+        assert!(is_mapped_store(&db).unwrap());
     }
 }

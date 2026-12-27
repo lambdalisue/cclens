@@ -291,7 +291,9 @@ sidesteps shell quoting for complex queries). This exists because the tool is a
 notably the `optimize` session chasing a root cause — should query the analyzed
 store, not re-parse the raw transcripts. The store is opened **read-only** so an
 ad-hoc query can never mutate the derived data, and an absent db is an error
-(run `analyze` first), not a silently-created empty one.
+(run `analyze` first), not a silently-created empty one. One invocation runs
+**one statement**: text holding a second one is an error, not a result for the
+first alone.
 
 A `tool_errors` view (`storage.md`) names the friction columns that are
 otherwise overloaded onto generic event columns (`category`, `excerpt`, `tool`,

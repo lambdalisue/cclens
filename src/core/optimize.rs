@@ -204,8 +204,8 @@ into a SQLite store; querying it is the tool's job, so do NOT re-parse the raw \
   Re-running `cclens analyze` is unnecessary — the store is already current. Schema crib:
     - tool_errors(session_id, project, category, excerpt, tool, target, started_epoch): one row \
 per failed tool call. `category` = friction class, `excerpt` = the actual error text (carries \
-the failing path/file — including any worktree segment like `/.wt/`, so a worktree-vs-main \
-split is a `WHERE excerpt LIKE …` away), `tool` = the tool that produced it, `target` = the \
+the failing path/file — including any worktree segment like `/.wt/` or \
+`/.claude/worktrees/`, so a worktree-vs-main split is a `WHERE excerpt LIKE …` away), `tool` = the tool that produced it, `target` = the \
 file_path it edited or command it ran (use this when the error text omits the path, e.g. \
 edit-precondition's \"File has not been read yet\"). `project` = the session's cwd slug.
     - subagent_runs(session_id, agent, spawn_depth, model, out_tokens, run_path, …): one row per \

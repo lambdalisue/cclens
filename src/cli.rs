@@ -2794,6 +2794,18 @@ fn run_analyze(projects: Option<PathBuf>, db: &Path) -> Result<AnalyzeStats> {
     // fingerprint skip below would otherwise pin them forever, because the
     // transcripts they came from will never change again.
     let reuse_ingested = store.is_analyzer_current()?;
+    if !reuse_ingested {
+        // A session whose transcript is gone is never re-ingested, so its rows
+        // are folded where they are; otherwise it would stay a project of its
+        // own beside the repository its later sessions fold onto.
+        store.refold_worktrees(session_project, normalize_root, |path, root| {
+            let folded = fold_worktree_path(path, root);
+            if folded == path {
+                return folded;
+            }
+            canonical_path(&folded).unwrap_or(folded)
+        })?;
+    }
 
     let mut sessions = 0;
     let mut skipped = 0;
@@ -3077,33 +3089,62 @@ fn file_fingerprint(path: &Path) -> Option<(i64, i64)> {
     Some((mtime, meta.len() as i64))
 }
 
+/// The directories a repository keeps its worktrees in, one checkout per child:
+/// `.wt/<name>`, and `.claude/worktrees/<name>`, where Claude Code makes its own.
+/// Each has a slug form in `WORKTREE_SLUG_MARKERS`; the two lists must agree
+/// (`docs/specs/storage.md` "Project normalization").
+const WORKTREE_DIRS: [&[&str]; 2] = [&[".wt"], &[".claude", "worktrees"]];
+
+/// `WORKTREE_DIRS` as a cwd-slug spells them, which turns every separator and
+/// dot into `-`.
+const WORKTREE_SLUG_MARKERS: [&str; 2] = ["--wt-", "--claude-worktrees-"];
+
+/// Split a path inside a worktree checkout into the repository that owns the
+/// worktree and the rest of the path below the checkout; `None` when the path is
+/// in no worktree. The outermost worktree wins, so a worktree made inside
+/// another still belongs to the one repository — as the slug form cuts at its
+/// first marker.
+///
+/// Either separator delimits a segment, so a cwd recorded on Windows
+/// (`C:\repo\.wt\feat-x`) folds like a unix one. The slug form is separator-free,
+/// so without this the two halves of the same normalization disagreed and a
+/// project folded by slug stayed split by root.
+fn split_worktree(path: &str) -> Option<(&str, &str)> {
+    const SEPARATORS: [char; 2] = ['/', '\\'];
+    let (start, below_dir) = path.match_indices(SEPARATORS).find_map(|(separator, _)| {
+        let start = separator + 1;
+        WORKTREE_DIRS.iter().find_map(|dir| {
+            let mut rest = &path[start..];
+            for segment in *dir {
+                rest = rest.strip_prefix(segment)?.strip_prefix(SEPARATORS)?;
+            }
+            Some((start, rest))
+        })
+    })?;
+    let below_checkout = below_dir
+        .find(SEPARATORS)
+        .map_or("", |name_end| &below_dir[name_end..]);
+
+    let parent = &path[..start - 1];
+    // Directly under a filesystem root there is no parent to fold onto: the
+    // separator *is* the root, so dropping it would turn `/.wt/x` into `""` and
+    // `C:\.wt\x` into a drive-relative `C:`. A drive prefix is exactly two
+    // bytes, which keeps an ordinary directory whose name ends in a colon out
+    // of this branch.
+    let repository = if parent.is_empty() || (parent.len() == 2 && parent.ends_with(':')) {
+        &path[..start]
+    } else {
+        parent
+    };
+    Some((repository, below_checkout))
+}
+
 /// Fold a worktree checkout's path onto its parent repository, mirroring
 /// `normalize_project`'s slug rule at path level: `/repo/.wt/feat-x` → `/repo`.
-///
-/// Either separator delimits the segment, so a cwd recorded on Windows
-/// (`C:\repo\.wt\feat-x`) folds like a unix one. The slug rule keys on `--wt-`
-/// and is separator-free, so without this the two halves of the same
-/// normalization disagreed and a project folded by slug stayed split by root.
 fn normalize_root(cwd: &str) -> String {
-    const SEGMENT: &str = ".wt";
-    for (idx, _) in cwd.match_indices(SEGMENT) {
-        let has_parent = cwd[..idx].ends_with(['/', '\\']);
-        let has_child = cwd[idx + SEGMENT.len()..].starts_with(['/', '\\']);
-        if has_parent && has_child {
-            // `idx` is at least 1 here, and the separator before it is one byte.
-            let parent = &cwd[..idx - 1];
-            // Directly under a filesystem root there is no parent to fold onto:
-            // the separator *is* the root, so dropping it would turn `/.wt/x`
-            // into `""` and `C:\.wt\x` into a drive-relative `C:`. A drive
-            // prefix is exactly two bytes, which keeps an ordinary directory
-            // whose name ends in a colon out of this branch.
-            if parent.is_empty() || (parent.len() == 2 && parent.ends_with(':')) {
-                return cwd[..idx].to_string();
-            }
-            return parent.to_string();
-        }
-    }
-    cwd.to_string()
+    split_worktree(cwd)
+        .map_or(cwd, |(repository, _)| repository)
+        .to_string()
 }
 
 /// Every subagent run of a session, read from `<sessionId>/subagents/` beside
@@ -3179,34 +3220,29 @@ fn subagent_runs(
 /// is the parent project's, its catalog is scanned at the parent's root, and a
 /// worktree's copy of a rule is that rule. Left unfolded, every load of it
 /// would miss the catalog while the session still counted as observed, and the
-/// rule would read as never firing. A path outside the worktree, or a cwd in
-/// no worktree, is returned as is.
+/// rule would read as never firing.
+///
+/// Any worktree of the session's own repository folds, not only the one its
+/// `cwd` names: a session can enter a worktree after it started. A path outside
+/// them, another repository's worktree included, is returned as is.
+///
+/// The repository is matched as a directory, not by spelling: a transcript
+/// records the real path of a load even when the session's cwd went through a
+/// link.
 fn fold_worktree_path(path: &str, cwd: &str) -> String {
     let root = normalize_root(cwd);
-    if root == cwd || root.is_empty() {
-        return path.to_string();
+    let mut folded = path.to_string();
+    // A worktree made inside another leaves one more checkout to fold.
+    while let Some((repository, rest)) = split_worktree(&folded)
+        && is_same_directory(repository, &root)
+    {
+        folded = format!("{repository}{rest}");
     }
-    // The checkout is the root plus two whole segments: `.wt` and the
-    // worktree's own name. Cut at segment boundaries — a substring search for
-    // the name would match inside `.wt` itself for a worktree named `wt`.
-    let after_root = &cwd[root.len()..];
-    let mut end = 0;
-    for _ in 0..2 {
-        let rest = &after_root[end..];
-        let start = rest.len() - rest.trim_start_matches(['/', '\\']).len();
-        let len = rest[start..]
-            .find(['/', '\\'])
-            .unwrap_or(rest.len() - start);
-        if len == 0 {
-            return path.to_string();
-        }
-        end += start + len;
-    }
-    let checkout = &cwd[..root.len() + end];
-    match path.strip_prefix(checkout) {
-        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => format!("{root}{rest}"),
-        _ => path.to_string(),
-    }
+    folded
+}
+
+fn is_same_directory(a: &str, b: &str) -> bool {
+    a == b || canonical_path(a).is_some_and(|real| canonical_path(b) == Some(real))
 }
 
 /// Every config-file load of a session: its own transcript's, plus every
@@ -4147,7 +4183,7 @@ fn session_meta(
         .unwrap_or("unknown")
         .to_string();
     SessionMeta {
-        project: normalize_project(&slug),
+        project: session_project(&slug, &root),
         slug,
         id,
         root,
@@ -4158,13 +4194,43 @@ fn session_meta(
     }
 }
 
-/// Fold a worktree slug onto its parent project so usage is not split across
-/// `...--wt-feat-x` directories (see `docs/specs/storage.md`).
-fn normalize_project(slug: &str) -> String {
-    match slug.split_once("--wt-") {
-        Some((parent, _)) => parent.to_string(),
-        None => slug.to_string(),
+/// A session's project: the slug of its folded `root`, when the raw slug is that
+/// or a worktree under it. A slug alone cannot tell the ordinary directory
+/// `/repo/.claude-worktrees/x` from the worktree `/repo/.claude/worktrees/x`; the
+/// path can. Without a root that explains the slug, the slug folds by itself.
+fn session_project(slug: &str, root: &str) -> String {
+    let project = slug_of(root);
+    match slug.strip_prefix(&project) {
+        Some(rest)
+            if !root.is_empty()
+                && (rest.is_empty()
+                    || WORKTREE_SLUG_MARKERS
+                        .iter()
+                        .any(|marker| rest.starts_with(marker))) =>
+        {
+            project
+        }
+        _ => normalize_project(slug),
     }
+}
+
+/// The project directory name Claude Code gives a cwd.
+fn slug_of(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Fold a worktree slug onto its parent project so usage is not split across
+/// `...--wt-feat-x` or `...--claude-worktrees-feat-x` directories (see
+/// `docs/specs/storage.md`).
+fn normalize_project(slug: &str) -> String {
+    let parent_end = WORKTREE_SLUG_MARKERS
+        .iter()
+        .filter_map(|marker| slug.find(marker))
+        .min()
+        .unwrap_or(slug.len());
+    slug[..parent_end].to_string()
 }
 
 fn default_projects_dir() -> Result<PathBuf> {
@@ -4791,6 +4857,150 @@ mod tests {
                 r"C:\repo\.wt\feat-x"
             ),
             r"C:\repo\.claude\rules\rust.md"
+        );
+    }
+
+    #[test]
+    fn a_claude_worktree_folds_by_slug_and_by_path_alike() {
+        for (cwd, repo) in [
+            (
+                "/tmp/example/repo/.claude/worktrees/feat-x",
+                "/tmp/example/repo",
+            ),
+            (
+                "/tmp/example/repo/.claude/worktrees/feat-x/src",
+                "/tmp/example/repo",
+            ),
+            (
+                r"C:\example\repo\.claude\worktrees\feat-x",
+                r"C:\example\repo",
+            ),
+            // One layout nested in the other folds onto the outermost repository.
+            (
+                "/tmp/example/repo/.wt/a/.claude/worktrees/b",
+                "/tmp/example/repo",
+            ),
+            (
+                "/tmp/example/repo/.claude/worktrees/a/.wt/b",
+                "/tmp/example/repo",
+            ),
+            // Neither names a checkout inside a `.claude/worktrees` directory.
+            (
+                "/tmp/example/repo/.claude/worktrees",
+                "/tmp/example/repo/.claude/worktrees",
+            ),
+            (
+                "/tmp/example/x.claude/worktrees/feat-x",
+                "/tmp/example/x.claude/worktrees/feat-x",
+            ),
+            ("/tmp/example/repo/.claude", "/tmp/example/repo/.claude"),
+        ] {
+            assert_eq!(normalize_root(cwd), repo, "path form of {cwd}");
+            assert_eq!(
+                normalize_project(&slug_of(cwd)),
+                slug_of(repo),
+                "slug form of {cwd}"
+            );
+            assert_eq!(normalize_root(repo), repo, "idempotent for {repo}");
+        }
+    }
+
+    #[test]
+    fn a_directory_whose_slug_only_looks_like_a_worktree_stays_its_own_project() {
+        let project = |cwd: &str| session_project(&slug_of(cwd), &normalize_root(cwd));
+        assert_eq!(
+            project("/tmp/example/repo/.claude-worktrees/x"),
+            "-tmp-example-repo--claude-worktrees-x"
+        );
+        assert_eq!(
+            project("/tmp/example/repo/-wt-x"),
+            "-tmp-example-repo--wt-x"
+        );
+        assert_eq!(
+            project("/tmp/example/repo/.claude/worktrees/x"),
+            "-tmp-example-repo"
+        );
+        // A real worktree of such a directory folds onto it, not past it.
+        assert_eq!(
+            project("/tmp/example/repo/.claude-worktrees/x/.claude/worktrees/y"),
+            "-tmp-example-repo--claude-worktrees-x"
+        );
+        // A root that is not where the slug points says nothing about it.
+        assert_eq!(
+            session_project("-tmp-example-repo-sub", "/tmp/example/repo"),
+            "-tmp-example-repo-sub"
+        );
+        assert_eq!(
+            session_project("-tmp-example-repo--claude-worktrees-x", ""),
+            "-tmp-example-repo"
+        );
+    }
+
+    #[test]
+    fn a_load_inside_a_claude_worktree_folds_onto_the_parent_checkout() {
+        assert_eq!(
+            fold_worktree_path(
+                "/tmp/example/repo/.claude/worktrees/feat-x/.claude/rules/rust.md",
+                "/tmp/example/repo/.claude/worktrees/feat-x/src"
+            ),
+            "/tmp/example/repo/.claude/rules/rust.md"
+        );
+    }
+
+    #[test]
+    fn a_load_in_a_worktree_the_session_entered_later_folds_too() {
+        // Claude Code can move a session into a worktree after it started, so
+        // the recorded cwd is still the main checkout.
+        assert_eq!(
+            fold_worktree_path(
+                "/tmp/example/repo/.claude/worktrees/feat-x/CLAUDE.md",
+                "/tmp/example/repo"
+            ),
+            "/tmp/example/repo/CLAUDE.md"
+        );
+    }
+
+    #[test]
+    fn a_load_in_a_worktree_nested_in_another_folds_all_the_way() {
+        assert_eq!(
+            fold_worktree_path(
+                "/tmp/example/repo/.claude/worktrees/a/.wt/b/CLAUDE.md",
+                "/tmp/example/repo"
+            ),
+            "/tmp/example/repo/CLAUDE.md"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_load_folds_when_the_session_reached_the_repository_through_a_link() {
+        let mut base = std::env::temp_dir();
+        base.push(format!("cclens-linked-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        let link = base.join("link");
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (real, link) = (real.display().to_string(), link.display().to_string());
+
+        // Only the repository is still there: the worktree itself is gone.
+        let load = |root: &str| format!("{root}/.claude/worktrees/feat-x/CLAUDE.md");
+        let linked_session = fold_worktree_path(&load(&real), &link);
+        let linked_load = fold_worktree_path(&load(&link), &real);
+        fs::remove_dir_all(&base).unwrap();
+
+        assert_eq!(linked_session, format!("{real}/CLAUDE.md"));
+        assert_eq!(linked_load, format!("{link}/CLAUDE.md"));
+    }
+
+    #[test]
+    fn a_load_in_another_repositorys_worktree_keeps_its_path() {
+        assert_eq!(
+            fold_worktree_path(
+                "/tmp/example/other/.claude/worktrees/feat-x/CLAUDE.md",
+                "/tmp/example/repo"
+            ),
+            "/tmp/example/other/.claude/worktrees/feat-x/CLAUDE.md"
         );
     }
 

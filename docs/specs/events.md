@@ -86,8 +86,9 @@ Two kinds carry caveats that downstream reports must honour:
   history under the path it had, instead of an id frozen at ingest that the
   catalog may no longer contain. Loads read from a subagent's transcript are
   the parent session's events: the rule fired inside that session's work, and
-  some rules only ever fire inside a subagent. A file loaded inside the session's
-  worktree checkout is recorded as the same file in the parent checkout, the
+  some rules only ever fire inside a subagent. A file loaded inside a worktree
+  checkout of the session's repository — the one it started in, or one it entered
+  later — is recorded as the same file in the parent checkout, the
   way the session itself is folded onto the parent project (`storage.md`
   "Project normalization"): the catalog is scanned at the parent's root, so an
   unfolded path would miss it while the session still counted as observed,

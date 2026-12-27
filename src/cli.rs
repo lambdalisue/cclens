@@ -3606,9 +3606,11 @@ fn session_context_loads(transcript: &Path, text: &str, map: &PathMap) -> Vec<Co
     }
     for load in &mut loads {
         // Recorded where it was loaded; mapped to where it is here before the
-        // join, as the catalog is. A path no rule matches keeps its recorded
-        // spelling, which joins nothing — and is never looked up here.
+        // join, as the catalog is. A path no rule matches is kept under a key
+        // that is no path here, so it joins nothing — even when its recorded
+        // spelling happens to name a catalogued file — and is never looked up.
         let Some(local) = map.local(&load.path) else {
+            load.path = map.unmatched_key(&load.path);
             continue;
         };
         let local = local.display().to_string();
@@ -3942,16 +3944,22 @@ fn usage_by_time(store: &Store, bucket: Bucket, format: Format) -> Result<()> {
 /// Read all installed config (global scope) into one surface list.
 fn read_global_surfaces(config_dir: &Path, reach: &Reach) -> Vec<Surface> {
     let scope = Scope::Global;
-    let mut surfaces = read_skill_surfaces(&config_dir.join("skills"), &scope);
-    surfaces.extend(read_rule_surfaces(&config_dir.join("rules"), &scope));
-    surfaces.extend(read_agent_surfaces(&config_dir.join("agents"), &scope));
+    let mut surfaces = read_skill_surfaces(&config_dir.join("skills"), &scope, reach);
+    surfaces.extend(read_rule_surfaces(&config_dir.join("rules"), &scope, reach));
+    surfaces.extend(read_agent_surfaces(
+        &config_dir.join("agents"),
+        &scope,
+        reach,
+    ));
     surfaces.extend(read_mcp_server_surfaces(
         &config_dir.join("mcp.json"),
         &scope,
+        reach,
     ));
     surfaces.extend(read_hook_surfaces(
         &[config_dir.join("settings.json")],
         &scope,
+        reach,
     ));
     surfaces.extend(read_claude_md_surfaces_reaching(
         &[(&config_dir.join("CLAUDE.md"), "global")],
@@ -5871,6 +5879,14 @@ mod tests {
             "00000000-0000-0000-0000-000000000002",
             &local_root,
             &format!("{local_root}/.claude/rules/local-only.md"),
+        );
+        // A recording no rule matches, spelled as the copy's file is here.
+        write_session(
+            &projects,
+            "-elsewhere",
+            "00000000-0000-0000-0000-000000000003",
+            "/elsewhere",
+            &remote_rules.join("remote-only.md").display().to_string(),
         );
 
         let db = tmp.0.join("cclens.db");

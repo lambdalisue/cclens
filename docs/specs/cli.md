@@ -64,11 +64,15 @@ That one rule is the boundary: a project root, a loaded file, an absolute or
 `~/` import, and a relative import or link that resolves outside every `TO`
 and the config root are all treated as gone (`config-format.md`). Windows
 paths are matched with separators, drive letter and case normalized, as
-Windows itself treats them; POSIX paths as written. `.` and `..` fold before
-matching and never climb above the root.
+Windows itself treats them — the extended `\\?\` and `\\?\UNC\` spellings
+included — and the rest of such a path finds the copy's entry whatever its
+case, since a copy on a case-sensitive file system holds just one spelling;
+POSIX paths as written. `.` and `..` fold before matching and never climb
+above the root.
 
-Both are recorded in the store's `meta`, so a refresh (below) and a later
-`analyze` without them read the same inputs — a store built from a copy is
+Both are recorded in the store's `meta`, each `TO` and the config root as
+an absolute path, so a refresh (below) and a later `analyze` without them —
+from whatever directory it runs — read the same inputs — a store built from a copy is
 never refreshed from this machine's `~/.claude`. Giving them again replaces
 the record; a store whose rules changed re-ingests its transcripts once, since
 the loads already stored were mapped by the old rules (`storage.md`). One store

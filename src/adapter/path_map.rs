@@ -36,7 +36,17 @@ struct Recorded {
 
 impl Recorded {
     fn parse(path: &str) -> Option<Self> {
-        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        // `\\?\UNC\server\share` is the extended spelling of `\\server\share`;
+        // any other `\\?\` prefix just precedes an ordinary drive path.
+        const EXTENDED_UNC: &str = r"\\?\UNC\";
+        let unc;
+        let path = match path.get(..EXTENDED_UNC.len()) {
+            Some(prefix) if prefix.eq_ignore_ascii_case(EXTENDED_UNC) => {
+                unc = format!(r"\\{}", &path[EXTENDED_UNC.len()..]);
+                unc.as_str()
+            }
+            _ => path.strip_prefix(r"\\?\").unwrap_or(path),
+        };
         let (kind, head, rest) = if path == "~" || path.starts_with("~/") {
             (Kind::Home, None, &path[1..])
         } else if let Some(rest) = path.strip_prefix(r"\\") {
@@ -92,6 +102,25 @@ impl Recorded {
     }
 }
 
+/// `dir/name`, spelled as `dir` holds it when an entry differs from `name`
+/// only in case — the exact name first, then the first such entry by name, for
+/// a deterministic pick. As recorded when `dir` holds neither.
+fn entry_ignoring_case(dir: &Path, name: &str) -> PathBuf {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return dir.join(name);
+    };
+    let mut matches: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|entry| entry.eq_ignore_ascii_case(name))
+        .collect();
+    if matches.iter().any(|entry| entry == name) {
+        return dir.join(name);
+    }
+    matches.sort();
+    dir.join(matches.first().map_or(name, String::as_str))
+}
+
 /// `C:\…`, `C:/…` or a bare `C:`.
 fn is_drive(path: &str) -> bool {
     let bytes = path.as_bytes();
@@ -110,7 +139,8 @@ pub fn is_recorded_absolute(path: &str) -> bool {
 /// One `FROM=TO` rule.
 #[derive(Debug, Clone)]
 pub struct PathRule {
-    /// The rule as given, kept for the store's record.
+    /// The rule with `TO` made absolute, for the store's record: a later run
+    /// from another directory must find the same copy.
     spec: String,
     from: String,
     to: PathBuf,
@@ -134,7 +164,7 @@ impl PathRule {
             .filter(|dir| dir.is_dir())
             .ok_or_else(|| format!("--map-path '{spec}': TO is not a directory here"))?;
         Ok(Self {
-            spec: spec.to_string(),
+            spec: format!("{from}={}", to.display()),
             from: from.to_string(),
             to,
         })
@@ -166,7 +196,8 @@ impl PathMap {
         self.rules.is_empty()
     }
 
-    /// The rules as given, for the store's record and a refresh to re-parse.
+    /// The rules, `TO` absolute, for the store's record and a refresh to
+    /// re-parse.
     pub fn specs(&self) -> &[String] {
         &self.specs
     }
@@ -186,8 +217,30 @@ impl PathMap {
             .filter(|(from, _)| path.starts_with(from))
             .max_by_key(|(from, _)| from.parts.len())?;
         let mut local = to.clone();
-        local.extend(&path.parts[from.parts.len()..]);
+        for part in &path.parts[from.parts.len()..] {
+            local = match path.kind {
+                // Windows names `App` and `app` alike; the copy, on a
+                // case-sensitive file system, holds one of them.
+                Kind::Windows => entry_ignoring_case(&local, part),
+                Kind::Posix | Kind::Home => local.join(part),
+            };
+        }
         Some(local)
+    }
+
+    /// The key an unmatched recorded load is stored under: it keeps the
+    /// recorded spelling for display, but is not an absolute path here, so it
+    /// never equals a catalogued file's path and joins nothing.
+    pub fn unmatched_key(&self, recorded: &str) -> String {
+        format!("unmapped:{recorded}")
+    }
+
+    /// Whether the rules describe a Windows machine: some rule is rooted at a
+    /// drive or share and none at `/`. Its config then separates the path of a
+    /// relative `@import` with `\` as well as `/`.
+    pub fn records_windows(&self) -> bool {
+        let rooted = |kind| self.rules.iter().any(|(from, _)| from.kind == kind);
+        rooted(Kind::Windows) && !rooted(Kind::Posix)
     }
 
     /// The directories the rules lead to: with rules, everything an analysis
@@ -287,6 +340,85 @@ mod tests {
         let map = map(&[(r"\\nas\team", &share)]);
         assert_eq!(map.local(r"\\NAS\team\doc.md"), Some(share.join("doc.md")));
         assert_eq!(map.local(r"\\nas\other\doc.md"), None);
+    }
+
+    #[test]
+    fn an_extended_unc_path_is_the_share_it_names() {
+        let share = scratch("extended-unc");
+        let map = map(&[(r"\\nas\team", &share)]);
+        assert_eq!(
+            map.local(r"\\?\UNC\nas\team\doc.md"),
+            Some(share.join("doc.md"))
+        );
+        // A rule may be spelled the extended way too.
+        let map = super::PathMap::new(vec![
+            PathRule::parse(&format!(r"\\?\UNC\nas\team={}", share.display())).unwrap(),
+        ]);
+        assert_eq!(map.local(r"\\nas\team\doc.md"), Some(share.join("doc.md")));
+    }
+
+    #[test]
+    fn a_windows_path_finds_the_copy_whatever_the_case_of_its_rest() {
+        let home = scratch("windows-rest-case");
+        fs::create_dir_all(home.join("src/App/.claude/rules")).unwrap();
+        fs::write(home.join("src/App/.claude/rules/Rust.md"), "").unwrap();
+        let map = map(&[(r"C:\Users\Me", &home)]);
+        assert_eq!(
+            map.local(r"c:\users\me\SRC\app\.claude\rules\rust.md"),
+            Some(home.join("src/App/.claude/rules/Rust.md"))
+        );
+        // A name the copy lacks keeps the recorded spelling.
+        assert_eq!(
+            map.local(r"C:\Users\Me\src\App\Missing\x.md"),
+            Some(home.join("src/App/Missing/x.md"))
+        );
+    }
+
+    #[test]
+    fn a_rule_records_its_target_as_an_absolute_path() {
+        let home = scratch("relative-target");
+        let parent = home.parent().unwrap();
+        let name = home.file_name().unwrap().to_str().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        // `TO` relative to the parent, spelled from wherever the run started.
+        let relative = pathdiff(parent, &cwd).join(name);
+        let rule = PathRule::parse(&format!("/home/me={}", relative.display())).unwrap();
+        let map = PathMap::new(vec![rule]);
+        assert_eq!(map.specs(), [format!("/home/me={}", home.display())]);
+    }
+
+    /// `to` spelled relative to `from` (both absolute).
+    fn pathdiff(to: &Path, from: &Path) -> PathBuf {
+        let common = to
+            .components()
+            .zip(from.components())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut out = PathBuf::new();
+        for _ in from.components().skip(common) {
+            out.push("..");
+        }
+        out.extend(to.components().skip(common));
+        out
+    }
+
+    #[test]
+    fn an_unmatched_recording_joins_nothing_here() {
+        let home = scratch("unmatched-key");
+        let map = map(&[("/home/me", &home)]);
+        let key = map.unmatched_key("/other/x.md");
+        // Never the spelling of a path of this machine, mapped or not.
+        assert!(!Path::new(&key).is_absolute(), "{key}");
+        assert!(key.contains("/other/x.md"), "{key}");
+    }
+
+    #[test]
+    fn the_recording_machine_is_windows_when_every_rooted_rule_is() {
+        let dir = scratch("flavor");
+        assert!(map(&[(r"C:\Users\Me", &dir), ("~", &dir)]).records_windows());
+        assert!(!map(&[("/home/me", &dir), ("~", &dir)]).records_windows());
+        assert!(!map(&[("~", &dir)]).records_windows());
+        assert!(!PathMap::default().records_windows());
     }
 
     #[test]

@@ -156,7 +156,8 @@ back into this machine — then tell `analyze` where they are and how the paths
 recorded there map to the copy:
 
 ```sh
-# Its ~/.claude: what cclens reads, and nothing else (no credentials).
+# Its ~/.claude: only the files cclens reads. Settings and transcripts can
+# still hold secrets — review the copy before moving it off that machine.
 rsync -aLm --include='/CLAUDE.md' --include='/settings*.json' --include='/mcp.json' \
   --include='/skills/***' --include='/rules/***' --include='/agents/***' \
   --include='/projects/***' --exclude='*' box:.claude/ ~/copies/box/home/.claude/
@@ -174,7 +175,11 @@ cclens doctor --db ~/.local/state/cclens/box.db
 
 Keep the copy's layout: transcripts record the global config at its own path
 (`/home/me/.claude/CLAUDE.md`), so a `.claude` copied under the copied home is
-covered by the same rule. `--map-path FROM=TO` is repeatable (the longest match wins) and takes Windows
+covered by the same rule. The filters above copy only the `CLAUDE.md` files
+themselves: copy whatever they `@import` too, at the same relative path, or
+that content is missing from the analysis (an import that cannot be read is
+skipped, like on any machine). `--map-path FROM=TO` is repeatable (the longest
+match wins) and takes Windows
 paths too (`'C:\Users\me=/copies/win/home'`); `~` stands for the other
 machine's home in its `CLAUDE.md` imports. Once any rule is given, a recorded
 path no rule matches is treated as absent, never read from this machine. Both

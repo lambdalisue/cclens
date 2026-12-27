@@ -29,7 +29,8 @@ cclens doctor
 
 `doctor` refreshes the store automatically (incremental; fast when current)
 and prints a freshness line on stderr. If the user asked about one layer, add
-`--scope global` or `--scope project:<slug>`. (`doctor` has a `--format json` for machine use, but present the default text form.)
+`--scope global` or `--scope project:<slug>`; if they asked about a period or what
+is left since a change, add `--since <date|14d>` (and `--until`). (`doctor` has a `--format json` for machine use, but present the default text form.)
 
 ## 3. Present
 

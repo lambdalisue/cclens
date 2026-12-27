@@ -6,7 +6,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use super::{Align, Format, Style, emit_json, fmt_tokens, open_for_read, preamble, render};
+use super::{
+    Align, Format, Style, WindowArgs, emit_report, fmt_tokens, nothing_found, open_windowed,
+    preamble, render,
+};
 use crate::core::bucket::{Bucket, JST_OFFSET_SECS, bucket_label};
 use crate::core::cache::{
     BreakCause, CacheRow, CacheTotals, CauseBreaks, RECURRING_BREAK_SESSIONS, SurfaceBreaks,
@@ -109,7 +112,8 @@ impl CacheSummary {
     }
 
     /// The doctor's COST line, or nothing when no request was measured.
-    pub(super) fn doctor_lines(&self, style: &Style) -> Vec<String> {
+    /// `details` is the styled command that shows the rest.
+    pub(super) fn doctor_lines(&self, style: &Style, details: &str) -> Vec<String> {
         let Some(hit) = self.totals.hit_rate() else {
             return Vec::new();
         };
@@ -125,7 +129,7 @@ impl CacheSummary {
                 fmt_tokens(self.totals.rebuilt_tokens),
                 top.cause,
                 fmt_tokens(top.rebuilt_tokens),
-                style.command("cclens cache")
+                details
             ));
         }
         let (cost, reporting, sessions) = self.reported_cost;
@@ -157,14 +161,20 @@ fn totals_json(t: &CacheTotals) -> serde_json::Value {
     value
 }
 
-pub(super) fn cache(by: Option<&str>, format: Format, frozen: bool, db: &Path) -> Result<()> {
+pub(super) fn cache(
+    by: Option<&str>,
+    format: Format,
+    window: &WindowArgs,
+    frozen: bool,
+    db: &Path,
+) -> Result<()> {
     let grouping = match by {
         None => Grouping::Project,
         Some(by) => Grouping::parse(by).with_context(|| {
             format!("unknown --by value '{by}' (session|project|year|month|week|day|hour)")
         })?,
     };
-    let store = open_for_read(db, frozen)?;
+    let store = open_windowed(db, frozen, window)?;
     let summary = CacheSummary::read(&store)?;
     let groups = totals_by(&summary.rows, |row| grouping.key(row));
 
@@ -191,12 +201,17 @@ pub(super) fn cache(by: Option<&str>, format: Format, frozen: bool, db: &Path) -
             .as_object_mut()
             .expect("object")
             .insert("rows".into(), serde_json::json!(rows));
-        return emit_json(&value);
+        return emit_report(&store, value);
     }
     if summary.rows.is_empty() {
         println!(
-            "no prompt-cache data found — run `cclens analyze` (transcripts written before \
+            "{}",
+            nothing_found(
+                &store,
+                "no prompt-cache data found",
+                "run `cclens analyze` (transcripts written before \
              Claude Code recorded cache usage have none)"
+            )
         );
         return Ok(());
     }

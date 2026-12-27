@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use crate::adapter::config::{
     claude_config_dir, read_agent_surfaces, read_claude_md_surfaces, read_hook_surfaces,
@@ -53,8 +53,10 @@ use crate::core::tool_load::{
     TOOL_LOAD_THRESHOLDS, ToolLoadWedge, ToolLoadWedgeKind, tool_load_wedges,
 };
 use crate::core::usage::{attribute_subagents, extract_usage_events, output_tokens, run_model};
+use crate::core::window::{Edge, Window, parse_edge};
 use crate::store::{
-    AgentModelCost, Decomposition, McpServerCost, SessionMeta, Store, WorkRow, canonical_path,
+    AgentModelCost, Decomposition, McpServerCost, SessionMeta, Store, WindowCoverage, WorkRow,
+    canonical_path,
 };
 
 mod cache_view;
@@ -97,6 +99,8 @@ enum Command {
         /// Bucket usage by time: year | month | week | day | hour (JST).
         #[arg(long)]
         by: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         /// Output format: table | markdown.
         #[arg(long)]
         format: Option<String>,
@@ -132,6 +136,8 @@ enum Command {
         /// projects' own config) | project:<slug> (one project's).
         #[arg(long)]
         scope: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         /// Output format: table | markdown.
         #[arg(long)]
         format: Option<String>,
@@ -150,6 +156,8 @@ enum Command {
         /// projects' own config) | project:<slug> (one project's).
         #[arg(long)]
         scope: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         /// Output format: table | markdown | json.
         #[arg(long)]
         format: Option<String>,
@@ -177,6 +185,8 @@ enum Command {
     /// correcting ("no, instead…"), and questioning prompts — and what that
     /// mix suggests changing.
     Prompts {
+        #[command(flatten)]
+        window: WindowArgs,
         /// Output format: table | markdown.
         #[arg(long)]
         format: Option<String>,
@@ -195,6 +205,8 @@ enum Command {
         /// project:<slug> (everything in that one project).
         #[arg(long)]
         scope: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         /// Output format: table | markdown.
         #[arg(long)]
         format: Option<String>,
@@ -212,6 +224,8 @@ enum Command {
         /// Show one config layer only: global, project, or project:<slug>.
         #[arg(long)]
         scope: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         /// Output format: table | markdown | json.
         #[arg(long)]
         format: Option<String>,
@@ -229,6 +243,8 @@ enum Command {
         /// hour (JST). Default: project.
         #[arg(long)]
         by: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         /// Output format: table | markdown | json.
         #[arg(long)]
         format: Option<String>,
@@ -242,6 +258,8 @@ enum Command {
     /// Files Claude kept re-editing in rapid bursts — where it got stuck
     /// retrying instead of making progress.
     Stuck {
+        #[command(flatten)]
+        window: WindowArgs,
         /// Output format: table | markdown.
         #[arg(long)]
         format: Option<String>,
@@ -279,6 +297,8 @@ enum Command {
         /// projects' own config) | project:<slug> (one project's).
         #[arg(long)]
         scope: Option<String>,
+        #[command(flatten)]
+        window: WindowArgs,
         /// Output format: table (human text) | json (the routed findings).
         #[arg(long)]
         format: Option<String>,
@@ -327,6 +347,60 @@ enum Command {
     },
 }
 
+/// The time window a report covers, by when each session started.
+#[derive(Args, Default)]
+struct WindowArgs {
+    /// Only sessions that started at or after this: a date (2026-01-31), a
+    /// datetime (2026-01-31T09:00, JST unless it carries a zone), or an age
+    /// (14d, 12h, 2w).
+    #[arg(long, value_name = "WHEN")]
+    since: Option<String>,
+    /// Only sessions that started before this, in the same forms; a date
+    /// includes that whole day.
+    #[arg(long, value_name = "WHEN")]
+    until: Option<String>,
+}
+
+impl WindowArgs {
+    /// The window asked for, or `None` when neither end was given.
+    fn resolve(&self, now_epoch: i64) -> Result<Option<Window>> {
+        if self.since.is_none() && self.until.is_none() {
+            return Ok(None);
+        }
+        let edge = |flag: &str, value: &Option<String>, edge: Edge| -> Result<Option<i64>> {
+            value
+                .as_deref()
+                .map(|value| {
+                    parse_edge(value, edge, now_epoch, JST_OFFSET_SECS).with_context(|| {
+                        format!(
+                            "cannot read --{flag} '{value}' (a date 2026-01-31, a datetime \
+                             2026-01-31T09:00, or an age such as 14d, 12h, 2w)"
+                        )
+                    })
+                })
+                .transpose()
+        };
+        let window = Window {
+            since: edge("since", &self.since, Edge::Since)?,
+            until: edge("until", &self.until, Edge::Until)?,
+        };
+        anyhow::ensure!(!window.is_empty(), "--since must be earlier than --until");
+        Ok(Some(window))
+    }
+
+    /// `command` with these flags repeated, so a follow-up a report names shows
+    /// the figures the report was about.
+    fn follow_up(&self, command: &str) -> String {
+        let mut command = command.to_string();
+        for (flag, value) in [("since", &self.since), ("until", &self.until)] {
+            if let Some(value) = value {
+                command.push_str(&format!(" --{flag} {value}"));
+            }
+        }
+        command
+    }
+}
+
 pub fn run() -> Result<()> {
     match Cli::parse().command {
         Command::Analyze {
@@ -336,12 +410,14 @@ pub fn run() -> Result<()> {
         } => analyze(projects, parse_format(format.as_deref())?, &resolve_db(db)?),
         Command::Usage {
             by,
+            window,
             format,
             frozen,
             db,
         } => usage(
             by.as_deref(),
             parse_format(format.as_deref())?,
+            &window,
             frozen,
             &resolve_db(db)?,
         ),
@@ -358,68 +434,94 @@ pub fn run() -> Result<()> {
         ),
         Command::Waste {
             scope,
+            window,
             format,
             frozen,
             db,
         } => waste(
             &parse_scope(scope.as_deref())?,
             parse_format(format.as_deref())?,
+            &window,
             frozen,
             &resolve_db(db)?,
         ),
         Command::Rules {
             scope,
+            window,
             format,
             frozen,
             db,
         } => rules(
             &parse_scope(scope.as_deref())?,
             parse_format(format.as_deref())?,
+            &window,
             frozen,
             &resolve_db(db)?,
         ),
         Command::Overhead { format, frozen, db } => {
             overhead(parse_format(format.as_deref())?, frozen, &resolve_db(db)?)
         }
-        Command::Prompts { format, frozen, db } => {
-            prompts(parse_format(format.as_deref())?, frozen, &resolve_db(db)?)
-        }
+        Command::Prompts {
+            window,
+            format,
+            frozen,
+            db,
+        } => prompts(
+            parse_format(format.as_deref())?,
+            &window,
+            frozen,
+            &resolve_db(db)?,
+        ),
         Command::Failures {
             scope,
+            window,
             format,
             frozen,
             db,
         } => failures(
             &parse_scope(scope.as_deref())?,
             parse_format(format.as_deref())?,
+            &window,
             frozen,
             &resolve_db(db)?,
         ),
         Command::Hooks {
             scope,
+            window,
             format,
             frozen,
             db,
         } => hooks(
             &parse_scope(scope.as_deref())?,
             parse_format(format.as_deref())?,
+            &window,
             frozen,
             &resolve_db(db)?,
         ),
         Command::Cache {
             by,
+            window,
             format,
             frozen,
             db,
         } => cache_view::cache(
             by.as_deref(),
             parse_format(format.as_deref())?,
+            &window,
             frozen,
             &resolve_db(db)?,
         ),
-        Command::Stuck { format, frozen, db } => {
-            stuck(parse_format(format.as_deref())?, frozen, &resolve_db(db)?)
-        }
+        Command::Stuck {
+            window,
+            format,
+            frozen,
+            db,
+        } => stuck(
+            parse_format(format.as_deref())?,
+            &window,
+            frozen,
+            &resolve_db(db)?,
+        ),
         Command::Effect {
             kind,
             window,
@@ -435,12 +537,14 @@ pub fn run() -> Result<()> {
         ),
         Command::Doctor {
             scope,
+            window,
             format,
             frozen,
             db,
         } => doctor(
             &parse_scope(scope.as_deref())?,
             parse_format(format.as_deref())?,
+            &window,
             frozen,
             &resolve_db(db)?,
         ),
@@ -932,13 +1036,20 @@ fn sql(query: Option<&str>, format: Format, db: &Path) -> Result<()> {
 /// split by the config layer that owns each fix — the global picture first,
 /// then each project's own findings ("optimize my global setup" and "optimize
 /// this project" are different tasks). `--scope` narrows to one layer.
-fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Result<()> {
+fn doctor(
+    filter: &ScopeFilter,
+    format: Format,
+    window: &WindowArgs,
+    frozen: bool,
+    db: &Path,
+) -> Result<()> {
     if format == Format::Markdown {
         anyhow::bail!("summary has no markdown form — use the default text or --format json");
     }
-    let store = open_for_read(db, frozen)?;
+    let store = open_windowed(db, frozen, window)?;
     let f = collect_findings(&store)?;
     let cache = cache_view::CacheSummary::read(&store)?;
+    let left_out = projects_left_out(&store, filter)?;
 
     if format == Format::Json {
         // The routed findings, filtered the same way the text form is: the
@@ -953,29 +1064,51 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
             .iter()
             .filter(|p| filter.includes_project(&p.project))
             .collect();
-        return emit_json(&serde_json::json!({
+        let mut report = serde_json::json!({
             "global": global,
             "projects": projects,
             "prompt_cache": filter.includes_global().then(|| cache.json()),
-        }));
+        });
+        if store.window().is_some() {
+            report["projects_without_sessions"] = serde_json::json!(left_out);
+        }
+        return emit_report(&store, report);
     }
 
     // The text form is written for someone who has never seen cclens's
     // vocabulary: every item says what happened, why it costs, and what to do
     // — prioritized, so the report reads top to bottom as a to-do list.
     let style = Style::stdout();
+    let command = |text: &str| style.command(&window.follow_up(text));
+    let print_left_out = || {
+        if let Some(text) = left_out_note(&left_out) {
+            note(&text);
+        }
+    };
     let (session_count, project_count) = store.session_stats()?;
     if session_count == 0 {
-        println!("nothing analyzed yet — run `cclens analyze` first");
+        let what = match store.window() {
+            Some(_) => "nothing analyzed",
+            None => "nothing analyzed yet",
+        };
+        println!(
+            "{}",
+            nothing_found(&store, what, "run `cclens analyze` first")
+        );
+        print_left_out();
         return Ok(());
     }
+    let period = store.window().map_or_else(String::new, |coverage| {
+        format!(", started {}", window_span(&coverage.window))
+    });
     println!(
         "{}",
         style.heading(&format!(
             "Claude Code usage health check — {session_count} sessions across \
-             {project_count} projects"
+             {project_count} projects{period}"
         ))
     );
+    print_left_out();
 
     let visible: Vec<_> = f
         .projects
@@ -1049,7 +1182,7 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
         }
         lines.push(format!(
             "  Fix in this project's own CLAUDE.md / .claude — details: {}",
-            style.command(&format!("cclens failures --scope project:{}", p.project))
+            command(&format!("cclens failures --scope project:{}", p.project))
         ));
         items.push(Item {
             // Each failed fix round and each unsandboxed retry is a wasted turn,
@@ -1082,7 +1215,7 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
                     format!(
                         "  No single project owns it, so the fix belongs in ~/.claude — \
                          details: {}",
-                        style.command("cclens failures --scope global")
+                        command("cclens failures --scope global")
                     ),
                 ],
                 more: "cclens failures --scope global",
@@ -1104,7 +1237,7 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
                     ),
                     format!(
                         "  Make it available from the session's start — details: {}",
-                        style.command("cclens cache")
+                        command("cclens cache")
                     ),
                 ],
                 more: "cclens cache",
@@ -1123,7 +1256,7 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
                         "  {} of them followed a sandbox refusal; allowing those hosts/paths \
                          in ~/.claude/settings.json `sandbox` removes them — details: {}",
                         retries.after_sandbox_denial,
-                        style.command("cclens failures --scope global")
+                        command("cclens failures --scope global")
                     ),
                 ],
                 more: "cclens failures --scope global",
@@ -1152,7 +1285,7 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
                 lines: vec![format!(
                     "{steer}% of your prompts steer and {correct}% correct — rework that \
                      clearer upfront specs could cut. Details: {}",
-                    style.command("cclens prompts")
+                    command("cclens prompts")
                 )],
                 more: "",
             });
@@ -1161,7 +1294,12 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
 
     println!("\n{}", style.heading("WHAT TO FIX FIRST"));
     if items.is_empty() {
-        println!("  {}", style.good("nothing recurring found — looking good"));
+        // Silence about a project nobody worked in is not a clean bill.
+        if left_out.is_empty() {
+            println!("  {}", style.good("nothing recurring found — looking good"));
+        } else {
+            println!("  nothing recurring found in the sessions of this window");
+        }
     }
     for (i, item) in items.iter().enumerate() {
         let (first, rest) = item.lines.split_first().expect("item has lines");
@@ -1181,7 +1319,7 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
                 "… and {} smaller recurring problem(s) — see {}",
                 dropped.len(),
                 more.iter()
-                    .map(|command| format!("`{command}`"))
+                    .map(|command| format!("`{}`", window.follow_up(command)))
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
@@ -1213,11 +1351,11 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
             fmt_tokens(f.sub_tokens),
             f.sub_agents
         );
-        for line in cache.doctor_lines(&style) {
+        for line in cache.doctor_lines(&style, &command("cclens cache")) {
             println!("  {line}");
         }
         warn_missing_agent_split(&f.agent_split);
-        for line in doctor_agent_lines(&f, &style.command("cclens usage")) {
+        for line in doctor_agent_lines(&f, &command("cclens usage")) {
             if line.starts_with('…') {
                 println!("  {}", style.dim(&line));
             } else {
@@ -1232,7 +1370,7 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
         pruning.push(format!(
             "  ~/.claude: {} → {}",
             prune_phrase(&f.unused, &f.always_on_heavy),
-            style.command("cclens waste --scope global")
+            command("cclens waste --scope global")
         ));
     }
     let mut prunable: Vec<_> = visible
@@ -1245,7 +1383,7 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
             "  {}: {} → {}",
             display(p),
             prune_phrase(&p.unused, &p.always_on_heavy),
-            style.command(&format!("cclens waste --scope project:{}", p.project))
+            command(&format!("cclens waste --scope project:{}", p.project))
         ));
     }
     if !pruning.is_empty() {
@@ -1261,8 +1399,9 @@ fn doctor(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resu
             println!(
                 "  {}",
                 style.dim(&format!(
-                    "… and {} more project(s) with prunable config — see `cclens waste --scope project`",
-                    prunable.len() - 3
+                    "… and {} more project(s) with prunable config — see `{}`",
+                    prunable.len() - 3,
+                    window.follow_up("cclens waste --scope project")
                 ))
             );
         }
@@ -1441,10 +1580,10 @@ fn shorten_to_tilde(path: &str, home: Option<&str>) -> String {
 /// stuck and kept retrying, as opposed to a hotspot's healthy spread-out edits.
 /// An episode is one session's edits to one path, so parallel work on a
 /// same-named file is never presented as one agent looping (`core::thrash`).
-fn stuck(format: Format, frozen: bool, db: &Path) -> Result<()> {
+fn stuck(format: Format, window: &WindowArgs, frozen: bool, db: &Path) -> Result<()> {
     const GAP_SECS: i64 = 5 * 60;
     const MIN_EDITS: u32 = 4;
-    let store = open_for_read(db, frozen)?;
+    let store = open_windowed(db, frozen, window)?;
     let episodes = detect_thrash(&store.file_edits()?, GAP_SECS, MIN_EDITS);
     let checks = detect_check_loops(&store.work_steps()?, MIN_CHECK_ROUNDS);
     if format == Format::Json {
@@ -1475,12 +1614,22 @@ fn stuck(format: Format, frozen: bool, db: &Path) -> Result<()> {
                 })
             })
             .collect();
-        return emit_json(&serde_json::json!({ "episodes": episodes, "checks": checks }));
+        return emit_report(
+            &store,
+            serde_json::json!({ "episodes": episodes, "checks": checks }),
+        );
     }
     if episodes.is_empty() && checks.is_empty() {
         println!(
-            "no thrash episodes (>= {MIN_EDITS} rapid re-edits, or a check failing \
-             >= {MIN_CHECK_ROUNDS} rounds) — run analyze first"
+            "{}",
+            nothing_found(
+                &store,
+                &format!(
+                    "no thrash episodes (>= {MIN_EDITS} rapid re-edits, or a check failing \
+             >= {MIN_CHECK_ROUNDS} rounds)"
+                ),
+                "run analyze first"
+            )
         );
         return Ok(());
     }
@@ -1682,7 +1831,8 @@ fn hook_report(store: &Store) -> Result<HookReport> {
 }
 
 /// The effective catalog with each hook row's uses set to its trigger count —
-/// measurable only once that count is known (`docs/specs/surfaces.md`).
+/// measurable only once that count is known (`docs/specs/surfaces.md`). Under a
+/// time window, only the rows a session in it could have loaded.
 fn catalog_with_hook_uses(store: &Store) -> Result<Vec<crate::store::CatalogEntry>> {
     let report = hook_report(store)?;
     let mut catalog = store.effective_catalog()?;
@@ -1693,6 +1843,16 @@ fn catalog_with_hook_uses(store: &Store) -> Result<Vec<crate::store::CatalogEntr
         let triggers = usage.and_then(|(_, usage)| usage.triggers);
         entry.uses = triggers.map_or(0, |t| t as i64);
         entry.measurable = triggers.is_some();
+    }
+    if let Some(coverage) = store.window() {
+        // Every session reaches the global rows, a project row only its own
+        // project's: one no session in the window could have loaded was no cost
+        // in it, nor does its silence say it is unused.
+        let unreached = store.projects_without_sessions()?;
+        catalog.retain(|entry| match entry.scope.as_str() {
+            "global" => coverage.sessions > 0,
+            _ => !unreached.contains(&entry.project),
+        });
     }
     Ok(catalog)
 }
@@ -1710,8 +1870,14 @@ fn fmt_ms(ms: i64) -> String {
 /// its own errors, run time, injected context and what each block cost. The
 /// figures other than uses come from the traces Claude Code recorded, so they
 /// cover the runs that did something visible (`docs/specs/events.md`).
-fn hooks(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Result<()> {
-    let store = open_for_read(db, frozen)?;
+fn hooks(
+    filter: &ScopeFilter,
+    format: Format,
+    window: &WindowArgs,
+    frozen: bool,
+    db: &Path,
+) -> Result<()> {
+    let store = open_windowed(db, frozen, window)?;
     let report = hook_report(&store)?;
     let mut rows: Vec<_> = report
         .hooks
@@ -1772,7 +1938,10 @@ fn hooks(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resul
                 })
             })
             .collect();
-        return emit_json(&serde_json::json!({ "hooks": hooks, "orphans": orphans }));
+        return emit_report(
+            &store,
+            serde_json::json!({ "hooks": hooks, "orphans": orphans }),
+        );
     }
     if rows.is_empty() && orphans.is_empty() {
         println!("no hooks configured or traced — run `cclens analyze` first");
@@ -2179,7 +2348,13 @@ fn note(text: &str) {
 /// `--scope` routes by ownership (`core::scope`): `global` shows the failures
 /// no project owns, `project` each project's majority-owned failures, and
 /// `project:<slug>` everything that happened in that one project.
-fn failures(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Result<()> {
+fn failures(
+    filter: &ScopeFilter,
+    format: Format,
+    window: &WindowArgs,
+    frozen: bool,
+    db: &Path,
+) -> Result<()> {
     struct FrictionRow {
         project: Option<String>,
         category: String,
@@ -2188,7 +2363,7 @@ fn failures(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Re
         spread: Option<usize>,
     }
 
-    let store = open_for_read(db, frozen)?;
+    let store = open_windowed(db, frozen, window)?;
     let cells = store.error_counts_by_project()?;
 
     let counts: Vec<FrictionRow> = match filter {
@@ -2252,14 +2427,17 @@ fn failures(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Re
                 })
             })
             .collect();
-        return emit_json(&serde_json::json!({
-            "total": total,
-            "failures": failures,
-            "unsandboxed_retries": {
-                "total": retries,
-                "after_sandbox_denial": retries_after_denial,
-            },
-        }));
+        return emit_report(
+            &store,
+            serde_json::json!({
+                "total": total,
+                "failures": failures,
+                "unsandboxed_retries": {
+                    "total": retries,
+                    "after_sandbox_denial": retries_after_denial,
+                },
+            }),
+        );
     }
     let print_retries = || {
         if retries > 0 {
@@ -2274,7 +2452,14 @@ fn failures(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Re
     if total == 0 {
         // A check's failure can be read from its output alone, so retries can
         // exist in a scope that recorded no tool failure.
-        println!("no tool failures found for this scope — run `cclens analyze` first?");
+        println!(
+            "{}",
+            nothing_found(
+                &store,
+                "no tool failures found for this scope",
+                "run `cclens analyze` first?"
+            )
+        );
         print_retries();
         return Ok(());
     }
@@ -2346,8 +2531,8 @@ fn failures(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Re
 /// Show the mix of how the user steers the session, and what it suggests. Heavy
 /// steering points to room for more autonomy; frequent corrections point to
 /// clearer upfront specs. The classes are lexical heuristics (`core::prompt`).
-fn prompts(format: Format, frozen: bool, db: &Path) -> Result<()> {
-    let store = open_for_read(db, frozen)?;
+fn prompts(format: Format, window: &WindowArgs, frozen: bool, db: &Path) -> Result<()> {
+    let store = open_windowed(db, frozen, window)?;
     let counts = store.prompt_behavior_counts()?;
     let total: i64 = counts.iter().map(|(_, n)| n).sum();
     if format == Format::Json {
@@ -2365,10 +2550,16 @@ fn prompts(format: Format, frozen: bool, db: &Path) -> Result<()> {
                 })
             })
             .collect();
-        return emit_json(&serde_json::json!({ "total": total, "behaviors": behaviors }));
+        return emit_report(
+            &store,
+            serde_json::json!({ "total": total, "behaviors": behaviors }),
+        );
     }
     if total == 0 {
-        println!("no prompts found — run `cclens analyze` first");
+        println!(
+            "{}",
+            nothing_found(&store, "no prompts found", "run `cclens analyze` first")
+        );
         return Ok(());
     }
 
@@ -2998,6 +3189,109 @@ fn open_for_read(db: &Path, frozen: bool) -> Result<Store> {
     Ok(store)
 }
 
+/// `open_for_read`, limited to the sessions of a time window when one was
+/// asked for. The flags are read before the refresh, so a mistyped one fails at
+/// once, and what the window covers goes to stderr under the freshness line.
+fn open_windowed(db: &Path, frozen: bool, window: &WindowArgs) -> Result<Store> {
+    let window = window.resolve(chrono::Utc::now().timestamp())?;
+    let mut store = open_for_read(db, frozen)?;
+    if let Some(window) = window {
+        let coverage = store.limit_to_window(window)?;
+        eprintln!("{}", Style::stderr().dim(&window_line(&coverage)));
+    }
+    Ok(store)
+}
+
+/// The window in words, times in the presentation zone.
+fn window_span(window: &Window) -> String {
+    let at = |epoch: i64| {
+        let on_the_minute = epoch.rem_euclid(60) == 0;
+        local_time(
+            epoch,
+            if on_the_minute {
+                "%Y-%m-%d %H:%M"
+            } else {
+                "%Y-%m-%d %H:%M:%S"
+            },
+        )
+    };
+    match (window.since, window.until) {
+        (Some(since), Some(until)) => format!("from {} to {} JST", at(since), at(until)),
+        (Some(since), None) => format!("on or after {} JST", at(since)),
+        (None, Some(until)) => format!("before {} JST", at(until)),
+        (None, None) => "at any time".to_string(),
+    }
+}
+
+fn window_line(coverage: &WindowCoverage) -> String {
+    let undated = match coverage.undated_sessions {
+        0 => String::new(),
+        n => format!("; {n} with no recorded start left out"),
+    };
+    format!(
+        "window: {} of {} sessions, started {}{undated}",
+        coverage.sessions,
+        coverage.total_sessions,
+        window_span(&coverage.window)
+    )
+}
+
+/// Print a report's JSON, naming the window it covers when it has one: the
+/// stderr line is lost to a consumer that reads only stdout.
+fn emit_report(store: &Store, mut value: serde_json::Value) -> Result<()> {
+    if let (Some(coverage), Some(report)) = (store.window(), value.as_object_mut()) {
+        let at = |epoch: Option<i64>| {
+            epoch
+                .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0))
+                .map(|instant| instant.to_rfc3339())
+        };
+        report.insert(
+            "window".into(),
+            serde_json::json!({
+                "since": at(coverage.window.since),
+                "until": at(coverage.window.until),
+                "sessions": coverage.sessions,
+                "total_sessions": coverage.total_sessions,
+                "undated_sessions": coverage.undated_sessions,
+            }),
+        );
+    }
+    emit_json(&value)
+}
+
+/// What a report says when it has nothing to show. Under a window the usual
+/// advice to analyze would be wrong: the store is there, the period is empty.
+fn nothing_found(store: &Store, what: &str, advice: &str) -> String {
+    match store.window() {
+        Some(coverage) => format!(
+            "{what} in sessions started {}",
+            window_span(&coverage.window)
+        ),
+        None => format!("{what} — {advice}"),
+    }
+}
+
+/// The projects in `filter` whose config a windowed report cannot judge, because
+/// no session in the window could have loaded it; none without a window.
+fn projects_left_out(store: &Store, filter: &ScopeFilter) -> Result<Vec<String>> {
+    if store.window().is_none() {
+        return Ok(Vec::new());
+    }
+    let mut projects = store.projects_without_sessions()?;
+    projects.retain(|project| filter.includes_project(project));
+    Ok(projects)
+}
+
+fn left_out_note(projects: &[String]) -> Option<String> {
+    (!projects.is_empty()).then(|| {
+        format!(
+            "left out: the config of {}, which no session in this window could have loaded\n({})",
+            plural(projects.len(), "project"),
+            projects.join(", ")
+        )
+    })
+}
+
 /// Warn when a report knows a subagent total but not its per-agent split.
 ///
 /// A store written before runs were extracted keeps its session totals, and
@@ -3252,8 +3546,14 @@ fn own_context_loads(text: &str) -> Vec<ContextLoad> {
     loads
 }
 
-fn usage(by: Option<&str>, format: Format, frozen: bool, db: &Path) -> Result<()> {
-    let store = open_for_read(db, frozen)?;
+fn usage(
+    by: Option<&str>,
+    format: Format,
+    window: &WindowArgs,
+    frozen: bool,
+    db: &Path,
+) -> Result<()> {
+    let store = open_windowed(db, frozen, window)?;
 
     if let Some(by) = by {
         let bucket = Bucket::parse(by)
@@ -3289,26 +3589,32 @@ fn usage(by: Option<&str>, format: Format, frozen: bool, db: &Path) -> Result<()
     let spawn_models = model_choice_by_agent(&spawns);
     let main_models = caller_models(&spawns);
     if format == Format::Json {
-        return emit_json(&serde_json::json!({
-            "tokens": {
-                "main_out": main_out,
-                "sub_tokens": sub_tokens,
-                "sub_agents": sub_agents,
-            },
-            "agent_split": agent_split,
-            "agents": agents,
-            "agent_models": agent_models,
-            "spawn_models": spawn_models,
-            "main_models": main_models,
-            "skills": skills,
-        }));
+        return emit_report(
+            &store,
+            serde_json::json!({
+                "tokens": {
+                    "main_out": main_out,
+                    "sub_tokens": sub_tokens,
+                    "sub_agents": sub_agents,
+                },
+                "agent_split": agent_split,
+                "agents": agents,
+                "agent_models": agent_models,
+                "spawn_models": spawn_models,
+                "main_models": main_models,
+                "skills": skills,
+            }),
+        );
     }
     // A subagent total with neither table behind it is not "nothing happened" —
     // it is a store whose per-agent split has not been extracted yet, and saying
     // "no usage" there would be false.
     // Spawns count too: a spawn whose run was pruned still says who chose its model.
     if skills.is_empty() && agents.is_empty() && sub_tokens == 0 && spawn_models.is_empty() {
-        println!("no skill usage found — run `cclens analyze` first");
+        println!(
+            "{}",
+            nothing_found(&store, "no skill usage found", "run `cclens analyze` first")
+        );
         return Ok(());
     }
     preamble(
@@ -3508,10 +3814,13 @@ fn usage_by_time(store: &Store, bucket: Bucket, format: Format) -> Result<()> {
                 })
             })
             .collect();
-        return emit_json(&serde_json::json!({ "buckets": buckets }));
+        return emit_report(store, serde_json::json!({ "buckets": buckets }));
     }
     if events.is_empty() {
-        println!("no skill usage found — run `cclens analyze` first");
+        println!(
+            "{}",
+            nothing_found(store, "no skill usage found", "run `cclens analyze` first")
+        );
         return Ok(());
     }
 
@@ -3732,12 +4041,25 @@ fn scope_cell(scope: &str, project: &str) -> String {
 /// at session start — real always-on tokens first, then MCP schemas, then
 /// declutter-only (skills/agents, whose body is on-demand). This is the "where
 /// and how to optimize" view, honest about which removals save context.
-fn waste(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Result<()> {
-    let store = open_for_read(db, frozen)?;
+fn waste(
+    filter: &ScopeFilter,
+    format: Format,
+    window: &WindowArgs,
+    frozen: bool,
+    db: &Path,
+) -> Result<()> {
+    let store = open_windowed(db, frozen, window)?;
     let catalog: Vec<_> = catalog_with_hook_uses(&store)?
         .into_iter()
         .filter(|e| in_scope(filter, &e.scope, &e.project))
         .collect();
+
+    let left_out = projects_left_out(&store, filter)?;
+    let print_left_out = || {
+        if let Some(text) = left_out_note(&left_out) {
+            note(&text);
+        }
+    };
 
     struct Row<'a> {
         wedge: Wedge,
@@ -3848,10 +4170,24 @@ fn waste(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resul
                 })
             })
             .collect();
-        return emit_json(&serde_json::json!({ "wedges": wedges }));
+        return {
+            let mut report = serde_json::json!({ "wedges": wedges });
+            if store.window().is_some() {
+                report["projects_without_sessions"] = serde_json::json!(left_out);
+            }
+            emit_report(&store, report)
+        };
     }
     if found.is_empty() {
-        println!("nothing wasteful found — run `cclens analyze` first");
+        println!(
+            "{}",
+            nothing_found(
+                &store,
+                "nothing wasteful found",
+                "run `cclens analyze` first"
+            )
+        );
+        print_left_out();
         return Ok(());
     }
 
@@ -3899,6 +4235,7 @@ fn waste(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resul
         &rows,
         format,
     );
+    print_left_out();
     Ok(())
 }
 
@@ -3906,8 +4243,14 @@ fn waste(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resul
 /// on its `paths:` condition (`docs/specs/surfaces.md` "Rule loads"). The
 /// observed-session count rides on every row because it is the gate: below the
 /// minimum a rule is unmeasured, never "never loaded".
-fn rules(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Result<()> {
-    let store = open_for_read(db, frozen)?;
+fn rules(
+    filter: &ScopeFilter,
+    format: Format,
+    window: &WindowArgs,
+    frozen: bool,
+    db: &Path,
+) -> Result<()> {
+    let store = open_windowed(db, frozen, window)?;
     let tuning = LoadTuning::default();
     let mut rows: Vec<_> = store
         .rule_load_stats()?
@@ -3949,11 +4292,14 @@ fn rules(filter: &ScopeFilter, format: Format, frozen: bool, db: &Path) -> Resul
                 })
             })
             .collect();
-        return emit_json(&serde_json::json!({
-            "min_observed_sessions": tuning.min_observed_sessions,
-            "always_on_share": tuning.always_on_share,
-            "rules": items,
-        }));
+        return emit_report(
+            &store,
+            serde_json::json!({
+                "min_observed_sessions": tuning.min_observed_sessions,
+                "always_on_share": tuning.always_on_share,
+                "rules": items,
+            }),
+        );
     }
     if rows.is_empty() {
         println!("no rules catalogued — run `cclens analyze` first");
@@ -4514,6 +4860,172 @@ mod tests {
 
     /// A path in the temp dir that no other test uses, removed on drop so a
     /// failure does not leak a file into the runner's temp dir.
+    #[test]
+    fn every_windowed_report_accepts_since_and_until() {
+        for report in [
+            "doctor", "failures", "stuck", "waste", "usage", "cache", "hooks", "rules", "prompts",
+        ] {
+            let parsed =
+                Cli::try_parse_from(["cclens", report, "--since", "14d", "--until", "2026-01-31"]);
+            assert!(parsed.is_ok(), "{report}: {:?}", parsed.err());
+        }
+    }
+
+    fn window_args(since: Option<&str>, until: Option<&str>) -> WindowArgs {
+        WindowArgs {
+            since: since.map(str::to_string),
+            until: until.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn window_flags_resolve_to_a_window_or_say_what_is_wrong() {
+        let resolve = |since, until| window_args(since, until).resolve(100 * 86_400);
+        assert_eq!(resolve(None, None).unwrap(), None);
+        assert_eq!(
+            resolve(Some("14d"), None).unwrap(),
+            Some(Window {
+                since: Some(86 * 86_400),
+                until: None,
+            })
+        );
+        let unread = resolve(None, Some("someday")).unwrap_err().to_string();
+        assert!(unread.contains("--until 'someday'"), "{unread}");
+        let crossed = resolve(Some("1d"), Some("2d")).unwrap_err().to_string();
+        assert!(crossed.contains("--since must be earlier"), "{crossed}");
+    }
+
+    #[test]
+    fn a_follow_up_command_keeps_the_window() {
+        assert_eq!(
+            window_args(Some("14d"), Some("2026-01-31")).follow_up("cclens failures"),
+            "cclens failures --since 14d --until 2026-01-31"
+        );
+        assert_eq!(
+            window_args(None, None).follow_up("cclens cache"),
+            "cclens cache"
+        );
+    }
+
+    /// Two projects, one session each on day 1 and day 2, and a heavy
+    /// always-on file at every scope.
+    fn store_with_heavy_config() -> Store {
+        let mut store = Store::in_memory().unwrap();
+        for day in [1, 2] {
+            store
+                .ingest_session(
+                    &SessionMeta {
+                        id: format!("s{day}"),
+                        project: format!("p{day}"),
+                        slug: format!("p{day}"),
+                        root: format!("/tmp/example/p{day}"),
+                        source_path: format!("/tmp/s{day}.jsonl"),
+                        sub_tokens: 0,
+                        sub_agent_count: 0,
+                        start: Some(SessionStart {
+                            timestamp_ms: day * 86_400_000,
+                            ctx: 1,
+                        }),
+                    },
+                    &[],
+                    &[],
+                )
+                .unwrap();
+        }
+        let heavy = |scope: Scope| Surface {
+            kind: "claude_md".into(),
+            id: "CLAUDE.md".into(),
+            scope,
+            config_path: "/tmp/example/CLAUDE.md".into(),
+            static_tokens: Some(HEAVY_TOKENS),
+            startup_tokens: Some(HEAVY_TOKENS),
+            load_mode: LoadMode::StartupFull,
+            attrs: Vec::new(),
+        };
+        store
+            .replace_surfaces(&[
+                heavy(Scope::Global),
+                heavy(Scope::Project("p1".into())),
+                heavy(Scope::Project("p2".into())),
+            ])
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn config_no_session_in_the_window_could_load_is_not_a_current_cost() {
+        let flagged = |since: Option<i64>| {
+            let mut store = store_with_heavy_config();
+            if let Some(day) = since {
+                store
+                    .limit_to_window(Window {
+                        since: Some(day * 86_400),
+                        until: None,
+                    })
+                    .unwrap();
+            }
+            let wedges = config_wedges(&store).unwrap();
+            let mut projects: Vec<String> = wedges.projects.keys().cloned().collect();
+            projects.sort();
+            (wedges.global.always_on_heavy.len(), projects)
+        };
+        assert_eq!(flagged(None), (1, vec!["p1".into(), "p2".into()]));
+        assert_eq!(flagged(Some(2)), (1, vec!["p2".into()]));
+        assert_eq!(flagged(Some(3)), (0, vec![]));
+    }
+
+    #[test]
+    fn a_windowed_report_names_the_projects_it_cannot_judge() {
+        let left_out = |since: Option<i64>, filter: ScopeFilter| {
+            let mut store = store_with_heavy_config();
+            if let Some(day) = since {
+                let since = Some(day * 86_400);
+                store
+                    .limit_to_window(Window { since, until: None })
+                    .unwrap();
+            }
+            projects_left_out(&store, &filter).unwrap()
+        };
+        assert_eq!(left_out(Some(2), ScopeFilter::All), ["p1"]);
+        assert!(left_out(None, ScopeFilter::All).is_empty());
+        assert!(left_out(Some(2), ScopeFilter::Global).is_empty());
+
+        assert_eq!(left_out_note(&[]), None);
+        assert!(left_out_note(&["p1".into()]).unwrap().contains("(p1)"));
+    }
+
+    #[test]
+    fn a_window_edge_shows_its_seconds_when_it_has_any() {
+        let span = |since, until| {
+            window_span(&Window {
+                since: Some(since),
+                until: Some(until),
+            })
+        };
+        assert_eq!(
+            span(31, 60),
+            "from 1970-01-01 09:00:31 to 1970-01-01 09:01 JST"
+        );
+    }
+
+    #[test]
+    fn the_window_line_counts_what_it_leaves_out() {
+        let coverage = WindowCoverage {
+            window: Window {
+                since: Some(0),
+                until: None,
+            },
+            sessions: 3,
+            total_sessions: 10,
+            undated_sessions: 2,
+        };
+        assert_eq!(
+            window_line(&coverage),
+            "window: 3 of 10 sessions, started on or after 1970-01-01 09:00 JST; \
+             2 with no recorded start left out"
+        );
+    }
+
     struct TempPath(PathBuf);
 
     impl TempPath {

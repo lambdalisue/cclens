@@ -3048,10 +3048,11 @@ fn analyze(flags: InputFlags, format: Format, db: &Path) -> Result<()> {
     let stats = run_analyze(&Inputs::resolve(flags, db, false)?, db)?;
     let store = Store::open(db).context("open store")?;
     let (sub_tokens, sub_agents) = store.subagent_totals()?;
-    if format == Format::Json {
-        return emit_json(&analyze_json(&stats, sub_tokens, sub_agents, db));
+    match format {
+        Format::Json => emit_json(&analyze_json(&stats, sub_tokens, sub_agents, db))?,
+        _ => println!("{}", analyze_summary(&stats, sub_tokens, sub_agents, db)),
     }
-    println!("{}", analyze_summary(&stats, sub_tokens, sub_agents, db));
+    // On stderr whatever the format, so piped JSON stays clean.
     stats.invalid_utf8.print_files();
     Ok(())
 }

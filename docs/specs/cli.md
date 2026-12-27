@@ -31,7 +31,8 @@ A transcript line that is not valid UTF-8 does not abort the run: it is decoded
 lossily (`session-format.md`), and the summary appends `N invalid UTF-8 line(s)
 in M file(s) decoded lossily` — main and subagent transcripts alike — whenever
 N > 0, then names each such file on stderr (`decoded lossily: <path> (K invalid
-UTF-8 line(s))`) so it can be looked at; the JSON summary always carries
+UTF-8 line(s))`) so it can be looked at — with `--format json` too, after the
+JSON, which stdout keeps clean; the JSON summary always carries
 `invalid_utf8_lines`, `invalid_utf8_files` and the paths, `invalid_utf8_paths`.
 A report that refreshes the store itself appends the same clause to its
 `store: refreshed just now (…)` line and names the files after it: the

@@ -2968,8 +2968,14 @@ impl InvalidUtf8 {
     /// One line per repaired file, for stderr. A control character in the
     /// path is escaped, so a name can neither split the line nor drive the
     /// terminal.
-    fn file_notes(&self) -> Vec<String> {
+    ///
+    /// Only the files recorded from index `start` on: the earlier ones were
+    /// named already and are not formatted again, which after every transcript
+    /// would grow with the square of them.
+    fn file_notes_from(&self, start: usize) -> Vec<String> {
         self.files
+            .get(start..)
+            .unwrap_or_default()
             .iter()
             .map(|(path, lines)| {
                 let shown: String = path
@@ -2986,8 +2992,8 @@ impl InvalidUtf8 {
 
     /// Name on stderr each repaired file recorded from index `start` on.
     fn print_files_from(&self, start: usize) {
-        for note in self.file_notes().iter().skip(start) {
-            eprintln!("{}", Style::stderr().dim(note));
+        for note in self.file_notes_from(start) {
+            eprintln!("{}", Style::stderr().dim(&note));
         }
     }
 }
@@ -5442,13 +5448,25 @@ mod tests {
         let invalid = invalid_in(&[("/synthetic/a.jsonl", 2), ("/synthetic/b.jsonl", 1)]);
 
         assert_eq!(
-            invalid.file_notes(),
+            invalid.file_notes_from(0),
             [
                 "decoded lossily: /synthetic/a.jsonl (2 invalid UTF-8 line(s))",
                 "decoded lossily: /synthetic/b.jsonl (1 invalid UTF-8 line(s))",
             ]
         );
-        assert!(InvalidUtf8::default().file_notes().is_empty());
+        assert!(InvalidUtf8::default().file_notes_from(0).is_empty());
+    }
+
+    #[test]
+    fn only_the_files_recorded_since_a_point_are_named_again() {
+        let invalid = invalid_in(&[("/synthetic/a.jsonl", 2), ("/synthetic/b.jsonl", 1)]);
+
+        assert_eq!(
+            invalid.file_notes_from(1),
+            ["decoded lossily: /synthetic/b.jsonl (1 invalid UTF-8 line(s))"]
+        );
+        assert!(invalid.file_notes_from(2).is_empty());
+        assert!(invalid.file_notes_from(5).is_empty());
     }
 
     #[test]
@@ -5456,7 +5474,7 @@ mod tests {
         let invalid = invalid_in(&[("/synthetic/a\nb\u{1b}[31m\\c.jsonl", 1)]);
 
         assert_eq!(
-            invalid.file_notes(),
+            invalid.file_notes_from(0),
             [r"decoded lossily: /synthetic/a\nb\u{1b}[31m\c.jsonl (1 invalid UTF-8 line(s))"]
         );
     }

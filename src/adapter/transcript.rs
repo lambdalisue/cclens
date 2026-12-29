@@ -174,7 +174,7 @@ fn parse_line(
 
     let mut records = match raw.kind.as_deref() {
         Some("assistant") => assistant_records(ts, raw.message.as_ref(), reported_output),
-        Some("user") | Some("system") => prompt_or_invocation(ts, &raw, line),
+        Some("user") | Some("system") => prompt_or_invocation(ts, &raw),
         _ => Vec::new(),
     };
     for record in &mut records {
@@ -258,7 +258,7 @@ fn assistant_records(
 
 /// A user/system line is a slash invocation (when its content *is* a command
 /// wrapper), a human turn (a real prompt), or nothing we track.
-fn prompt_or_invocation(ts: i64, raw: &Raw, line: &str) -> Vec<Record> {
+fn prompt_or_invocation(ts: i64, raw: &Raw) -> Vec<Record> {
     if let Some(skill) = command_content(raw).and_then(extract_command_name) {
         return vec![Record {
             timestamp_ms: ts,
@@ -269,10 +269,7 @@ fn prompt_or_invocation(ts: i64, raw: &Raw, line: &str) -> Vec<Record> {
         }];
     }
 
-    let is_human_turn = raw.kind.as_deref() == Some("user")
-        && raw.is_meta != Some(true)
-        && !line.contains("tool_result");
-    if is_human_turn {
+    if is_human_turn(raw) {
         vec![Record {
             timestamp_ms: ts,
             kind: RecordKind::HumanTurn,
@@ -280,6 +277,23 @@ fn prompt_or_invocation(ts: i64, raw: &Raw, line: &str) -> Vec<Record> {
     } else {
         Vec::new()
     }
+}
+
+/// Identify a human turn by content structure, not by words in the serialized
+/// line. A prompt can discuss a tool result without itself being one.
+fn is_human_turn(raw: &Raw) -> bool {
+    raw.kind.as_deref() == Some("user")
+        && raw.is_meta != Some(true)
+        && !raw
+            .message
+            .as_ref()
+            .and_then(|message| message.content.as_ref())
+            .and_then(|content| content.as_array())
+            .is_some_and(|blocks| {
+                blocks
+                    .iter()
+                    .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+            })
 }
 
 /// The record's content string *only when it is a command wrapper* — i.e. the
@@ -313,10 +327,7 @@ pub fn extract_prompt_pointers(jsonl: &str) -> Vec<(usize, i64, PromptBehavior)>
         .filter_map(|(line_no, line)| {
             let raw: Raw = serde_json::from_str(line).ok()?;
             let ts = raw.timestamp.as_deref().and_then(parse_timestamp_ms)?;
-            let is_prompt = raw.kind.as_deref() == Some("user")
-                && raw.is_meta != Some(true)
-                && command_content(&raw).is_none()
-                && !line.contains("tool_result");
+            let is_prompt = is_human_turn(&raw) && command_content(&raw).is_none();
             if !is_prompt {
                 return None;
             }
@@ -1674,6 +1685,54 @@ mod tests {
                 .iter()
                 .all(|(_, _, b)| *b == crate::core::prompt::PromptBehavior::Instruct)
         );
+    }
+
+    #[test]
+    fn a_prompt_about_tool_results_closes_a_skill_span() {
+        let jsonl = concat!(
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":"<command-name>/git-commit</command-name>"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","message":{"usage":{"output_tokens":40}}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:02.000Z","message":{"content":[{"type":"tool_result","content":"done"}]}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":{"content":"How does tool_result work?"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-01-01T00:00:04.000Z","message":{"usage":{"output_tokens":60}}}"#,
+        );
+
+        let spans = extract_spans(
+            &parse_session(jsonl),
+            crate::core::span::DEFAULT_IDLE_GAP_MS,
+        );
+        assert_eq!(spans.len(), 1);
+        // The follow-up question is a new turn, not part of the skill.
+        assert_eq!(spans[0].out_tokens, 40);
+        assert_eq!(spans[0].duration_sec, 1.0);
+        assert!(!spans[0].is_trailing);
+
+        let prompts = extract_prompt_pointers(jsonl);
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].0, 3);
+        assert_eq!(prompts[0].2, PromptBehavior::Question);
+    }
+
+    #[test]
+    fn prompt_detection_uses_the_type_of_content_blocks_not_their_text() {
+        let jsonl = [
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":[{"type":"text","text":"explain tool_result"}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:01.000Z","message":{"content":[{"type":"tool_\u0072esult","content":"done"}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:02.000Z","isMeta":true,"message":{"content":"explain tool_result"}}"#,
+        ]
+        .join("\n");
+
+        let records = parse_session(&jsonl);
+        assert_eq!(records.len(), 1);
+        assert!(matches!(records[0].kind, RecordKind::HumanTurn));
+        assert_eq!(records[0].timestamp_ms, 1_767_225_600_000);
+        let prompts = extract_prompt_pointers(&jsonl);
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].0, 0);
     }
 
     #[test]

@@ -101,9 +101,11 @@ rest; unknown types are skipped.
 
 ### `user` — human turns and slash invocations
 
-- A **human turn** is a `user` record that is not `isMeta` and whose content is
-  real input (not solely a `tool_result`). Human turns delimit event ends
-  (`events.md`).
+- A **human turn** is a `user` record that is not `isMeta` and has no
+  `message.content` block of type `tool_result`. The word `tool_result` in
+  ordinary prompt text does not make that prompt a tool result. Skill spans
+  and prompt counts use this structural distinction, as do hook traces.
+  Human turns delimit event ends (`events.md`).
 - A **slash-command invocation** appears as `<command-name>/NAME</command-name>`
   in the content.
 

@@ -105,7 +105,9 @@ rest; unknown types are skipped.
   `message.content` block of type `tool_result`. The word `tool_result` in
   ordinary prompt text does not make that prompt a tool result. Skill spans
   and prompt counts use this structural distinction, as do hook traces.
-  Human turns delimit event ends (`events.md`).
+  Human turns delimit event ends (`events.md`). Prompt behavior is classified
+  from string content or the ordered text blocks joined with line breaks;
+  non-text blocks are ignored and the prompt text is never stored.
 - A **slash-command invocation** appears as `<command-name>/NAME</command-name>`
   in the content.
 

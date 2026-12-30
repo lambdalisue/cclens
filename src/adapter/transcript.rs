@@ -331,15 +331,34 @@ pub fn extract_prompt_pointers(jsonl: &str) -> Vec<(usize, i64, PromptBehavior)>
             if !is_prompt {
                 return None;
             }
-            let text = raw
+            let behavior = raw
                 .message
                 .as_ref()
                 .and_then(|message| message.content.as_ref())
-                .and_then(|content| content.as_str())
-                .unwrap_or("");
-            Some((line_no, ts, classify_prompt(text)))
+                .map(classify_prompt_content)
+                .unwrap_or_else(|| classify_prompt(""));
+            Some((line_no, ts, behavior))
         })
         .collect()
+}
+
+/// A human prompt may be a string or contain multiple text blocks. Join the
+/// actual text blocks in order, ignoring other block types (e.g. images).
+/// Only the resulting behavior class leaves this function.
+fn classify_prompt_content(content: &Value) -> PromptBehavior {
+    match content {
+        Value::String(text) => classify_prompt(text),
+        Value::Array(blocks) => {
+            let text = blocks
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            classify_prompt(&text)
+        }
+        _ => classify_prompt(""),
+    }
 }
 
 /// One failed tool result: when it happened, its friction category, a readable
@@ -1733,6 +1752,37 @@ mod tests {
         let prompts = extract_prompt_pointers(&jsonl);
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0].0, 0);
+    }
+
+    #[test]
+    fn prompt_behavior_is_the_same_for_string_and_text_block_content() {
+        let jsonl = [
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":"How does tool_result work?"}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:01.000Z","message":{"content":[{"type":"text","text":"How does tool_result work?"}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:02.000Z","message":{"content":[{"type":"text","text":"How does"},{"type":"image","text":"instead"},{"type":"text","text":"tool_result work?"}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:03.000Z","message":{"content":[{"type":"text","text":"yes"}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:04.000Z","message":{"content":[{"type":"text","text":"no, try again"}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:05.000Z","message":{"content":[{"type":"text","text":"Build the project."}]}}"#,
+            r#"{"type":"user","timestamp":"2026-01-01T00:00:06.000Z","message":{"content":[{"type":"text","text":"Is this a tool result?"},{"type":"tool_result","content":"done"}]}}"#,
+        ]
+        .join("\n");
+
+        let prompts = extract_prompt_pointers(&jsonl);
+        let labels: Vec<_> = prompts
+            .iter()
+            .map(|(line, _, behavior)| (*line, *behavior))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                (0, PromptBehavior::Question),
+                (1, PromptBehavior::Question),
+                (2, PromptBehavior::Question),
+                (3, PromptBehavior::Steer),
+                (4, PromptBehavior::Correct),
+                (5, PromptBehavior::Instruct),
+            ]
+        );
     }
 
     #[test]
